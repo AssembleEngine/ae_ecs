@@ -1,0 +1,21 @@
+[package]
+name = "recs"
+version = "0.1.0"
+edition = "2021"
+description = "A minimal archetype ECS scaffold in Rust, modeled after Flecs"
+license = "MIT OR Apache-2.0"
+
+[workspace]
+members = ["macros", "bench-support/flecs"]
+
+[dependencies]
+recs-macros = { path = "macros" }
+rayon = "1"
+
+[dev-dependencies]
+divan = "0.1.21"
+flecs-bench = { path = "bench-support/flecs" }
+
+[[bench]]
+name = "ecs"
+harness = false
