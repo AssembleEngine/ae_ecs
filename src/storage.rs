@@ -142,6 +142,29 @@ impl Archetype {
         &self.entities
     }
 
+    /// Bytes per row across the entity column and the columns for `types`
+    /// that this archetype has.
+    pub(crate) fn row_bytes_for(&self, types: &[std::any::TypeId]) -> usize {
+        let components: usize = types
+            .iter()
+            .filter_map(|type_id| self.position_of_type(*type_id))
+            .map(|position| self.columns[position].element_size())
+            .sum();
+        self.entities.element_size() + components
+    }
+
+    /// The largest page size, in rows, across the entity and component
+    /// columns, or 0 if every column is a contiguous vector. Page sizes are
+    /// powers of two, so a row that is a multiple of this starts a page in
+    /// every paged column.
+    pub(crate) fn row_page_size(&self) -> usize {
+        std::iter::once(&self.entities)
+            .chain(&self.columns)
+            .map(Column::page_size)
+            .max()
+            .unwrap_or(0)
+    }
+
     #[inline]
     pub(crate) fn column_for_type<T: Component>(&self) -> &Column {
         let position = self

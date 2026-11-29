@@ -18,7 +18,8 @@
 //!
 //! Multithreaded query iteration uses Rayon via `recs::Query::each_par` on a
 //! caller-owned pool, and a `multi_threaded` Flecs system run by
-//! `ecs_progress` on Flecs worker threads. Both use `PARALLEL_THREADS`.
+//! `ecs_progress` on Flecs worker threads. Both use `PARALLEL_THREADS`
+//! threads in total, counting the calling thread, which works on both sides.
 
 use std::ffi::OsString;
 use std::process::{Command, ExitCode};
@@ -48,7 +49,8 @@ struct Health {
 
 const COUNTS: [usize; 3] = [1_000, 10_000, 100_000];
 
-/// Worker threads for both sides of `query_iteration_parallel`.
+/// Threads working on `query_iteration_parallel`, including the calling
+/// thread, for both sides (Flecs `ecs_set_threads`, recs pool + caller).
 const PARALLEL_THREADS: usize = 4;
 
 fn recs_world() -> World {
@@ -308,10 +310,12 @@ mod query_iteration_parallel {
     use super::*;
 
     // The caller owns the Rayon pool; `each_par` only schedules work onto it.
-    #[divan::bench(name = "recs_rayon", args = COUNTS, sample_count = 10)]
+    // The calling thread works too, as Flecs stage 0 does, so the pool gets
+    // one thread fewer than the total.
+    #[divan::bench(name = "recs_rayon", args = COUNTS)]
     fn recs_rayon(bencher: divan::Bencher, count: usize) {
         let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(PARALLEL_THREADS)
+            .num_threads(PARALLEL_THREADS - 1)
             .build()
             .unwrap();
         let (mut world, _) = recs_world_with_positions_velocities(count);
@@ -332,7 +336,7 @@ mod query_iteration_parallel {
     // multi-threaded system's matched tables across them. Each sample is one
     // `ecs_progress` frame, which includes the pipeline's sync point, just as
     // the recs side includes `apply`.
-    #[divan::bench(name = "flecs", args = COUNTS, sample_count = 10)]
+    #[divan::bench(name = "flecs", args = COUNTS)]
     fn flecs(bencher: divan::Bencher, count: usize) {
         let (mut world, _) = FlecsWorld::with_positions_velocities(count);
         world.enable_parallel(PARALLEL_THREADS);

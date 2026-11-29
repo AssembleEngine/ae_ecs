@@ -199,12 +199,18 @@ Scenarios:
 | `remove_component` | Remove `Health` from every existing entity |
 | `delete_entities` | Delete all entities |
 | `query_iteration` | Iterate `(&Position, &Velocity)` and read both |
-| `query_iteration_parallel` | 4 threads: Rayon-backed `Query::each_par` vs. a `multi_threaded` Flecs system run with `ecs_progress` |
+| `query_iteration_parallel` | 4 threads (caller + 3 workers): `Query::each_par` on a 3-thread Rayon pool vs. a `multi_threaded` Flecs system run with `ecs_progress` after `ecs_set_threads(4)` |
 
 Sizes are `1k`, `10k`, and `100k` entities.  In the parallel scenario each
 Flecs sample is one pipeline frame on worker threads started with
 `ecs_set_threads`, including the sync point; the recs sample likewise includes
 applying the (empty) deferred buffer.
+
+Benchmarks build with `codegen-units = 1` (`[profile.bench]` in `Cargo.toml`).
+With the default 16 units, an unrelated change can stop the per-row callback
+from being inlined into the iteration loop and double `each_par`'s cost, so
+results would swing between builds. Release builds of applications using recs
+may want the same setting, or LTO.
 
 ## Architecture
 

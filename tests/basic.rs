@@ -1180,3 +1180,28 @@ fn serial_and_parallel_queries_apply_commands_in_the_same_order() {
     assert_eq!(serial.len(), 4);
     assert_eq!(serial, spawned_order_after_swap_remove(true));
 }
+
+#[test]
+fn parallel_query_visits_every_row_once_across_uneven_archetypes() {
+    let mut world = World::new();
+    let mut view = world.view(0);
+    // Archetypes far smaller than one task, a little over one task, and many
+    // tasks, so some threads get no share and others get several.
+    let mut entities = view.spawn_many(3, |_| (Counter(0),));
+    entities.extend(view.spawn_many(70, |_| (Counter(0), Health(0))));
+    entities.extend(view.spawn_many(5_000, |_| (Counter(0), Position::default())));
+
+    for threads in [1, 3, 8, 64] {
+        let pool = test_pool(threads);
+        let deferred = view
+            .query::<&mut Counter>()
+            .each_par(&pool, |_entity, counter, _ctx| {
+                counter.0 += 1;
+            });
+        view.apply(deferred);
+    }
+
+    for entity in &entities {
+        assert_eq!(view.get::<Counter>(*entity), Some(&Counter(4)));
+    }
+}
