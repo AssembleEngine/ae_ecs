@@ -26,7 +26,7 @@ pub struct OrderKey {
     pub seq: u32,
 }
 
-type WorldEdit = Box<dyn FnOnce(&mut World, ArenaId) + Send>;
+type WorldEdit = Box<dyn FnOnce(&mut Storage, &ComponentRegistry) + Send>;
 
 enum Command {
     Edit(WorldEdit),
@@ -131,12 +131,18 @@ impl PendingSpawn {
             match edit {
                 PendingEdit::Assign(id, value) => {
                     if let Some(id) = id {
-                        value.assert_type(id, registry.type_id(id));
+                        value.assert_type(id, registry);
                     }
                     assign_pending(&mut values, value);
                 }
                 PendingEdit::RemoveType(type_id) => remove_pending(&mut values, type_id),
-                PendingEdit::RemoveId(id) => remove_pending(&mut values, registry.type_id(id)),
+                PendingEdit::RemoveId(id) => {
+                    // A runtime component has no Rust type, so no queued
+                    // value can be of it.
+                    if let Some(type_id) = registry.type_id(id) {
+                        remove_pending(&mut values, type_id);
+                    }
+                }
             }
         }
         values
@@ -263,9 +269,9 @@ impl Deferred {
         let key = self.next_key(entity.id());
         self.commands.push((
             key,
-            Command::Edit(Box::new(move |world, arena| {
-                if world.is_alive_in(arena, entity) {
-                    world.insert_in(arena, entity, value);
+            Command::Edit(Box::new(move |storage, registry| {
+                if storage.is_alive(entity) {
+                    storage.insert_component(registry, entity, value);
                 }
             })),
         ));
@@ -276,8 +282,8 @@ impl Deferred {
         let key = self.next_key(entity.id());
         self.commands.push((
             key,
-            Command::Edit(Box::new(move |world, arena| {
-                world.remove_in::<T>(arena, entity);
+            Command::Edit(Box::new(move |storage, registry| {
+                storage.remove_component::<T>(registry, entity);
             })),
         ));
     }
@@ -291,9 +297,10 @@ impl Deferred {
         let key = self.next_key(entity.id());
         self.commands.push((
             key,
-            Command::Edit(Box::new(move |world, arena| {
-                if world.is_alive_in(arena, entity) {
-                    world.insert_by_id_in(arena, entity, id, value);
+            Command::Edit(Box::new(move |storage, registry| {
+                if storage.is_alive(entity) {
+                    value.assert_type(id, registry);
+                    value.insert(storage, registry, entity);
                 }
             })),
         ));
@@ -312,8 +319,9 @@ impl Deferred {
         let key = self.next_key(entity.id());
         self.commands.push((
             key,
-            Command::Edit(Box::new(move |world, arena| {
-                world.remove_by_id_in(arena, entity, id);
+            Command::Edit(Box::new(move |storage, registry| {
+                registry.info(id);
+                storage.remove_component_by_id(registry, entity, id);
             })),
         ));
     }
@@ -323,8 +331,8 @@ impl Deferred {
         let key = self.next_key(entity.id());
         self.commands.push((
             key,
-            Command::Edit(Box::new(move |world, arena| {
-                world.despawn_in(arena, entity);
+            Command::Edit(Box::new(move |storage, _| {
+                storage.despawn(entity);
             })),
         ));
     }
@@ -378,12 +386,21 @@ impl Deferred {
         self.commands.extend(other.commands);
     }
 
-    /// Apply each batch in append order, sorting its commands by their key.
-    pub fn apply(mut self, world: &mut World) {
+    /// Apply each batch in append order, sorting its commands by their key,
+    /// to the arena this buffer was created for.
+    pub fn apply(self, world: &mut World) {
+        world.apply(self);
+    }
+
+    pub(crate) fn apply_to(mut self, storage: &mut Storage, registry: &ComponentRegistry) {
+        assert_eq!(
+            self.arena, storage.id,
+            "deferred buffer belongs to arena {:?}, not {:?}",
+            self.arena, storage.id
+        );
         if let Some(instance) = self.storage_instance {
             assert_eq!(
-                instance,
-                world.storage(self.arena).instance,
+                instance, storage.instance,
                 "deferred buffer belongs to another storage instance"
             );
         }
@@ -394,9 +411,10 @@ impl Deferred {
         }
         for (_, command) in self.commands {
             match command {
-                Command::Edit(edit) => edit(world, self.arena),
-                Command::Spawn(components) => {
-                    world.spawn_pending_in(self.arena, components);
+                Command::Edit(edit) => edit(storage, registry),
+                Command::Spawn(pending) => {
+                    let values = pending.resolve(registry);
+                    storage.spawn_pending(registry, values);
                 }
             }
         }

@@ -2,8 +2,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use recs::{
-    Archetype, Bundle, Component, ComponentRegistry, ComponentValue, Deferred, Entity,
-    EntityStorage, World,
+    Archetype, Bundle, Component, ComponentId, ComponentRegistry, ComponentValue, Deferred,
+    Entity, EntityStorage, World,
 };
 
 #[recs::component]
@@ -46,6 +46,18 @@ struct Id(u32);
 #[recs::entity_storage(page_size = 128)]
 struct Entities;
 
+/// Register every shared test component; components are registered up front.
+fn registered(mut world: World) -> World {
+    world.register::<Position>();
+    world.register::<Velocity>();
+    world.register::<Health>();
+    world.register::<Counter>();
+    world.register::<Seed>();
+    world.register::<Spawned>();
+    world.register::<Id>();
+    world
+}
+
 fn test_pool(threads: usize) -> rayon::ThreadPool {
     rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
@@ -55,7 +67,7 @@ fn test_pool(threads: usize) -> rayon::ThreadPool {
 
 #[test]
 fn spawn_get_insert_remove_despawn() {
-    let mut world = World::new();
+    let mut world = registered(World::new());
     let mut view = world.view(0);
     let entity = view.spawn((Position { x: 1.0, y: 2.0 }, Velocity { x: 3.0, y: 4.0 }));
 
@@ -84,7 +96,7 @@ fn spawn_get_insert_remove_despawn() {
 
 #[test]
 fn stale_generation_is_rejected() {
-    let mut world = World::new();
+    let mut world = registered(World::new());
     let mut view = world.view(0);
     let old = view.spawn((Health(1),));
     assert!(view.despawn(old));
@@ -99,7 +111,7 @@ fn stale_generation_is_rejected() {
 
 #[test]
 fn swap_remove_keeps_other_entities_valid() {
-    let mut world = World::new();
+    let mut world = registered(World::new());
     let mut view = world.view(0);
     let entities = view.spawn_many(3, |i| {
         (
@@ -137,7 +149,7 @@ fn swap_remove_keeps_other_entities_valid() {
 
 #[test]
 fn query_mutates_existing_components_immediately() {
-    let mut world = World::new();
+    let mut world = registered(World::new());
     let mut view = world.view(0);
     let entities = view.spawn_many(32, |i| {
         (
@@ -166,7 +178,7 @@ fn query_mutates_existing_components_immediately() {
 
 #[test]
 fn parallel_query_mutates_disjoint_rows() {
-    let mut world = World::new();
+    let mut world = registered(World::new());
     let mut view = world.view(0);
     let entities = view.spawn_many(10_000, |_| (Counter(0),));
 
@@ -185,7 +197,7 @@ fn parallel_query_mutates_disjoint_rows() {
 
 #[test]
 fn deferred_component_add_remove() {
-    let mut world = World::new();
+    let mut world = registered(World::new());
     let mut view = world.view(0);
     let entity = view.spawn((Health(1),));
 
@@ -205,11 +217,11 @@ fn deferred_component_add_remove() {
 
 #[test]
 fn worldview_runtime_ids_edit_existing_entities_immediately() {
-    let mut world = World::new_custom::<2, 0>(None);
+    let mut world = registered(World::new_custom::<2, 0>());
     let other = world.view(0).spawn((Health(1),));
     let mut view = world.view(1);
-    let health_id = view.register::<Health>();
-    let counter_id = view.register::<Counter>();
+    let health_id = view.component_id::<Health>().unwrap();
+    let counter_id = view.component_id::<Counter>().unwrap();
     let entity = view.spawn((Health(2),));
 
     view.add_by_id(entity, counter_id, ComponentValue::new(Counter(10)));
@@ -232,11 +244,11 @@ fn worldview_runtime_ids_edit_existing_entities_immediately() {
 
 #[test]
 fn deferred_runtime_ids_edit_existing_and_pending_entities() {
-    let mut world = World::new();
+    let mut world = registered(World::new());
     let mut view = world.view(0);
-    let health_id = view.register::<Health>();
-    let counter_id = view.register::<Counter>();
-    let marker_id = view.register::<Id>();
+    let health_id = view.component_id::<Health>().unwrap();
+    let counter_id = view.component_id::<Counter>().unwrap();
+    let marker_id = view.component_id::<Id>().unwrap();
     let existing = view.spawn((Health(1),));
     assert_eq!(
         view.component_id_for_type(std::any::TypeId::of::<Id>()),
@@ -274,9 +286,9 @@ fn deferred_runtime_ids_edit_existing_and_pending_entities() {
 
 #[test]
 fn deferred_runtime_ids_reject_mismatched_values() {
-    let mut world = World::new();
+    let mut world = registered(World::new());
     let mut view = world.view(0);
-    let health_id = view.register::<Health>();
+    let health_id = view.component_id::<Health>().unwrap();
     let entity = view.spawn((Health(1),));
 
     for pending in [false, true] {
@@ -299,7 +311,7 @@ fn deferred_runtime_ids_reject_mismatched_values() {
 
 #[test]
 fn appended_query_commands_apply_in_query_order() {
-    let mut world = World::new();
+    let mut world = registered(World::new());
     let mut view = world.view(0);
     let entity = view.spawn((Health(1),));
 
@@ -323,15 +335,15 @@ fn appended_query_commands_apply_in_query_order() {
 #[test]
 #[should_panic(expected = "cannot merge deferred buffers from different storage instances")]
 fn appending_query_commands_from_a_different_world_panics() {
-    let mut first = World::new();
-    let mut second = World::new();
+    let mut first = registered(World::new());
+    let mut second = registered(World::new());
     let mut commands = first.view(0).query::<&Health>().each(|_, _, _| {});
     commands.append(second.view(0).query::<&Health>().each(|_, _, _| {}));
 }
 
 #[test]
 fn deferred_despawn_and_spawn() {
-    let mut world = World::new();
+    let mut world = registered(World::new());
     let mut view = world.view(0);
     let victim = view.spawn((Health(1),));
     let seed = view.spawn(());
@@ -353,7 +365,7 @@ fn deferred_despawn_and_spawn() {
 
 #[test]
 fn pending_spawn_is_created_with_its_final_components() {
-    let mut world = World::new_custom::<2, 0>(None);
+    let mut world = registered(World::new_custom::<2, 0>());
     let mut view = world.view(1);
     let seed = view.spawn((Seed(42),));
     let deferred = view.query::<&Seed>().each(|entity, seed, ctx| {
@@ -391,7 +403,7 @@ fn pending_spawn_is_created_with_its_final_components() {
 
 #[test]
 fn pending_spawn_without_components_creates_an_empty_entity() {
-    let mut world = World::new();
+    let mut world = registered(World::new());
     let mut view = world.view(0);
     view.spawn((Seed(42),));
     let deferred = view.query::<&Seed>().each(|entity, _, ctx| {
@@ -413,7 +425,7 @@ fn pending_spawn_without_components_creates_an_empty_entity() {
 
 #[test]
 fn parallel_spawns_are_seed_ordered_and_deterministic() {
-    let mut world = World::new();
+    let mut world = registered(World::new());
     let mut view = world.view(0);
     let seed_count = 64usize;
     view.spawn_many(seed_count, |i| (Seed(i as u32),));
@@ -462,7 +474,7 @@ fn parallel_spawns_are_seed_ordered_and_deterministic() {
 
 #[test]
 fn bulk_archetype_operations() {
-    let mut world = World::new();
+    let mut world = registered(World::new());
     let mut view = world.view(0);
     let entities = view.spawn_many(500, |i| {
         (
@@ -501,7 +513,7 @@ fn bulk_archetype_operations() {
 
 #[test]
 fn multiple_arenas_are_independent() {
-    let mut world = World::new_custom::<2, 0>(None);
+    let mut world = registered(World::new_custom::<2, 0>());
 
     let e0 = world.view(0).spawn((Position { x: 1.0, y: 0.0 },));
     let e1 = world.view(1).spawn((Velocity { x: 2.0, y: 0.0 },));
@@ -528,7 +540,7 @@ fn multiple_arenas_are_independent() {
 }
 
 #[test]
-fn clear_drops_component_values_and_reclaims_arena() {
+fn clear_drops_values_and_compact_reclaims_memory() {
     #[recs::component]
     struct DropCounter(Arc<AtomicUsize>);
     impl Drop for DropCounter {
@@ -538,11 +550,13 @@ fn clear_drops_component_values_and_reclaims_arena() {
     }
 
     let drops = Arc::new(AtomicUsize::new(0));
-    let mut world = World::new();
+    let mut world = registered(World::new());
+    world.register::<DropCounter>();
     let mut view = world.view(0);
     let entities = view.spawn_many(128, |_| (DropCounter(drops.clone()),));
     assert_eq!(drops.load(Ordering::SeqCst), 0);
-    assert!(view.storage().arena().allocated_bytes() > 0);
+    let reserved = view.storage().reserved_bytes();
+    assert!(reserved > 0);
 
     view.remove::<DropCounter>(entities[0]);
     assert_eq!(drops.load(Ordering::SeqCst), 1);
@@ -553,7 +567,17 @@ fn clear_drops_component_values_and_reclaims_arena() {
     view.clear();
     assert_eq!(drops.load(Ordering::SeqCst), 128);
     assert_eq!(view.entity_count(), 0);
-    assert_eq!(view.storage().arena().allocated_bytes(), 0);
+    // Clearing keeps archetypes and capacity for the next refill.
+    let archetype = view.storage().archetypes().len();
+    assert!(view.storage().reserved_bytes() >= reserved);
+    view.spawn_many(128, |_| (DropCounter(drops.clone()),));
+    assert!(view.storage().reserved_bytes() >= reserved);
+    assert_eq!(view.storage().archetypes().len(), archetype);
+
+    view.clear();
+    view.compact();
+    assert_eq!(view.storage().reserved_bytes(), 0);
+    assert_eq!(world.memory_stats().used, 0);
 }
 
 #[test]
@@ -567,7 +591,8 @@ fn replacing_a_component_drops_the_old_value() {
     }
 
     let drops = Arc::new(AtomicUsize::new(0));
-    let mut world = World::new();
+    let mut world = registered(World::new());
+    world.register::<DropCounter>();
     let mut view = world.view(0);
     let entity = view.spawn((DropCounter(drops.clone()),));
     view.insert(entity, DropCounter(drops.clone()));
@@ -588,7 +613,8 @@ fn dropping_a_world_drops_live_components() {
 
     let drops = Arc::new(AtomicUsize::new(0));
     {
-        let mut world = World::new();
+        let mut world = registered(World::new());
+        world.register::<Bound>();
         world.view(0).spawn_many(64, |_| (Bound(drops.clone()),));
         assert_eq!(drops.load(Ordering::SeqCst), 0);
     }
@@ -597,7 +623,7 @@ fn dropping_a_world_drops_live_components() {
 
 #[test]
 fn deferred_can_be_applied_later() {
-    let mut world = World::new();
+    let mut world = registered(World::new());
     let mut view = world.view(0);
     let entity = view.spawn((Health(1),));
     let deferred: Deferred = view.query::<&Health>().each(|entity, _, ctx| {
@@ -620,7 +646,8 @@ fn moving_a_component_does_not_drop_it() {
     }
 
     let drops = Arc::new(AtomicUsize::new(0));
-    let mut world = World::new();
+    let mut world = registered(World::new());
+    world.register::<DropCounter>();
     let mut view = world.view(0);
     let entity = view.spawn((DropCounter(drops.clone()), Health(1)));
 
@@ -644,7 +671,7 @@ fn randomized_transitions_preserve_values() {
         alive: bool,
     }
 
-    let mut world = World::new();
+    let mut world = registered(World::new());
     let mut view = world.view(0);
     let entities = view.spawn_many(200, |i| (Id(i as u32),));
     let mut expected = vec![
@@ -735,7 +762,7 @@ fn world_can_move_between_threads() {
     fn assert_send<T: Send>() {}
     assert_send::<World>();
 
-    let world = World::new();
+    let world = registered(World::new());
     let handle = std::thread::spawn(move || {
         let mut world = world;
         let mut view = world.view(0);
@@ -751,7 +778,7 @@ fn per_component_and_entity_page_sizes() {
     assert_eq!(Counter::PAGE_SIZE, 256);
     assert_eq!(Entities::PAGE_SIZE, 128);
 
-    let mut world = World::new_custom::<2, { Entities::PAGE_SIZE }>(None);
+    let mut world = registered(World::new_custom::<2, { Entities::PAGE_SIZE }>());
     assert_eq!(world.entity_page_size(), 128);
     assert_eq!(world.view(0).storage().entity_page_size(), 128);
 
@@ -784,9 +811,7 @@ fn serial_queries_cross_mixed_page_boundaries() {
         type Item<'a> = Entity;
         type Fields<'a> = &'a Archetype;
 
-        fn register(_: &mut ComponentRegistry) {}
-
-        fn collect_types(_: &mut Vec<std::any::TypeId>) {}
+        fn component_ids(_: &ComponentRegistry, _: &mut Vec<ComponentId>) {}
 
         fn resolve(archetype: &Archetype) -> Self::Fields<'_> {
             archetype
@@ -797,7 +822,9 @@ fn serial_queries_cross_mixed_page_boundaries() {
         }
     }
 
-    let mut world = World::new_custom::<1, { Entities::PAGE_SIZE }>(None);
+    let mut world = registered(World::new_custom::<1, { Entities::PAGE_SIZE }>());
+    world.register::<SmallPage>();
+    world.register::<Tag>();
     let mut view = world.view(0);
     let entities = view.spawn_many(513, |i| {
         (
@@ -839,7 +866,7 @@ fn serial_queries_cross_mixed_page_boundaries() {
 
 #[test]
 fn query_cache_sees_archetypes_created_after_first_query() {
-    let mut world = World::new();
+    let mut world = registered(World::new());
     let mut view = world.view(0);
 
     // Cache an empty match set before any matching archetype exists.
@@ -872,7 +899,7 @@ fn query_cache_sees_archetypes_created_after_first_query() {
 
 #[test]
 fn clear_does_not_revive_stale_handles() {
-    let mut world = World::new();
+    let mut world = registered(World::new());
     let mut view = world.view(0);
 
     let first = view.spawn((Health(0),));
@@ -896,7 +923,7 @@ fn clear_does_not_revive_stale_handles() {
 #[test]
 #[should_panic(expected = "deferred buffer belongs to arena")]
 fn applying_a_deferred_buffer_to_another_arena_panics() {
-    let mut world = World::new_custom::<2, 0>(None);
+    let mut world = registered(World::new_custom::<2, 0>());
     let _entity = world.view(0).spawn((Health(1),));
     let deferred = world
         .view(0)
@@ -906,7 +933,7 @@ fn applying_a_deferred_buffer_to_another_arena_panics() {
 }
 
 fn parallel_spawned_order(threads: usize) -> Vec<(u32, u32)> {
-    let mut world = World::new();
+    let mut world = registered(World::new());
     let mut view = world.view(0);
     let common_seed = view.spawn(());
     view.spawn_many(1024, |i| (Id(i as u32),));
@@ -939,7 +966,7 @@ fn parallel_spawn_order_is_independent_of_pool_size() {
 
 #[test]
 fn spawn_many_factory_panic_leaves_no_partial_row() {
-    let mut world = World::new();
+    let mut world = registered(World::new());
     let mut view = world.view(0);
 
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -971,12 +998,8 @@ fn panicking_bundle_rolls_back_the_row_and_entity() {
 
     // SAFETY: write always unwinds without touching the row.
     unsafe impl Bundle for PanickingBundle {
-        fn register(registry: &mut ComponentRegistry) {
-            registry.register::<Health>();
-        }
-
-        fn collect_types(out: &mut Vec<std::any::TypeId>) {
-            out.push(std::any::TypeId::of::<Health>());
+        fn component_ids(registry: &ComponentRegistry, out: &mut Vec<ComponentId>) {
+            out.push(registry.expect_id::<Health>());
         }
 
         unsafe fn write(self, _archetype: &mut Archetype, _row: usize) {
@@ -984,7 +1007,7 @@ fn panicking_bundle_rolls_back_the_row_and_entity() {
         }
     }
 
-    let mut world = World::new();
+    let mut world = registered(World::new());
     let mut view = world.view(0);
 
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1007,9 +1030,9 @@ fn panicking_bundle_rolls_back_the_row_and_entity() {
 
 #[test]
 fn deferred_query_commands_are_bound_to_the_original_world() {
-    let mut source = World::new();
+    let mut source = registered(World::new());
     let source_entity = source.view(0).spawn((Health(1),));
-    let mut target = World::new();
+    let mut target = registered(World::new());
     let target_entity = target.view(0).spawn((Health(2),));
     assert_eq!(source_entity, target_entity);
 
@@ -1056,7 +1079,9 @@ fn clear_and_archetype_despawn_finish_cleanup_after_a_drop_panic() {
 
     for full_clear in [false, true] {
         let drops = Arc::new(AtomicUsize::new(0));
-        let mut world = World::new();
+        let mut world = registered(World::new());
+        world.register::<PanicOnce>();
+        world.register::<DropCounter>();
         let mut view = world.view(0);
         let entities = view.spawn_many(3, |i| (PanicOnce(i == 1), DropCounter(drops.clone())));
         let archetype = view.location(entities[0]).unwrap().archetype;
@@ -1077,7 +1102,9 @@ fn clear_and_archetype_despawn_finish_cleanup_after_a_drop_panic() {
             if full_clear { 4 } else { 3 }
         );
         if full_clear {
-            assert_eq!(view.storage().arena().allocated_bytes(), 0);
+            // A clear that unwound still left every column empty.
+            view.compact();
+            assert_eq!(view.storage().reserved_bytes(), 0);
         }
 
         let fresh = view.spawn((PanicOnce(false), DropCounter(drops.clone())));
@@ -1095,7 +1122,8 @@ fn failed_column_reservation_leaves_entity_metadata_unchanged() {
     #[recs::component(page_size = 1usize << (usize::BITS - 1))]
     struct UnallocatablePage(u16);
 
-    let mut world = World::new();
+    let mut world = registered(World::new());
+    world.register::<UnallocatablePage>();
     let mut view = world.view(0);
     let existing = view.spawn((Health(1),));
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1120,11 +1148,11 @@ fn failed_column_reservation_leaves_entity_metadata_unchanged() {
 
 #[test]
 fn deferred_edits_skip_entities_despawned_earlier_in_the_buffer() {
-    let mut world = World::new();
+    let mut world = registered(World::new());
     let mut view = world.view(0);
     let doomed = view.spawn((Seed(0),));
     let survivor = view.spawn((Seed(1),));
-    let health = view.register::<Health>();
+    let health = view.component_id::<Health>().unwrap();
 
     let deferred = view.query::<&Seed>().each(|entity, _, ctx| {
         if entity == doomed {
@@ -1144,7 +1172,7 @@ fn deferred_edits_skip_entities_despawned_earlier_in_the_buffer() {
 }
 
 fn spawned_order_after_swap_remove(parallel: bool) -> Vec<(u32, u32)> {
-    let mut world = World::new();
+    let mut world = registered(World::new());
     let mut view = world.view(0);
     let seed = view.spawn((Seed(0),));
     let entities = view.spawn_many(4, |i| (Seed(i as u32 + 1),));
@@ -1183,7 +1211,7 @@ fn serial_and_parallel_queries_apply_commands_in_the_same_order() {
 
 #[test]
 fn parallel_query_visits_every_row_once_across_uneven_archetypes() {
-    let mut world = World::new();
+    let mut world = registered(World::new());
     let mut view = world.view(0);
     // Archetypes far smaller than one task, a little over one task, and many
     // tasks, so some threads get no share and others get several.
@@ -1203,159 +1231,5 @@ fn parallel_query_visits_every_row_once_across_uneven_archetypes() {
 
     for entity in &entities {
         assert_eq!(view.get::<Counter>(*entity), Some(&Counter(4)));
-    }
-}
-
-mod external_memory {
-    use std::mem::MaybeUninit;
-    use std::ptr::NonNull;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
-
-    use recs::{MemorySpan, World};
-
-    use super::{Counter, Position};
-
-    /// A heap buffer standing in for external memory. Declare it before the
-    /// world so the world is dropped first.
-    struct Buffer(Vec<MaybeUninit<u8>>);
-
-    impl Buffer {
-        fn new(len: usize) -> Self {
-            Self(vec![MaybeUninit::uninit(); len])
-        }
-
-        /// The span starting `offset` bytes into the buffer.
-        fn span(&mut self, offset: usize) -> MemorySpan {
-            let ptr = NonNull::new(self.0.as_mut_ptr().cast::<u8>()).unwrap();
-            // SAFETY: each test uses the buffer for one world only and drops
-            // the world first.
-            unsafe { MemorySpan::from_raw_parts(ptr.add(offset), self.0.len() - offset) }
-        }
-
-        fn range(&self) -> std::ops::Range<usize> {
-            let start = self.0.as_ptr() as usize;
-            start..start + self.0.len()
-        }
-    }
-
-    fn address<T>(value: &T) -> usize {
-        value as *const T as usize
-    }
-
-    #[test]
-    fn columns_live_in_disjoint_halves_of_the_span() {
-        let mut buffer = Buffer::new(256 * 1024);
-        let range = buffer.range();
-        let middle = range.start + range.len() / 2;
-        let mut world = World::new_custom::<2, 0>(buffer.span(0));
-
-        let first = world
-            .view(0)
-            .spawn_many(1000, |i| (Position { x: i as f32, y: 0.0 },));
-        let second = world
-            .view(1)
-            .spawn_many(1000, |i| (Position { x: 0.0, y: i as f32 },));
-
-        for view in 0..2 {
-            let arena = world.storage(recs::ArenaId::new(view)).arena();
-            assert_eq!(arena.chunk_count(), 0, "arena {view} touched the heap");
-            assert!(arena.allocated_bytes() > 0);
-        }
-        for (i, &entity) in first.iter().enumerate() {
-            let position = world.get_in::<Position>(recs::ArenaId::new(0), entity).unwrap();
-            assert_eq!(position.x, i as f32);
-            assert!((range.start..middle).contains(&address(position)));
-        }
-        for &entity in &second {
-            let position = world.get_in::<Position>(recs::ArenaId::new(1), entity).unwrap();
-            assert!((middle..range.end).contains(&address(position)));
-        }
-
-        let mut sum = 0.0;
-        world
-            .view(0)
-            .query::<&Position>()
-            .each(|_, position, _| sum += position.x);
-        assert_eq!(sum, (0..1000).sum::<i32>() as f32);
-        drop(world);
-    }
-
-    #[test]
-    fn misaligned_span_still_aligns_allocations() {
-        #[recs::component]
-        #[repr(align(64))]
-        struct Wide(u8);
-
-        let mut buffer = Buffer::new(64 * 1024);
-        let mut world = World::new_custom::<1, 0>(buffer.span(3));
-        let entities = world.view(0).spawn_many(10, |i| (Wide(i as u8), Counter(i as u32)));
-        let view = world.view(0);
-        for (i, &entity) in entities.iter().enumerate() {
-            let wide = view.get::<Wide>(entity).unwrap();
-            assert_eq!(address(wide) % 64, 0);
-            assert_eq!(wide.0, i as u8);
-            assert_eq!(view.get::<Counter>(entity), Some(&Counter(i as u32)));
-        }
-    }
-
-    #[test]
-    #[should_panic(expected = "arena memory span exhausted")]
-    fn exhausting_the_span_panics() {
-        let mut buffer = Buffer::new(4 * 1024);
-        let mut world = World::new_custom::<1, 0>(buffer.span(0));
-        world.view(0).spawn_many(10_000, |_| (Position::default(),));
-    }
-
-    #[test]
-    fn clear_drops_values_and_rewinds_the_span() {
-        #[recs::component]
-        struct DropCounter(Arc<AtomicUsize>);
-        impl Drop for DropCounter {
-            fn drop(&mut self) {
-                self.0.fetch_add(1, Ordering::SeqCst);
-            }
-        }
-
-        let drops = Arc::new(AtomicUsize::new(0));
-        let mut buffer = Buffer::new(64 * 1024);
-        let mut world = World::new_custom::<1, 0>(buffer.span(0));
-
-        let mut view = world.view(0);
-        view.spawn_many(100, |_| (DropCounter(drops.clone()),));
-        let used = view.storage().arena().allocated_bytes();
-        assert!(used > 0);
-        view.clear();
-        assert_eq!(drops.load(Ordering::SeqCst), 100);
-        assert_eq!(view.storage().arena().allocated_bytes(), 0);
-
-        // The same bytes are reused after the rewind.
-        view.spawn_many(100, |_| (DropCounter(drops.clone()),));
-        assert_eq!(view.storage().arena().allocated_bytes(), used);
-
-        drop(world);
-        assert_eq!(drops.load(Ordering::SeqCst), 200);
-    }
-
-    #[test]
-    fn paged_world_and_added_arena() {
-        let mut buffer = Buffer::new(512 * 1024);
-        let range = buffer.range();
-        let mut world = World::new_custom::<1, 512>(buffer.span(0));
-        let entities = world.view(0).spawn_many(3000, |i| (Counter(i as u32),));
-        let view = world.view(0);
-        assert_eq!(view.storage().arena().chunk_count(), 0);
-        for (i, &entity) in entities.iter().enumerate() {
-            let counter = view.get::<Counter>(entity).unwrap();
-            assert_eq!(counter.0, i as u32);
-            assert!(range.contains(&address(counter)));
-        }
-
-        // A later arena is heap-backed.
-        let added = world.add_arena();
-        let mut view = world.view_of(added);
-        view.spawn((Counter(7),));
-        assert!(view.storage().arena().memory().is_none());
-        assert_eq!(view.storage().arena().chunk_count(), 1);
     }
 }

@@ -1,7 +1,4 @@
-use std::mem::MaybeUninit;
-use std::ptr::NonNull;
-
-use recs::{MemorySpan, World};
+use recs::{ReservedBlock, World};
 
 #[recs::component]
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
@@ -22,15 +19,15 @@ struct Velocity {
 struct SpawnedBy(u32);
 
 fn main() {
-    // Entity and component columns live in a caller-owned buffer, split
-    // evenly between the two arenas. The buffer is declared before the world
-    // so it outlives it. Pass `None` instead to allocate from the heap.
-    let mut memory = vec![MaybeUninit::<u8>::uninit(); 4 << 20];
-    let span = NonNull::new(memory.as_mut_ptr().cast::<u8>()).unwrap();
-    // SAFETY: `memory` is not touched again until the world is dropped at the
-    // end of `main`, and it is dropped after the world.
-    let span = unsafe { MemorySpan::from_raw_parts(span, memory.len()) };
-    let mut world = World::new_custom::<2, 2048>(span);
+    // Entity and component columns of both arenas live in one growable block,
+    // shared through one allocator. `World::new_custom::<2, 2048>()` uses the
+    // heap instead.
+    let mut world = World::with_memory::<2, 2048>(ReservedBlock::new(16 << 20));
+
+    // Components are registered up front.
+    world.register::<Position>();
+    world.register::<Velocity>();
+    world.register::<SpawnedBy>();
 
     // The caller owns the thread pool; recs never creates threads.
     let pool = rayon::ThreadPoolBuilder::new()
@@ -38,9 +35,10 @@ fn main() {
         .build()
         .unwrap();
 
-    // A view is an arena-bound handle: no ArenaId needs to be threaded through
-    // the regular spawn/query/apply calls.
-    let (read_arena, entities, spawned) = {
+    // A world-level query runs on any arena.
+    let movement = world.create_query::<(&mut Position, &Velocity)>();
+
+    let entities = {
         let mut view = world.view(0);
 
         // Bulk allocate 1000 entities in one archetype.
@@ -54,49 +52,42 @@ fn main() {
             )
         });
 
-        // Existing components are modified immediately, in parallel.
-        let deferred = view.query::<(&mut Position, &Velocity)>().each_par(
-            &pool,
-            |entity, (position, velocity), deferred| {
-                position.x += velocity.x;
-                position.y += velocity.y;
-
-                // Structural changes are deferred until after the parallel
-                // section. The source entity is the deterministic ordering seed.
-                if entity.index() % 100 == 0 {
-                    deferred.spawn_after(entity).add(SpawnedBy(entity.index()));
-                }
-            },
-        );
-        view.apply(deferred);
-
-        let mut spawned = 0;
-        let deferred = view.query::<&SpawnedBy>().each(|_, _, _| spawned += 1);
-        view.apply(deferred);
-
-        (view.index(), entities, spawned)
+        // Existing components are modified immediately, in parallel; the
+        // deferred spawns are applied after the parallel section.
+        view.each_par(&movement, &pool, |entity, (position, velocity), deferred| {
+            position.x += velocity.x;
+            position.y += velocity.y;
+            if entity.index() % 100 == 0 {
+                deferred.spawn_after(entity).add(SpawnedBy(entity.index()));
+            }
+        });
+        entities
     };
 
-    println!(
-        "arena {} has {} entities, {} deferred spawns; arena 1 is spare",
-        read_arena,
-        entities.len(),
-        spawned
-    );
-    println!("sample: {:?}", world.view(0).get::<Position>(entities[1]));
+    // Writing arena 1 while arena 0 is read from another thread.
+    std::thread::scope(|scope| {
+        let world = &world;
+        scope.spawn(move || {
+            world.write(1).spawn((Position { x: 7.0, y: 8.0 },));
+        });
+        let reader = world.read(0);
+        let mut spawned = 0;
+        reader.query::<&SpawnedBy>().each(|_, _, _| spawned += 1);
+        println!(
+            "arena 0 has {} entities, {spawned} deferred spawns",
+            reader.entity_count()
+        );
+        println!("sample: {:?}", reader.get::<Position>(entities[1]));
+    });
+    println!("arena 1 has {} entity", world.read(1).entity_count());
 
-    // Each view carries its own arena index; there is no global active arena.
-    let fresh = world.view(1).spawn((Position { x: 7.0, y: 8.0 },));
-    println!(
-        "fresh entity in view {}: {:?}",
-        world.view(1).index(),
-        world.view(1).get::<Position>(fresh)
-    );
-
-    // Fast clear: drops live values, then resets the storage arena.
+    // Fast clear keeps capacity; compact gives it back to the shared pool.
+    let before = world.memory_stats();
     world.view(1).clear();
+    world.view(1).compact();
     println!(
-        "after clear, entity count = {}",
-        world.view(1).entity_count()
+        "memory in use: {} bytes before, {} after compacting arena 1",
+        before.used,
+        world.memory_stats().used
     );
 }

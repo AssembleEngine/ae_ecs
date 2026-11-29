@@ -11,8 +11,9 @@
 use std::alloc::Layout;
 use std::cell::UnsafeCell;
 use std::ptr::{self, NonNull};
+use std::sync::Arc;
 
-use crate::arena::Arena;
+use crate::memory::ColumnAllocator;
 
 const INITIAL_VECTOR_CAPACITY: usize = 4;
 
@@ -24,7 +25,7 @@ enum ColumnData {
 
 /// A row-aligned byte column.
 pub struct Column {
-    arena: NonNull<Arena>,
+    allocator: Arc<ColumnAllocator>,
     layout: Layout,
     page_size: usize,
     // Paged columns are always a power of two, so row -> page/offset is a
@@ -114,7 +115,7 @@ impl std::fmt::Debug for Column {
 
 impl Column {
     pub(crate) fn new(
-        arena: &mut Arena,
+        allocator: &Arc<ColumnAllocator>,
         layout: Layout,
         page_size: usize,
         drop_fn: Option<unsafe fn(*mut u8)>,
@@ -129,7 +130,7 @@ impl Column {
             (page_size.trailing_zeros(), page_size - 1)
         };
         Self {
-            arena: NonNull::from(arena),
+            allocator: allocator.clone(),
             layout,
             page_size,
             page_shift,
@@ -204,8 +205,35 @@ impl Column {
         self.ptr_unchecked(row)
     }
 
+    /// Rows the column can hold without allocating.
+    pub fn capacity(&self) -> usize {
+        if self.layout.size() == 0 {
+            return usize::MAX;
+        }
+        match unsafe { &*self.data.get() } {
+            ColumnData::Empty => 0,
+            ColumnData::Vector { cap, .. } => *cap,
+            ColumnData::Paged { pages } => pages.len() * self.page_size,
+        }
+    }
+
+    /// Bytes of column memory this column holds.
+    pub fn reserved_bytes(&self) -> usize {
+        match unsafe { &*self.data.get() } {
+            ColumnData::Empty => 0,
+            ColumnData::Vector { cap, .. } => cap * self.layout.size(),
+            ColumnData::Paged { pages } => pages.len() * self.page_size * self.layout.size(),
+        }
+    }
+
+    /// Pointer to `row`, which may be past the length but must be below the
+    /// capacity.
+    ///
+    /// # Safety
+    ///
+    /// `row < self.capacity()`.
     #[inline]
-    unsafe fn ptr_unchecked(&self, row: usize) -> *mut u8 {
+    pub(crate) unsafe fn ptr_unchecked(&self, row: usize) -> *mut u8 {
         let size = self.layout.size();
         if size == 0 {
             return self.layout.align() as *mut u8;
@@ -232,6 +260,12 @@ impl Column {
 
     pub(crate) fn push_reserved(&mut self) {
         self.len += 1;
+    }
+
+    /// Make `count` rows past the length, already written, part of the column.
+    pub(crate) fn push_reserved_n(&mut self, count: usize) {
+        debug_assert!(self.len + count <= self.capacity());
+        self.len += count;
     }
 
     /// Copy `size` bytes from `src` into `row`. Existing bytes are overwritten
@@ -340,7 +374,7 @@ impl Column {
     }
 
     /// Drop every live element and set the length to zero. Pages and vector
-    /// capacity are retained; the arena owns the memory.
+    /// capacity are retained.
     ///
     /// The length is decremented before each destructor runs, so a panicking
     /// destructor removes only the value being dropped and leaves the remaining
@@ -377,27 +411,7 @@ impl Column {
                     .checked_mul(2)
                     .expect("column vector capacity overflow");
             }
-            let bytes = new_cap
-                .checked_mul(size)
-                .expect("column vector allocation overflow");
-            let new_ptr = self.alloc_bytes(bytes);
-            if let Some(old_ptr) = old_ptr {
-                if self.len > 0 {
-                    unsafe {
-                        ptr::copy_nonoverlapping(
-                            old_ptr.as_ptr(),
-                            new_ptr.as_ptr(),
-                            self.len * size,
-                        )
-                    };
-                }
-            }
-            unsafe {
-                *self.data.get() = ColumnData::Vector {
-                    ptr: new_ptr,
-                    cap: new_cap,
-                }
-            };
+            self.move_vector(old_ptr.map(|ptr| (ptr, old_cap)), new_cap);
             new_cap
         } else {
             unsafe {
@@ -431,17 +445,94 @@ impl Column {
         }
     }
 
+    /// Move the live rows of a vector column into a new buffer of `new_cap`
+    /// rows, or no buffer for 0, and free the old one.
+    fn move_vector(&mut self, old: Option<(NonNull<u8>, usize)>, new_cap: usize) {
+        let size = self.layout.size();
+        let data = if new_cap == 0 {
+            ColumnData::Empty
+        } else {
+            let bytes = new_cap
+                .checked_mul(size)
+                .expect("column vector allocation overflow");
+            let new_ptr = self.alloc_bytes(bytes);
+            if let Some((old_ptr, _)) = old {
+                if self.len > 0 {
+                    unsafe {
+                        ptr::copy_nonoverlapping(old_ptr.as_ptr(), new_ptr.as_ptr(), self.len * size)
+                    };
+                }
+            }
+            ColumnData::Vector {
+                ptr: new_ptr,
+                cap: new_cap,
+            }
+        };
+        unsafe { *self.data.get() = data };
+        if let Some((old_ptr, old_cap)) = old {
+            unsafe { self.free_bytes(old_ptr, old_cap * size) };
+        }
+    }
+
+    /// Shrink the capacity to the length: a vector is moved into a buffer
+    /// that fits, pages past the last row are freed, and an empty column
+    /// frees everything.
+    pub(crate) fn compact(&mut self) {
+        let size = self.layout.size();
+        if size == 0 {
+            return;
+        }
+        if self.page_size == 0 {
+            let (ptr, cap) = match unsafe { &*self.data.get() } {
+                ColumnData::Vector { ptr, cap } => (*ptr, *cap),
+                _ => return,
+            };
+            if cap > self.len {
+                self.move_vector(Some((ptr, cap)), self.len);
+            }
+            return;
+        }
+        let keep = self.len.div_ceil(self.page_size);
+        let freed: Vec<NonNull<u8>> = match unsafe { &mut *self.data.get() } {
+            ColumnData::Paged { pages } => pages.drain(keep..).collect(),
+            _ => return,
+        };
+        for page in freed {
+            // A page exists, so its byte size did not overflow.
+            unsafe { self.free_bytes(page, self.page_size * size) };
+        }
+        if keep == 0 {
+            unsafe { *self.data.get() = ColumnData::Empty };
+        }
+    }
+
     fn alloc_bytes(&self, size: usize) -> NonNull<u8> {
         let layout =
             Layout::from_size_align(size, self.layout.align()).expect("valid column allocation");
-        // SAFETY: the arena outlives the column and is only mutated while the
-        // owning storage is mutably borrowed. Column growth is not concurrent.
-        unsafe { (&mut *self.arena.as_ptr()).alloc(layout) }
+        self.allocator.alloc(layout)
+    }
+
+    /// # Safety
+    ///
+    /// `ptr` must come from `alloc_bytes(size)` and not be used again.
+    unsafe fn free_bytes(&self, ptr: NonNull<u8>, size: usize) {
+        let layout = Layout::from_size_align(size, self.layout.align()).expect("valid column layout");
+        unsafe { self.allocator.free(ptr, layout) };
+    }
+}
+
+impl Drop for Column {
+    /// Free the column's memory. Values must already be dropped; the owning
+    /// archetype clears its rows first.
+    fn drop(&mut self) {
+        debug_assert!(self.len == 0 || self.drop_fn.is_none(), "column dropped with live values");
+        self.len = 0;
+        self.compact();
     }
 }
 
 // A column is owned by exactly one archetype. Moving it to another thread
-// moves that ownership; the arena it points into is moved with the storage.
+// moves that ownership; its memory comes from a thread-safe allocator.
 unsafe impl Send for Column {}
 
 // Columns are only shared with worker threads for read access to their

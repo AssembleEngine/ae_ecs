@@ -1,0 +1,725 @@
+//! Tests for the AssembleEngine design: shared memory block, stable component
+//! ids, checked views across threads, world-level queries, and streaming.
+
+use std::alloc::Layout;
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use recs::{
+    name_id, Component, ComponentDesc, ComponentId, Entity, MemoryBlock, QueryDesc, RawSpan,
+    ReservedBlock, Segment, World,
+};
+
+const RENDER: u32 = 1 << 0;
+const NET: u32 = 1 << 1;
+
+#[recs::component(views = RENDER)]
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+struct Position {
+    x: f32,
+    y: f32,
+}
+
+#[recs::component(page_size = 64, views = RENDER | NET)]
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+struct Velocity {
+    x: f32,
+    y: f32,
+}
+
+#[recs::component]
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+struct Health(u32);
+
+#[recs::component(name = "Hp", id = 0x1234)]
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+struct HitPoints(u32);
+
+fn register(world: &mut World) {
+    world.register::<Position>();
+    world.register::<Velocity>();
+    world.register::<Health>();
+    world.register::<HitPoints>();
+}
+
+fn block_range(world: &World) -> std::ops::Range<usize> {
+    world
+        .inspect_memory_block(|block| {
+            let base = block.base().as_ptr() as usize;
+            base..base + block.len()
+        })
+        .unwrap()
+}
+
+/// A block whose base is deliberately misaligned.
+struct Misaligned {
+    inner: ReservedBlock,
+}
+
+unsafe impl MemoryBlock for Misaligned {
+    fn base(&self) -> NonNull<u8> {
+        unsafe { self.inner.base().add(3) }
+    }
+
+    fn len(&self) -> usize {
+        self.inner.len().saturating_sub(3)
+    }
+
+    fn resize(&mut self, new_len: usize) -> bool {
+        self.inner.resize(new_len + 3)
+    }
+}
+
+mod memory {
+    use super::*;
+
+    #[test]
+    fn arenas_share_one_block_and_reuse_freed_memory() {
+        let mut world = World::with_memory::<3, 0>(ReservedBlock::new(4 << 20));
+        register(&mut world);
+        assert!(world.uses_memory_block());
+        assert_eq!(world.memory_stats().block_len, 0);
+
+        let first = world
+            .view(0)
+            .spawn_many(1000, |i| (Position { x: i as f32, y: 0.0 },));
+        let range = block_range(&world);
+        assert!(!range.is_empty(), "the block grew through resize");
+        let address = world.view(0).get::<Position>(first[0]).unwrap() as *const _ as usize;
+        assert!(range.contains(&address));
+        let used = world.memory_stats().used;
+        assert!(used > 0);
+
+        // Arena 0 gives its memory back; arena 1 then reuses the same bytes.
+        world.view(0).clear();
+        world.view(0).compact();
+        assert_eq!(world.memory_stats().used, 0);
+        let second = world
+            .view(1)
+            .spawn_many(1000, |i| (Position { x: 0.0, y: i as f32 },));
+        let reused = world.view(1).get::<Position>(second[0]).unwrap() as *const _ as usize;
+        assert_eq!(reused, address);
+        assert_eq!(world.memory_stats().used, used);
+    }
+
+    #[test]
+    fn clear_keeps_capacity_and_compact_returns_it() {
+        #[recs::component]
+        struct Tracked(Arc<AtomicUsize>);
+        impl Drop for Tracked {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut world = World::with_memory::<1, 512>(ReservedBlock::new(1 << 20));
+        world.register::<Tracked>();
+        world.register::<Velocity>();
+        let mut view = world.view(0);
+        view.spawn_many(1000, |_| (Tracked(drops.clone()), Velocity::default()));
+        let used = world.memory_stats().used;
+
+        world.view(0).clear();
+        assert_eq!(drops.load(Ordering::SeqCst), 1000);
+        assert_eq!(world.memory_stats().used, used, "clear keeps capacity");
+        world
+            .view(0)
+            .spawn_many(1000, |_| (Tracked(drops.clone()), Velocity::default()));
+        assert_eq!(world.memory_stats().used, used, "refill allocates nothing");
+
+        world.clear_all();
+        world.compact();
+        let stats = world.memory_stats();
+        assert_eq!(stats.used, 0);
+        assert!(stats.high_water < 4096, "freed blocks return to the tail");
+        drop(world);
+        assert_eq!(drops.load(Ordering::SeqCst), 2000);
+    }
+
+    #[test]
+    fn compact_shrinks_columns_to_their_length() {
+        let mut world = World::with_memory::<1, 0>(ReservedBlock::new(1 << 20));
+        register(&mut world);
+        let mut view = world.view(0);
+        let entities = view.spawn_many(1000, |_| (Position::default(),));
+        for entity in &entities[10..] {
+            view.despawn(*entity);
+        }
+        let before = view.storage().reserved_bytes();
+        view.compact();
+        let after = view.storage().reserved_bytes();
+        assert!(after < before / 10, "{after} vs {before}");
+        for entity in &entities[..10] {
+            assert!(view.get::<Position>(*entity).is_some());
+        }
+    }
+
+    #[test]
+    fn misaligned_block_still_aligns_columns() {
+        #[recs::component]
+        #[repr(align(64))]
+        struct Wide(u8);
+
+        let mut world = World::with_memory::<1, 0>(Misaligned {
+            inner: ReservedBlock::new(1 << 20),
+        });
+        world.register::<Wide>();
+        world.register::<Health>();
+        let mut view = world.view(0);
+        let entities = view.spawn_many(10, |i| (Wide(i as u8), Health(i as u32)));
+        for (i, entity) in entities.iter().enumerate() {
+            let wide = view.get::<Wide>(*entity).unwrap();
+            assert_eq!(wide as *const Wide as usize % 64, 0);
+            assert_eq!(wide.0, i as u8);
+            assert_eq!(view.get::<Health>(*entity), Some(&Health(i as u32)));
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "recs memory block exhausted")]
+    fn running_out_of_block_panics() {
+        let mut world = World::with_memory::<1, 0>(ReservedBlock::new(64 * 1024));
+        register(&mut world);
+        world.view(0).spawn_many(100_000, |_| (Position::default(),));
+    }
+
+    #[test]
+    fn added_arenas_use_the_same_block() {
+        let mut world = World::with_memory::<1, 256>(ReservedBlock::new(1 << 20));
+        register(&mut world);
+        let added = world.add_arena();
+        let entity = world.view_of(added).spawn((Health(7),));
+        let address = world.view_of(added).get::<Health>(entity).unwrap() as *const _ as usize;
+        assert!(block_range(&world).contains(&address));
+    }
+}
+
+mod components {
+    use super::*;
+
+    #[test]
+    fn names_and_ids_are_stable() {
+        assert_eq!(Position::NAME, "Position");
+        assert_eq!(Position::ID, ComponentId::from_raw(name_id("Position")));
+        assert_eq!(HitPoints::NAME, "Hp");
+        assert_eq!(HitPoints::ID.raw(), 0x1234);
+
+        let mut sim = World::new();
+        let mut render = World::new();
+        register(&mut sim);
+        register(&mut render);
+        for world in [&sim, &render] {
+            assert_eq!(world.component_id::<Position>(), Some(Position::ID));
+            assert_eq!(world.component_by_name("Hp"), Some(HitPoints::ID));
+        }
+        assert_eq!(
+            sim.components_with_views(RENDER),
+            vec![Position::ID, Velocity::ID]
+        );
+        assert_eq!(sim.components_with_views(NET), vec![Velocity::ID]);
+    }
+
+    #[test]
+    #[should_panic(expected = "never registered")]
+    fn unregistered_components_crash() {
+        let mut world = World::new();
+        world.register::<Position>();
+        world.view(0).spawn((Position::default(), Health(1)));
+    }
+
+    #[test]
+    #[should_panic(expected = "components `Health` and `Other` both have id")]
+    fn id_collisions_crash_naming_both() {
+        #[recs::component(id = 0xcafe)]
+        struct Other;
+        #[recs::component(id = 0xcafe)]
+        struct Health;
+
+        let mut world = World::new();
+        world.register::<Health>();
+        world.register::<Other>();
+    }
+
+    #[test]
+    fn runtime_components_and_attached_types() {
+        let mut world = World::new();
+        let id = world.register_dynamic(
+            ComponentDesc::new("Health", Layout::new::<Health>()).views(NET),
+        );
+        assert_eq!(id, Health::ID);
+        let archetype = world.view(0).find_or_create_archetype(&[id]);
+        assert_eq!(world.view(0).archetype(archetype).type_ids(), &[None]);
+
+        // The Rust type attaches to the runtime component of the same name.
+        let health_views = world.component_info(id).unwrap().views;
+        assert_eq!(health_views, NET);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            world.register::<Health>()
+        }));
+        // Views differ (the typed one has none), so registration is refused.
+        assert!(result.is_err());
+
+        let mut world = World::new();
+        world.register_dynamic(ComponentDesc::new("Health", Layout::new::<Health>()));
+        let archetype = world.view(0).find_or_create_archetype(&[Health::ID]);
+        world.register::<Health>();
+        let mut view = world.view(0);
+        assert!(view.archetype(archetype).type_ids()[0].is_some());
+        let entity = view.spawn((Health(3),));
+        assert_eq!(view.location(entity).unwrap().archetype, archetype);
+        assert_eq!(view.get::<Health>(entity), Some(&Health(3)));
+    }
+}
+
+mod views {
+    use super::*;
+
+    #[test]
+    fn writers_and_readers_of_different_arenas_run_concurrently() {
+        let mut world = World::new_custom::<3, 0>();
+        register(&mut world);
+        world
+            .view(1)
+            .spawn_many(1000, |i| (Health(i as u32),));
+        let query = world.create_query::<&Health>();
+
+        let world = &world;
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let mut writer = world.write(0);
+                for round in 0..50 {
+                    writer.clear();
+                    writer.spawn_many(500, |i| (Health((round * 1000 + i) as u32),));
+                }
+            });
+            for _ in 0..3 {
+                scope.spawn(move || {
+                    let reader = world.read(1);
+                    for _ in 0..50 {
+                        let mut sum = 0u64;
+                        reader
+                            .query_with(&query)
+                            .each(|_, health, _| sum += health.0 as u64);
+                        assert_eq!(sum, (0..1000).sum::<u64>());
+                    }
+                });
+            }
+        });
+        assert_eq!(world.read(0).entity_count(), 500);
+    }
+
+    #[test]
+    #[should_panic(expected = "arena 0 is already in use by a writable view")]
+    fn two_writers_on_one_arena_panic() {
+        let world = World::new();
+        let _first = world.write(0);
+        let _second = world.write(0);
+    }
+
+    #[test]
+    #[should_panic(expected = "arena 0 is in use by a writable view")]
+    fn reading_an_arena_being_written_panics() {
+        let world = World::new();
+        let _writer = world.write(0);
+        let _reader = world.read(0);
+    }
+
+    #[test]
+    #[should_panic(expected = "arena 0 is already in use by 2 read view(s)")]
+    fn writing_an_arena_being_read_panics() {
+        let world = World::new();
+        let _a = world.read(0);
+        let _b = world.read(0);
+        let _writer = world.write(0);
+    }
+
+    #[test]
+    fn released_views_free_the_arena() {
+        let mut world = World::new();
+        register(&mut world);
+        drop(world.read(0));
+        world.write(0).spawn((Health(1),));
+        let reader = world.read(0);
+        assert_eq!(reader.entity_count(), 1);
+        drop(reader);
+        std::mem::forget(world.write(0));
+        // `view` through `&mut World` forgets leaked guards.
+        world.view(0).spawn((Health(2),));
+        assert_eq!(world.read(0).entity_count(), 2);
+    }
+}
+
+mod queries {
+    use super::*;
+
+    #[test]
+    fn world_queries_run_on_any_arena_and_see_new_archetypes() {
+        let mut world = World::new_custom::<2, 0>();
+        register(&mut world);
+        let query = world.create_query::<(&mut Health, &Position)>();
+        world.view(0).spawn((Health(1), Position::default()));
+
+        for arena in 0..2 {
+            world.view(arena).each(&query, |_, (health, _), _| health.0 += 10);
+        }
+        world
+            .view(1)
+            .spawn((Health(2), Position::default(), Velocity::default()));
+        let mut seen = Vec::new();
+        for arena in 0..2 {
+            world.view(arena).each(&query, |_, (health, _), _| seen.push(health.0));
+        }
+        assert_eq!(seen, vec![11, 2]);
+        assert_eq!(world.query_count(), 1);
+    }
+
+    #[test]
+    fn each_applies_deferred_changes() {
+        let mut world = World::new();
+        register(&mut world);
+        let query = world.create_query::<&Health>();
+        let entity = world.view(0).spawn((Health(1),));
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        world.view(0).each_par(&query, &pool, |entity, _, ctx| {
+            ctx.add(entity, Position { x: 1.0, y: 2.0 });
+        });
+        assert!(world.view(0).has::<Position>(entity));
+    }
+
+    #[test]
+    fn any_of_queries_report_the_subset_each_archetype_holds() {
+        let mut world = World::new();
+        register(&mut world);
+        let mut view = world.view(0);
+        view.spawn((Position::default(),));
+        view.spawn((Position::default(), Velocity::default(), Health(1)));
+        view.spawn((Health(2),));
+
+        let shared = world.components_with_views(RENDER);
+        let query = world.create_query_any(&shared);
+        let mut matches = world.read(0).matches(query);
+        matches.sort_by_key(|m| m.components.len());
+        let subsets: Vec<_> = matches.iter().map(|m| m.components.clone()).collect();
+        let mut both = vec![Position::ID, Velocity::ID];
+        both.sort();
+        assert_eq!(subsets, vec![vec![Position::ID], both]);
+        assert!(matches.iter().all(|m| m.rows == 1));
+
+        let all = world.create_query_desc(QueryDesc {
+            all: vec![Health::ID],
+            any: vec![Velocity::ID],
+        });
+        assert_eq!(world.view(0).matches(all).len(), 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "was deleted")]
+    fn running_a_deleted_query_crashes() {
+        let mut world = World::new();
+        register(&mut world);
+        let query = world.create_query::<&Health>();
+        world.delete_query(query);
+        world.read(0).query_with(&query);
+    }
+
+    #[test]
+    #[should_panic(expected = "was deleted")]
+    fn a_reused_slot_does_not_revive_a_stale_handle() {
+        let mut world = World::new();
+        register(&mut world);
+        let stale = world.create_query::<&Health>();
+        world.delete_query(stale);
+        let fresh = world.create_query::<&Position>();
+        assert_ne!(stale.id(), fresh.id());
+        world.view(0).query_with(&fresh);
+        world.view(0).query_with(&stale);
+    }
+
+    #[test]
+    fn deleting_a_running_query_lets_the_run_finish() {
+        let mut world = World::new();
+        register(&mut world);
+        world.view(0).spawn_many(100, |i| (Health(i as u32),));
+        let query = world.create_query::<&Health>();
+        let world = &world;
+        let started = std::sync::Barrier::new(2);
+        let deleted = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let reader = world.read(0);
+                let mut count = 0;
+                reader.query_with(&query).each(|_, _, _| {
+                    if count == 0 {
+                        started.wait();
+                        deleted.wait();
+                    }
+                    count += 1;
+                });
+                assert_eq!(count, 100);
+            });
+            started.wait();
+            world.delete_query(query);
+            deleted.wait();
+        });
+        assert_eq!(world.query_count(), 0);
+    }
+}
+
+mod streaming {
+    use super::*;
+
+    /// Copy every column of `dst` from `src`, splitting at whichever side's
+    /// segment boundary comes first, as AssembleEngine does with
+    /// `memory.copy`.
+    fn copy_segments(src: &[Segment], dst: &[Segment]) -> usize {
+        fn spans(segments: &[Segment], id: Option<ComponentId>) -> Vec<RawSpan> {
+            segments
+                .iter()
+                .map(|segment| match id {
+                    None => segment.entities,
+                    Some(id) => segment.column(id).expect("column in segment"),
+                })
+                .collect()
+        }
+        let mut copies = 0;
+        let ids = std::iter::once(None).chain(dst[0].columns.iter().map(|c| Some(c.id)));
+        for id in ids {
+            let (from, to) = (spans(src, id), spans(dst, id));
+            let (mut a, mut a_off, mut b, mut b_off) = (0, 0, 0, 0);
+            while a < from.len() && b < to.len() {
+                let bytes = (from[a].len() - a_off).min(to[b].len() - b_off);
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        from[a].as_ptr().add(a_off),
+                        to[b].as_ptr().add(b_off),
+                        bytes,
+                    );
+                }
+                copies += 1;
+                a_off += bytes;
+                b_off += bytes;
+                if a_off == from[a].len() {
+                    (a, a_off) = (a + 1, 0);
+                }
+                if b_off == to[b].len() {
+                    (b, b_off) = (b + 1, 0);
+                }
+            }
+        }
+        copies
+    }
+
+    /// Stream the RENDER components of every sim archetype into `arena` of
+    /// the render world.
+    fn stream(sim: &World, render: &World, arena: usize) {
+        let shared = sim.components_with_views(RENDER);
+        let query = sim.create_query_any(&shared);
+        let reader = sim.read(0);
+        let mut writer = render.write(arena);
+        writer.clear();
+        for found in reader.matches(query) {
+            if found.rows == 0 {
+                continue;
+            }
+            let source = reader.segments(found.archetype, &found.components);
+            let archetype = writer.find_or_create_archetype(&found.components);
+            writer.ensure_capacity(archetype, found.rows);
+            let reservation = writer.reserve(archetype, found.rows);
+            copy_segments(&source, reservation.segments());
+            unsafe { reservation.commit() };
+        }
+        sim.delete_query(query);
+    }
+
+    fn sim_world() -> (World, Vec<Entity>) {
+        let mut sim = World::with_memory::<1, 128>(ReservedBlock::new(8 << 20));
+        register(&mut sim);
+        let mut view = sim.view(0);
+        let mut entities = view.spawn_many(300, |i| {
+            (
+                Position { x: i as f32, y: 0.0 },
+                Velocity { x: 0.0, y: i as f32 },
+                Health(i as u32),
+            )
+        });
+        entities.extend(view.spawn_many(50, |i| (Position { x: -(i as f32), y: 1.0 },)));
+        entities.extend(view.spawn_many(20, |i| (Health(i as u32),)));
+        // Leave holes so sim entity indices are not dense.
+        for entity in entities.iter().step_by(7) {
+            view.despawn(*entity);
+        }
+        (sim, entities)
+    }
+
+    #[test]
+    fn sim_segments_stream_into_render_arenas_with_one_copy() {
+        let (sim, entities) = sim_world();
+        // Render pages entities differently from the sim (256 vs 128).
+        let mut render = World::with_memory::<3, 256>(ReservedBlock::new(8 << 20));
+        register(&mut render);
+        let render = render;
+
+        // Rotate W over the three arenas, streaming each frame.
+        for frame in 0..3 {
+            stream(&sim, &render, frame % 3);
+        }
+        let sim_view = sim.read(0);
+        for arena in 0..3 {
+            let view = render.read(arena);
+            let mut alive = 0;
+            for entity in &entities {
+                if !sim_view.is_alive(*entity) {
+                    assert!(!view.is_alive(*entity));
+                    continue;
+                }
+                let render_position = view.get::<Position>(*entity).copied();
+                assert_eq!(render_position, sim_view.get::<Position>(*entity).copied());
+                assert_eq!(
+                    view.get::<Velocity>(*entity).copied(),
+                    sim_view.get::<Velocity>(*entity).copied()
+                );
+                // Health has no RENDER view and is not streamed.
+                assert!(!view.has::<Health>(*entity));
+                alive += usize::from(render_position.is_some());
+            }
+            assert_eq!(view.entity_count(), alive);
+            let mut sum = 0.0;
+            view.query::<&Position>().each(|_, p, _| sum += p.x);
+            let mut expected = 0.0;
+            sim_view.query::<&Position>().each(|_, p, _| expected += p.x);
+            assert_eq!(sum, expected);
+        }
+    }
+
+    #[test]
+    fn segments_end_at_the_smallest_page_boundary() {
+        let (sim, _) = sim_world();
+        let reader = sim.read(0);
+        let archetype = reader
+            .find_archetype(&[Position::ID, Velocity::ID, Health::ID])
+            .unwrap();
+        let rows = reader.archetype(archetype).len();
+        // Velocity pages hold 64 rows, entity pages 128; vectors never split.
+        let segments = reader.segments(archetype, &[Velocity::ID, Position::ID]);
+        assert_eq!(segments.len(), rows.div_ceil(64));
+        assert!(segments.iter().all(|s| s.first_row % 64 == 0));
+        assert_eq!(segments.iter().map(|s| s.rows).sum::<usize>(), rows);
+        let vector_only = reader.segments(archetype, &[Position::ID]);
+        assert_eq!(vector_only.len(), rows.div_ceil(128));
+        let first = &segments[0];
+        assert_eq!(first.entities.len(), first.rows * 8);
+        assert_eq!(first.column(Velocity::ID).unwrap().len(), first.rows * 8);
+    }
+
+    fn write_ids(view: &mut recs::WorldView<'_>, ids: &[Entity]) {
+        let archetype = view.find_or_create_archetype(&[Health::ID]);
+        let reservation = view.reserve(archetype, ids.len());
+        let segment = &reservation.segments()[0];
+        unsafe {
+            std::ptr::copy_nonoverlapping(ids.as_ptr(), segment.entities.as_ptr().cast(), ids.len());
+            std::ptr::write_bytes(segment.column(Health::ID).unwrap().as_ptr(), 0, ids.len() * 4);
+            reservation.commit();
+        }
+    }
+
+    #[test]
+    fn duplicate_ids_crash_and_publish_nothing() {
+        let mut render = World::new();
+        register(&mut render);
+        let mut view = render.view(0);
+        let ids = [Entity::from_parts(5, 1), Entity::from_parts(6, 0), Entity::from_parts(5, 1)];
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            write_ids(&mut view, &ids)
+        }));
+        let message = result.unwrap_err();
+        assert!(message.downcast_ref::<String>().unwrap().contains("already alive"));
+        assert_eq!(view.entity_count(), 0);
+        assert!(!view.is_alive(ids[1]));
+        assert!(view.query::<&Health>().is_empty());
+
+        write_ids(&mut view, &ids[..2]);
+        assert_eq!(view.entity_count(), 2);
+        assert_eq!(view.get::<Health>(ids[0]), Some(&Health(0)));
+    }
+
+    #[test]
+    #[should_panic(expected = "null")]
+    fn null_ids_crash() {
+        let mut render = World::new();
+        register(&mut render);
+        write_ids(&mut render.view(0), &[Entity::NULL]);
+    }
+
+    #[test]
+    fn an_arena_takes_either_spawned_or_streamed_ids_until_cleared() {
+        let mut render = World::new();
+        register(&mut render);
+        let mut view = render.view(0);
+        write_ids(&mut view, &[Entity::from_parts(3, 0)]);
+        let spawn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            view.spawn((Health(1),));
+        }));
+        assert!(spawn.is_err());
+        view.clear();
+        view.spawn((Health(1),));
+        let stream = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            write_ids(&mut view, &[Entity::from_parts(9, 0)]);
+        }));
+        assert!(stream.is_err());
+    }
+
+    #[test]
+    #[should_panic(expected = "has a destructor")]
+    fn components_with_drop_are_refused() {
+        #[recs::component]
+        struct Owned(#[allow(dead_code)] String);
+        let mut world = World::new();
+        world.register::<Owned>();
+        let mut view = world.view(0);
+        let archetype = view.find_or_create_archetype(&[Owned::ID]);
+        view.reserve(archetype, 1);
+    }
+
+    #[test]
+    fn uncommitted_reservations_stay_invisible() {
+        let mut render = World::new();
+        register(&mut render);
+        let mut view = render.view(0);
+        let archetype = view.find_or_create_archetype(&[Health::ID]);
+        drop(view.reserve(archetype, 10));
+        assert_eq!(view.archetype(archetype).len(), 0);
+        assert!(view.archetype(archetype).capacity() >= 10);
+    }
+
+    #[test]
+    fn streaming_into_w_while_r_is_read() {
+        let (sim, _) = sim_world();
+        let mut render = World::with_memory::<3, 0>(ReservedBlock::new(16 << 20));
+        register(&mut render);
+        let render = render;
+        stream(&sim, &render, 1);
+        let query = render.create_query::<&Position>();
+        let expected = render.read(1).query_with(&query).is_empty();
+        assert!(!expected);
+
+        std::thread::scope(|scope| {
+            let (sim, render) = (&sim, &render);
+            scope.spawn(move || {
+                for _ in 0..30 {
+                    stream(sim, render, 0);
+                    stream(sim, render, 2);
+                }
+            });
+            scope.spawn(move || {
+                let reader = render.read(1);
+                for _ in 0..200 {
+                    let mut rows = 0;
+                    reader.query_with(&query).each(|_, _, _| rows += 1);
+                    assert_eq!(rows, reader.entity_count());
+                }
+            });
+        });
+    }
+}

@@ -1,21 +1,23 @@
-//! Typed queries and the per-storage query repository.
+//! Typed queries, world-level query handles, and per-arena match caches.
 
-use std::any::TypeId;
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::fmt;
 use std::marker::PhantomData;
 use std::ptr;
+use std::sync::{Arc, RwLock};
 
 use crate::column::ColumnView;
-use crate::component::{Component, ComponentId, ComponentRegistry};
+use crate::component::{Component, ComponentId, ComponentRegistry, Signature};
 use crate::deferred::Deferred;
 use crate::entity::Entity;
 use crate::storage::{Archetype, ArchetypeId, ArenaId, Storage};
 
 /// Describes the component access shape of a query.
 ///
-/// `&T` is read-only, `&mut T` is writable, and tuples combine shapes.  The
-/// query borrows storage exclusively, so writable access is safe even though
-/// iteration fetches rows through raw pointers.
+/// `&T` is read-only, `&mut T` is writable, and tuples combine shapes. A
+/// query with writable access borrows its arena exclusively, so writable
+/// access is safe even though iteration fetches rows through raw pointers.
 ///
 /// `Fields` is resolved once per archetype.  Iteration then only does pointer
 /// arithmetic per row instead of re-scanning the archetype signature for every
@@ -23,8 +25,7 @@ use crate::storage::{Archetype, ArchetypeId, ArenaId, Storage};
 ///
 /// # Safety
 ///
-/// Registration may only add entries to the registry. The collected types
-/// must include every component accessed, once per access. Implementations
+/// The collected ids must include every component accessed, once per access. Implementations
 /// must fetch only from the supplied row and uphold reference aliasing when
 /// other rows are fetched concurrently. A shape must be safe to compose with
 /// any other shape whose collected component types are disjoint.
@@ -32,9 +33,9 @@ pub unsafe trait QueryData {
     type Item<'a>;
     type Fields<'a>;
 
-    fn register(registry: &mut ComponentRegistry);
-
-    fn collect_types(out: &mut Vec<TypeId>);
+    /// Push the id of every component accessed. Panics if one was never
+    /// registered.
+    fn component_ids(registry: &ComponentRegistry, out: &mut Vec<ComponentId>);
 
     fn resolve<'a>(archetype: &'a Archetype) -> Self::Fields<'a>;
 
@@ -77,9 +78,7 @@ unsafe impl QueryData for Entity {
     type Item<'a> = Entity;
     type Fields<'a> = ColumnView<'a>;
 
-    fn register(_registry: &mut ComponentRegistry) {}
-
-    fn collect_types(_out: &mut Vec<TypeId>) {}
+    fn component_ids(_registry: &ComponentRegistry, _out: &mut Vec<ComponentId>) {}
 
     fn resolve<'a>(archetype: &'a Archetype) -> Self::Fields<'a> {
         archetype.entities().view()
@@ -109,12 +108,8 @@ unsafe impl<T: Component> QueryData for &T {
     type Item<'a> = &'a T;
     type Fields<'a> = ColumnView<'a>;
 
-    fn register(registry: &mut ComponentRegistry) {
-        registry.register::<T>();
-    }
-
-    fn collect_types(out: &mut Vec<TypeId>) {
-        out.push(TypeId::of::<T>());
+    fn component_ids(registry: &ComponentRegistry, out: &mut Vec<ComponentId>) {
+        out.push(registry.expect_id::<T>());
     }
 
     fn resolve<'a>(archetype: &'a Archetype) -> Self::Fields<'a> {
@@ -145,12 +140,8 @@ unsafe impl<T: Component> QueryData for &mut T {
     type Item<'a> = &'a mut T;
     type Fields<'a> = ColumnView<'a>;
 
-    fn register(registry: &mut ComponentRegistry) {
-        registry.register::<T>();
-    }
-
-    fn collect_types(out: &mut Vec<TypeId>) {
-        out.push(TypeId::of::<T>());
+    fn component_ids(registry: &ComponentRegistry, out: &mut Vec<ComponentId>) {
+        out.push(registry.expect_id::<T>());
     }
 
     fn resolve<'a>(archetype: &'a Archetype) -> Self::Fields<'a> {
@@ -184,12 +175,8 @@ macro_rules! impl_query_tuple {
             type Item<'a> = ($($name::Item<'a>,)+);
             type Fields<'a> = ($($name::Fields<'a>,)+);
 
-            fn register(registry: &mut ComponentRegistry) {
-                $($name::register(registry);)+
-            }
-
-            fn collect_types(out: &mut Vec<TypeId>) {
-                $($name::collect_types(out);)+
+            fn component_ids(registry: &ComponentRegistry, out: &mut Vec<ComponentId>) {
+                $($name::component_ids(registry, out);)+
             }
 
             fn resolve<'a>(archetype: &'a Archetype) -> Self::Fields<'a> {
@@ -232,6 +219,353 @@ impl_query_tuple!(A, B, C, D, E, F);
 impl_query_tuple!(A, B, C, D, E, F, G);
 impl_query_tuple!(A, B, C, D, E, F, G, H);
 
+/// A query shape with no writable access, which may run on a shared
+/// [`ReadView`](crate::ReadView) while other threads read the same arena.
+///
+/// # Safety
+///
+/// The shape must never write to a row.
+pub unsafe trait ReadOnlyQueryData: QueryData {}
+
+// SAFETY: copies the entity handle.
+unsafe impl ReadOnlyQueryData for Entity {}
+// SAFETY: shared borrows only.
+unsafe impl<T: Component> ReadOnlyQueryData for &T {}
+
+macro_rules! impl_read_only_tuple {
+    ($($name:ident),+) => {
+        // SAFETY: every field is read-only.
+        unsafe impl<$($name: ReadOnlyQueryData),+> ReadOnlyQueryData for ($($name,)+) {}
+    };
+}
+
+impl_read_only_tuple!(A);
+impl_read_only_tuple!(A, B);
+impl_read_only_tuple!(A, B, C);
+impl_read_only_tuple!(A, B, C, D);
+impl_read_only_tuple!(A, B, C, D, E);
+impl_read_only_tuple!(A, B, C, D, E, F);
+impl_read_only_tuple!(A, B, C, D, E, F, G);
+impl_read_only_tuple!(A, B, C, D, E, F, G, H);
+
+/// Sorted component ids of a typed query shape.
+pub(crate) fn query_ids<Q: QueryData>(registry: &ComponentRegistry) -> Vec<ComponentId> {
+    let mut ids = Vec::new();
+    Q::component_ids(registry, &mut ids);
+    Signature::from_ids(ids).0
+}
+
+// ----------------------------------------------------------------------
+// World-level queries
+// ----------------------------------------------------------------------
+
+/// Which archetypes a world-level query matches: those holding every
+/// component in `all` and, when `any` is non-empty, at least one in `any`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QueryDesc {
+    pub all: Vec<ComponentId>,
+    pub any: Vec<ComponentId>,
+}
+
+impl QueryDesc {
+    /// Archetypes holding every component in `ids`.
+    pub fn all(ids: &[ComponentId]) -> Self {
+        Self {
+            all: ids.to_vec(),
+            any: Vec::new(),
+        }
+    }
+
+    /// Archetypes holding at least one component in `ids`.
+    pub fn any(ids: &[ComponentId]) -> Self {
+        Self {
+            all: Vec::new(),
+            any: ids.to_vec(),
+        }
+    }
+}
+
+pub(crate) struct QueryDef {
+    all: Vec<ComponentId>,
+    any: Vec<ComponentId>,
+}
+
+impl QueryDef {
+    pub(crate) fn all(&self) -> &[ComponentId] {
+        &self.all
+    }
+
+    fn matches(&self, archetype: &Archetype) -> bool {
+        let signature = archetype.signature();
+        self.all.iter().all(|id| signature.contains(*id))
+            && (self.any.is_empty() || self.any.iter().any(|id| signature.contains(*id)))
+    }
+
+    /// The requested components the archetype holds, sorted.
+    fn held(&self, archetype: &Archetype) -> Vec<ComponentId> {
+        let signature = archetype.signature();
+        let mut held: Vec<ComponentId> = self
+            .all
+            .iter()
+            .chain(&self.any)
+            .copied()
+            .filter(|id| signature.contains(*id))
+            .collect();
+        held.sort_unstable();
+        held.dedup();
+        held
+    }
+}
+
+/// Handle of a world-level query. Copying it is free; running a deleted
+/// query, or a handle whose slot was reused, panics.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct QueryId {
+    slot: u32,
+    generation: u32,
+}
+
+impl fmt::Debug for QueryId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "QueryId({}:gen{})", self.slot, self.generation)
+    }
+}
+
+/// A [`QueryId`] that remembers its typed shape `Q`.
+pub struct QueryHandle<Q> {
+    id: QueryId,
+    marker: PhantomData<fn() -> Q>,
+}
+
+impl<Q> QueryHandle<Q> {
+    pub fn id(&self) -> QueryId {
+        self.id
+    }
+}
+
+impl<Q> Clone for QueryHandle<Q> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<Q> Copy for QueryHandle<Q> {}
+
+impl<Q> fmt::Debug for QueryHandle<Q> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.id.fmt(f)
+    }
+}
+
+impl<Q> From<QueryHandle<Q>> for QueryId {
+    fn from(handle: QueryHandle<Q>) -> Self {
+        handle.id
+    }
+}
+
+struct QuerySlot {
+    generation: u32,
+    def: Option<Arc<QueryDef>>,
+}
+
+/// The world's queries, created and deleted through `&World` from any thread.
+///
+/// A run takes a short shared lock to fetch the definition and keeps its own
+/// reference while it iterates, so deleting a query never frees a definition
+/// that a thread is still running. Match lists are cached per arena, inside
+/// each arena's storage.
+#[derive(Default)]
+pub(crate) struct QueryRegistry {
+    slots: RwLock<(Vec<QuerySlot>, Vec<u32>)>,
+}
+
+impl QueryRegistry {
+    pub(crate) fn create(&self, desc: QueryDesc, registry: &ComponentRegistry) -> QueryId {
+        for id in desc.all.iter().chain(&desc.any) {
+            registry.info(*id);
+        }
+        let all = Signature::from_ids(desc.all).0;
+        let mut any = desc.any;
+        any.sort_unstable();
+        any.dedup();
+        let def = Arc::new(QueryDef { all, any });
+        let mut guard = self.slots.write().unwrap_or_else(|poison| poison.into_inner());
+        let (slots, free) = &mut *guard;
+        let slot = match free.pop() {
+            Some(slot) => slot,
+            None => {
+                slots.push(QuerySlot {
+                    generation: 0,
+                    def: None,
+                });
+                u32::try_from(slots.len() - 1).expect("query slots exhausted")
+            }
+        };
+        let entry = &mut slots[slot as usize];
+        entry.def = Some(def);
+        QueryId {
+            slot,
+            generation: entry.generation,
+        }
+    }
+
+    pub(crate) fn typed<Q: QueryData>(&self, registry: &ComponentRegistry) -> QueryHandle<Q> {
+        QueryHandle {
+            id: self.create(QueryDesc::all(&query_ids::<Q>(registry)), registry),
+            marker: PhantomData,
+        }
+    }
+
+    /// Mark the query deleted. Threads already running it finish normally;
+    /// its definition is freed when the last of them returns.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the query was already deleted.
+    pub(crate) fn delete(&self, id: QueryId) {
+        let mut guard = self.slots.write().unwrap_or_else(|poison| poison.into_inner());
+        let (slots, free) = &mut *guard;
+        let entry = slots
+            .get_mut(id.slot as usize)
+            .filter(|entry| entry.generation == id.generation && entry.def.is_some())
+            .unwrap_or_else(|| panic!("{id:?} was already deleted"));
+        entry.def = None;
+        // A slot whose generation would wrap is retired, not reused.
+        if let Some(next) = entry.generation.checked_add(1) {
+            entry.generation = next;
+            free.push(id.slot);
+        }
+    }
+
+    pub(crate) fn get(&self, id: QueryId) -> Arc<QueryDef> {
+        let guard = self.slots.read().unwrap_or_else(|poison| poison.into_inner());
+        guard
+            .0
+            .get(id.slot as usize)
+            .filter(|entry| entry.generation == id.generation)
+            .and_then(|entry| entry.def.clone())
+            .unwrap_or_else(|| panic!("{id:?} was deleted"))
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        let guard = self.slots.read().unwrap_or_else(|poison| poison.into_inner());
+        guard.0.iter().filter(|entry| entry.def.is_some()).count()
+    }
+}
+
+/// One arena's match lists for world-level queries, indexed by query slot.
+///
+/// Archetypes are never removed, so a list is extended by scanning only the
+/// archetypes created since it was last updated. Only writable access updates
+/// the cache; a read view whose cache is missing or behind scans without
+/// storing the result.
+#[derive(Default)]
+pub(crate) struct QueryMatchCache {
+    slots: Vec<Option<CachedMatch>>,
+}
+
+struct CachedMatch {
+    generation: u32,
+    scanned: usize,
+    archetypes: Vec<ArchetypeId>,
+}
+
+impl QueryMatchCache {
+    pub(crate) fn update(&mut self, id: QueryId, def: &QueryDef, archetypes: &[Archetype]) {
+        let slot = id.slot as usize;
+        if self.slots.len() <= slot {
+            self.slots.resize_with(slot + 1, || None);
+        }
+        let entry = self.slots[slot].get_or_insert_with(|| CachedMatch {
+            generation: id.generation,
+            scanned: 0,
+            archetypes: Vec::new(),
+        });
+        if entry.generation != id.generation {
+            *entry = CachedMatch {
+                generation: id.generation,
+                scanned: 0,
+                archetypes: Vec::new(),
+            };
+        }
+        for archetype in &archetypes[entry.scanned..] {
+            if def.matches(archetype) {
+                entry.archetypes.push(archetype.id());
+            }
+        }
+        entry.scanned = archetypes.len();
+    }
+
+    /// The cached list, if it is current for `archetypes`.
+    pub(crate) fn get(&self, id: QueryId, archetype_count: usize) -> Option<&[ArchetypeId]> {
+        let entry = self.slots.get(id.slot as usize)?.as_ref()?;
+        (entry.generation == id.generation && entry.scanned == archetype_count)
+            .then_some(&entry.archetypes[..])
+    }
+}
+
+/// Archetypes of `storage` that `def` matches, from the cache or a scan.
+pub(crate) fn matches_shared<'s>(
+    storage: &'s Storage,
+    id: QueryId,
+    def: &QueryDef,
+) -> Cow<'s, [ArchetypeId]> {
+    match storage.query_matches.get(id, storage.archetypes.len()) {
+        Some(cached) => Cow::Borrowed(cached),
+        None => Cow::Owned(
+            storage
+                .archetypes
+                .iter()
+                .filter(|archetype| def.matches(archetype))
+                .map(Archetype::id)
+                .collect(),
+        ),
+    }
+}
+
+/// Archetypes of `storage` that `def` matches, updating the cache.
+pub(crate) fn matches_mut<'s>(
+    storage: &'s mut Storage,
+    id: QueryId,
+    def: &QueryDef,
+) -> (&'s Storage, &'s [ArchetypeId]) {
+    storage.query_matches.update(id, def, &storage.archetypes);
+    let storage: &'s Storage = storage;
+    let matched = storage
+        .query_matches
+        .get(id, storage.archetypes.len())
+        .expect("cache was just updated");
+    (storage, matched)
+}
+
+/// One archetype matched by an untyped query.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArchetypeMatch {
+    pub archetype: ArchetypeId,
+    /// Rows the archetype holds now.
+    pub rows: usize,
+    /// The query's components that the archetype holds, sorted by id.
+    pub components: Vec<ComponentId>,
+}
+
+pub(crate) fn describe_matches(
+    storage: &Storage,
+    def: &QueryDef,
+    archetypes: &[ArchetypeId],
+) -> Vec<ArchetypeMatch> {
+    archetypes
+        .iter()
+        .map(|id| {
+            let archetype = storage.archetype(*id);
+            ArchetypeMatch {
+                archetype: *id,
+                rows: archetype.len(),
+                components: def.held(archetype),
+            }
+        })
+        .collect()
+}
+
 /// Caches archetype matches per query shape for one storage arena.
 ///
 /// The repository is intentionally per-storage: the same query interface can
@@ -246,21 +580,17 @@ impl QueryRepository {
         Self::default()
     }
 
-    pub(crate) fn match_ids(
-        &mut self,
-        archetypes: &[Archetype],
-        ids: &[ComponentId],
-    ) -> Vec<ArchetypeId> {
-        if let Some(cached) = self.cache.get(ids) {
-            return cached.clone();
+    /// Cache the archetypes matching `ids`.
+    pub(crate) fn update(&mut self, archetypes: &[Archetype], ids: &[ComponentId]) {
+        if self.cache.contains_key(ids) {
+            return;
         }
-        let matched: Vec<ArchetypeId> = archetypes
-            .iter()
-            .filter(|archetype| ids.iter().all(|id| archetype.signature().contains(*id)))
-            .map(|archetype| archetype.id())
-            .collect();
-        self.cache.insert(ids.to_vec(), matched.clone());
-        matched
+        let matched = scan_all(archetypes, ids);
+        self.cache.insert(ids.to_vec(), matched);
+    }
+
+    pub(crate) fn get(&self, ids: &[ComponentId]) -> Option<&[ArchetypeId]> {
+        self.cache.get(ids).map(Vec::as_slice)
     }
 
     pub fn cached_query_count(&self) -> usize {
@@ -272,18 +602,62 @@ impl QueryRepository {
     }
 }
 
+fn scan_all(archetypes: &[Archetype], ids: &[ComponentId]) -> Vec<ArchetypeId> {
+    archetypes
+        .iter()
+        .filter(|archetype| ids.iter().all(|id| archetype.signature().contains(*id)))
+        .map(Archetype::id)
+        .collect()
+}
+
+/// Archetypes matching `ids` from the repository, or a scan on a miss.
+pub(crate) fn repository_matches_shared<'s>(
+    storage: &'s Storage,
+    ids: &[ComponentId],
+) -> Cow<'s, [ArchetypeId]> {
+    match storage.queries.get(ids) {
+        Some(cached) => Cow::Borrowed(cached),
+        None => Cow::Owned(scan_all(&storage.archetypes, ids)),
+    }
+}
+
+/// Archetypes matching `ids`, cached in the repository.
+pub(crate) fn repository_matches_mut<'s>(
+    storage: &'s mut Storage,
+    ids: &[ComponentId],
+) -> (&'s Storage, &'s [ArchetypeId]) {
+    storage.queries.update(&storage.archetypes, ids);
+    let storage: &'s Storage = storage;
+    let matched = storage.queries.get(ids).expect("repository was just updated");
+    (storage, matched)
+}
+
 /// A query over one storage arena.
+///
+/// A query with writable access is built from a writable view, which borrows
+/// the arena exclusively; a read-only one can be built from a shared
+/// [`ReadView`](crate::ReadView).
 pub struct Query<'w, Q: QueryData> {
-    storage: &'w mut Storage,
-    archetypes: Vec<ArchetypeId>,
+    storage: &'w Storage,
+    archetypes: Cow<'w, [ArchetypeId]>,
+    ids: Vec<ComponentId>,
     marker: PhantomData<fn() -> Q>,
 }
 
 impl<'w, Q: QueryData> Query<'w, Q> {
-    pub(crate) fn new(storage: &'w mut Storage, archetypes: Vec<ArchetypeId>) -> Self {
+    /// # Safety
+    ///
+    /// Unless `Q` is read-only, nothing else may access the storage's rows
+    /// for `'w`.
+    pub(crate) unsafe fn new(
+        storage: &'w Storage,
+        archetypes: Cow<'w, [ArchetypeId]>,
+        ids: Vec<ComponentId>,
+    ) -> Self {
         Self {
             storage,
             archetypes,
+            ids,
             marker: PhantomData,
         }
     }
@@ -322,7 +696,7 @@ impl<'w, Q: QueryData> Query<'w, Q> {
         F: for<'a> FnMut(Entity, Q::Item<'a>, &mut Deferred),
     {
         let mut deferred = Deferred::for_query(self.storage);
-        for archetype_id in &self.archetypes {
+        for archetype_id in self.archetypes.iter() {
             let archetype = &self.storage.archetypes[archetype_id.0 as usize];
             let len = archetype.len();
             if len == 0 {
@@ -370,10 +744,8 @@ impl<'w, Q: QueryData> Query<'w, Q> {
         // is one of its N threads and is not counted twice.
         let workers =
             pool.current_num_threads() + usize::from(pool.current_thread_index().is_none());
-        let mut query_types = Vec::new();
-        Q::collect_types(&mut query_types);
         let mut tasks = Vec::new();
-        for archetype_id in &self.archetypes {
+        for archetype_id in self.archetypes.iter() {
             let archetype = &self.storage.archetypes[archetype_id.0 as usize];
             let len = archetype.len();
             if len == 0 {
@@ -382,7 +754,7 @@ impl<'w, Q: QueryData> Query<'w, Q> {
             let chunk = parallel_task_rows(
                 len,
                 archetype.row_page_size(),
-                archetype.row_bytes_for(&query_types),
+                archetype.row_bytes_for(&self.ids),
                 workers,
             );
             let mut start = 0;
@@ -397,7 +769,7 @@ impl<'w, Q: QueryData> Query<'w, Q> {
             }
         }
 
-        let storage: &Storage = &*self.storage;
+        let storage: &Storage = self.storage;
         let f = &f;
         let tasks = &tasks;
         // Every participant claims the next task from a shared counter until

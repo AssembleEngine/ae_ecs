@@ -1,20 +1,133 @@
 //! Component registration, archetype signatures, and bundles.
+//!
+//! Components are registered up front. Each one has a name (the bare struct
+//! name by default) and a stable [`ComponentId`]: the FNV-1a 64 hash of that
+//! name, the same as AssembleEngine's `ae_abi::name_id`, unless overridden. The
+//! same component therefore has the same id in every world, so a sim world and
+//! a render world can match archetypes by id alone.
 
 use std::alloc::Layout;
 use std::any::TypeId;
 use std::collections::HashMap;
+use std::fmt;
 use std::mem;
 
 use crate::entity::Entity;
 use crate::storage::{Archetype, Storage};
 
+/// FNV-1a 64 of `name`: the default [`ComponentId`] of a component.
+pub const fn name_id(name: &str) -> u64 {
+    let bytes = name.as_bytes();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut i = 0;
+    while i < bytes.len() {
+        hash ^= bytes[i] as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        i += 1;
+    }
+    hash
+}
+
 /// Marker trait for values that can be stored in an archetype column.
 ///
-/// Implement it with `#[recs::component]`.  The attribute also selects the
-/// column page size for that component; `0` means a contiguous vector.
+/// Implement it with `#[recs::component]`, which sets the name to the bare
+/// type name and takes optional `name = "..."`, `id = N`, `views = MASK` and
+/// `page_size = N` arguments.
 pub trait Component: Send + Sync + 'static {
+    /// Name the component is registered under.
+    const NAME: &'static str;
+    /// Stable id; by default the FNV-1a 64 hash of [`Self::NAME`].
+    const ID: ComponentId = ComponentId::of_name(Self::NAME);
+    /// Opaque views bitmask. recs gives the bits no meaning.
+    const VIEWS: u32 = 0;
     /// Elements per component column page. `0` means contiguous vector storage.
     const PAGE_SIZE: usize = 0;
+}
+
+/// A component's stable id, the same in every world that registers it.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ComponentId(pub(crate) u64);
+
+impl ComponentId {
+    /// The default id of a component named `name`.
+    pub const fn of_name(name: &str) -> Self {
+        Self(name_id(name))
+    }
+
+    pub const fn from_raw(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+}
+
+impl fmt::Debug for ComponentId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ComponentId({:#018x})", self.0)
+    }
+}
+
+/// Describes a component registered at runtime by name and layout.
+///
+/// Runtime components have no Rust type and no destructor. They are reached
+/// through untyped APIs: ids, segments and the bulk write path.
+#[derive(Clone, Debug)]
+pub struct ComponentDesc {
+    pub name: String,
+    /// Stable id; `None` hashes the name.
+    pub id: Option<ComponentId>,
+    pub layout: Layout,
+    pub page_size: usize,
+    pub views: u32,
+}
+
+impl ComponentDesc {
+    pub fn new(name: impl Into<String>, layout: Layout) -> Self {
+        Self {
+            name: name.into(),
+            id: None,
+            layout,
+            page_size: 0,
+            views: 0,
+        }
+    }
+
+    pub fn id(mut self, id: ComponentId) -> Self {
+        self.id = Some(id);
+        self
+    }
+
+    pub fn page_size(mut self, page_size: usize) -> Self {
+        self.page_size = page_size;
+        self
+    }
+
+    pub fn views(mut self, views: u32) -> Self {
+        self.views = views;
+        self
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ComponentInfo {
+    pub id: ComponentId,
+    /// The Rust type, or `None` for a runtime component.
+    pub type_id: Option<TypeId>,
+    pub name: Box<str>,
+    pub layout: Layout,
+    pub page_size: usize,
+    pub views: u32,
+    pub(crate) drop_fn: Option<unsafe fn(*mut u8)>,
+}
+
+impl ComponentInfo {
+    /// Whether values can be copied as raw bytes: the component has no
+    /// destructor.
+    pub fn is_plain_data(&self) -> bool {
+        self.drop_fn.is_none()
+    }
 }
 
 /// An owned component value that can be passed through a runtime-ID API.
@@ -29,42 +142,34 @@ impl ComponentValue {
         self.0.component_type()
     }
 
-    pub(crate) fn register(&self, registry: &mut ComponentRegistry) -> ComponentId {
-        self.0.register(registry)
+    pub(crate) fn id(&self, registry: &ComponentRegistry) -> ComponentId {
+        self.0.id(registry)
     }
 
     pub(crate) fn write(self, archetype: &mut Archetype, row: usize) {
         self.0.write(archetype, row);
     }
 
-    pub(crate) fn insert(
-        self,
-        storage: &mut Storage,
-        registry: &mut ComponentRegistry,
-        entity: Entity,
-    ) {
+    pub(crate) fn insert(self, storage: &mut Storage, registry: &ComponentRegistry, entity: Entity) {
         self.0.insert(storage, registry, entity);
     }
 
-    pub(crate) fn assert_type(&self, id: ComponentId, type_id: TypeId) {
+    pub(crate) fn assert_type(&self, id: ComponentId, registry: &ComponentRegistry) {
+        let info = registry.info(id);
         assert_eq!(
-            self.type_id(),
-            type_id,
-            "component value type does not match {id:?}"
+            Some(self.type_id()),
+            info.type_id,
+            "component value type does not match `{}`",
+            info.name
         );
     }
 }
 
 trait ErasedComponent: Send + Sync {
     fn component_type(&self) -> TypeId;
-    fn register(&self, registry: &mut ComponentRegistry) -> ComponentId;
+    fn id(&self, registry: &ComponentRegistry) -> ComponentId;
     fn write(self: Box<Self>, archetype: &mut Archetype, row: usize);
-    fn insert(
-        self: Box<Self>,
-        storage: &mut Storage,
-        registry: &mut ComponentRegistry,
-        entity: Entity,
-    );
+    fn insert(self: Box<Self>, storage: &mut Storage, registry: &ComponentRegistry, entity: Entity);
 }
 
 impl<T: Component> ErasedComponent for T {
@@ -72,20 +177,15 @@ impl<T: Component> ErasedComponent for T {
         TypeId::of::<T>()
     }
 
-    fn register(&self, registry: &mut ComponentRegistry) -> ComponentId {
-        registry.register::<T>()
+    fn id(&self, registry: &ComponentRegistry) -> ComponentId {
+        registry.expect_id::<T>()
     }
 
     fn write(self: Box<Self>, archetype: &mut Archetype, row: usize) {
         archetype.write_component(row, *self);
     }
 
-    fn insert(
-        self: Box<Self>,
-        storage: &mut Storage,
-        registry: &mut ComponentRegistry,
-        entity: Entity,
-    ) {
+    fn insert(self: Box<Self>, storage: &mut Storage, registry: &ComponentRegistry, entity: Entity) {
         storage.insert_component(registry, entity, *self);
     }
 }
@@ -99,20 +199,7 @@ pub trait EntityStorage {
     const PAGE_SIZE: usize = 0;
 }
 
-/// A component's ID within the world or registry that registered it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ComponentId(pub(crate) u32);
-
-#[derive(Clone, Debug)]
-pub struct ComponentInfo {
-    pub id: ComponentId,
-    pub type_id: TypeId,
-    pub name: &'static str,
-    pub layout: Layout,
-    pub page_size: usize,
-    pub(crate) drop_fn: Option<unsafe fn(*mut u8)>,
-}
-
+/// A sorted, duplicate-free set of component ids.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Signature(pub(crate) Vec<ComponentId>);
 
@@ -133,7 +220,12 @@ impl Signature {
         self.0.binary_search(&id).is_ok()
     }
 
-    pub(crate) fn from_ids(mut ids: Vec<ComponentId>) -> Self {
+    /// Sort `ids` into a signature.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an id appears twice.
+    pub fn from_ids(mut ids: Vec<ComponentId>) -> Self {
         ids.sort_unstable();
         let before = ids.len();
         ids.dedup();
@@ -146,10 +238,22 @@ impl Signature {
     }
 }
 
+/// The components of a world: registered up front, looked up by type, id or
+/// name.
 #[derive(Default)]
 pub struct ComponentRegistry {
-    by_type: HashMap<TypeId, ComponentId>,
     infos: Vec<ComponentInfo>,
+    by_id: HashMap<ComponentId, usize>,
+    by_type: HashMap<TypeId, ComponentId>,
+    by_name: HashMap<Box<str>, ComponentId>,
+}
+
+/// What [`ComponentRegistry::insert`] did.
+pub(crate) enum Registered {
+    New,
+    Existing,
+    /// A runtime component of the same name and layout gained this Rust type.
+    AttachedType,
 }
 
 impl ComponentRegistry {
@@ -157,47 +261,176 @@ impl ComponentRegistry {
         Self::default()
     }
 
+    /// Register `T`. Registering it again returns the same id.
+    ///
+    /// # Panics
+    ///
+    /// Panics if another component already uses `T`'s name or id.
     pub fn register<T: Component>(&mut self) -> ComponentId {
+        self.register_typed::<T>().0
+    }
+
+    pub(crate) fn register_typed<T: Component>(&mut self) -> (ComponentId, Registered) {
         if let Some(id) = self.by_type.get(&TypeId::of::<T>()) {
-            return *id;
+            return (*id, Registered::Existing);
         }
-
         unsafe fn drop_ptr<T>(ptr: *mut u8) {
-            std::ptr::drop_in_place(ptr as *mut T);
+            unsafe { std::ptr::drop_in_place(ptr as *mut T) };
         }
-
-        let id = ComponentId(self.infos.len() as u32);
+        assert!(
+            T::PAGE_SIZE == 0 || T::PAGE_SIZE.is_power_of_two(),
+            "component page size must be 0 or a power of two"
+        );
         let info = ComponentInfo {
-            id,
-            type_id: TypeId::of::<T>(),
-            name: std::any::type_name::<T>(),
+            id: T::ID,
+            type_id: Some(TypeId::of::<T>()),
+            name: T::NAME.into(),
             layout: Layout::new::<T>(),
             page_size: T::PAGE_SIZE,
+            views: T::VIEWS,
             drop_fn: if mem::needs_drop::<T>() {
                 Some(drop_ptr::<T> as unsafe fn(*mut u8))
             } else {
                 None
             },
         };
-        self.infos.push(info);
-        self.by_type.insert(TypeId::of::<T>(), id);
+        let registered = self.insert(info);
+        (T::ID, registered)
+    }
+
+    /// Register a component by name and layout, with no Rust type.
+    ///
+    /// Registering the same name, id and layout again returns the same id.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the name or id is taken by a different component, or the page
+    /// size is neither 0 nor a power of two.
+    pub fn register_dynamic(&mut self, desc: ComponentDesc) -> ComponentId {
+        assert!(
+            desc.page_size == 0 || desc.page_size.is_power_of_two(),
+            "component page size must be 0 or a power of two"
+        );
+        let id = desc.id.unwrap_or_else(|| ComponentId::of_name(&desc.name));
+        self.insert(ComponentInfo {
+            id,
+            type_id: None,
+            name: desc.name.into(),
+            layout: desc.layout,
+            page_size: desc.page_size,
+            views: desc.views,
+            drop_fn: None,
+        });
         id
+    }
+
+    fn insert(&mut self, info: ComponentInfo) -> Registered {
+        if let Some(&index) = self.by_id.get(&info.id) {
+            let existing = &mut self.infos[index];
+            assert!(
+                existing.name == info.name,
+                "components `{}` and `{}` both have id {:#018x}; give one of them an explicit \
+                 `id = ...`",
+                existing.name,
+                info.name,
+                info.id.0
+            );
+            assert!(
+                (existing.layout, existing.page_size, existing.views)
+                    == (info.layout, info.page_size, info.views),
+                "component `{}` is registered twice with different layouts, page sizes or views",
+                info.name
+            );
+            return match (existing.type_id, info.type_id) {
+                (Some(a), Some(b)) => {
+                    assert!(a == b, "component `{}` is registered by two Rust types", info.name);
+                    Registered::Existing
+                }
+                (None, Some(type_id)) => {
+                    assert!(
+                        info.drop_fn.is_none(),
+                        "component `{}` was registered at runtime and its Rust type needs Drop",
+                        info.name
+                    );
+                    existing.type_id = Some(type_id);
+                    self.by_type.insert(type_id, info.id);
+                    Registered::AttachedType
+                }
+                (_, None) => Registered::Existing,
+            };
+        }
+        if let Some(other) = self.by_name.get(&info.name) {
+            panic!(
+                "component `{}` is registered twice, with ids {:#018x} and {:#018x}",
+                info.name, other.0, info.id.0
+            );
+        }
+        self.by_id.insert(info.id, self.infos.len());
+        self.by_name.insert(info.name.clone(), info.id);
+        if let Some(type_id) = info.type_id {
+            self.by_type.insert(type_id, info.id);
+        }
+        self.infos.push(info);
+        Registered::New
     }
 
     pub fn id_of<T: Component>(&self) -> Option<ComponentId> {
         self.by_type.get(&TypeId::of::<T>()).copied()
     }
 
+    /// The id of `T`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `T` was never registered.
+    #[inline]
+    pub fn expect_id<T: Component>(&self) -> ComponentId {
+        match self.by_type.get(&TypeId::of::<T>()) {
+            Some(id) => *id,
+            None => unregistered(T::NAME),
+        }
+    }
+
     pub fn id_for_type(&self, type_id: TypeId) -> Option<ComponentId> {
         self.by_type.get(&type_id).copied()
     }
 
-    pub fn info(&self, id: ComponentId) -> &ComponentInfo {
-        &self.infos[id.0 as usize]
+    pub fn id_by_name(&self, name: &str) -> Option<ComponentId> {
+        self.by_name.get(name).copied()
     }
 
-    pub fn type_id(&self, id: ComponentId) -> TypeId {
-        self.infos[id.0 as usize].type_id
+    pub fn contains(&self, id: ComponentId) -> bool {
+        self.by_id.contains_key(&id)
+    }
+
+    pub fn get(&self, id: ComponentId) -> Option<&ComponentInfo> {
+        self.by_id.get(&id).map(|index| &self.infos[*index])
+    }
+
+    /// # Panics
+    ///
+    /// Panics if `id` was never registered.
+    pub fn info(&self, id: ComponentId) -> &ComponentInfo {
+        self.get(id)
+            .unwrap_or_else(|| panic!("component {id:?} was never registered"))
+    }
+
+    pub fn type_id(&self, id: ComponentId) -> Option<TypeId> {
+        self.info(id).type_id
+    }
+
+    /// Components whose views mask shares a bit with `mask`, in registration
+    /// order.
+    pub fn with_views(&self, mask: u32) -> Vec<ComponentId> {
+        self.infos
+            .iter()
+            .filter(|info| info.views & mask != 0)
+            .map(|info| info.id)
+            .collect()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &ComponentInfo> {
+        self.infos.iter()
     }
 
     pub fn len(&self) -> usize {
@@ -209,6 +442,12 @@ impl ComponentRegistry {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn unregistered(name: &str) -> ! {
+    panic!("component `{name}` was never registered; register it up front with World::register")
+}
+
 /// A set of component values that can initialize a row.
 ///
 /// Tuples up to eight components are supported.  A single component is written
@@ -216,14 +455,14 @@ impl ComponentRegistry {
 ///
 /// # Safety
 ///
-/// Registration may only add entries to the registry. The registered and
-/// collected types must describe the components written.
+/// The collected ids must describe the components written, once each.
 /// A successful write must initialize every declared component exactly once at
 /// the supplied row. On unwind, the storage may discard partial values without
 /// dropping them. Implementations must leave every other row unchanged.
 pub unsafe trait Bundle: Send + 'static {
-    fn register(registry: &mut ComponentRegistry);
-    fn collect_types(out: &mut Vec<TypeId>);
+    /// Push the id of every component in the bundle. Panics if one was never
+    /// registered.
+    fn component_ids(registry: &ComponentRegistry, out: &mut Vec<ComponentId>);
     /// # Safety
     ///
     /// The archetype must match this bundle's signature and the row must be
@@ -233,9 +472,7 @@ pub unsafe trait Bundle: Send + 'static {
 
 // SAFETY: The empty bundle declares and writes no components.
 unsafe impl Bundle for () {
-    fn register(_registry: &mut ComponentRegistry) {}
-
-    fn collect_types(_out: &mut Vec<TypeId>) {}
+    fn component_ids(_registry: &ComponentRegistry, _out: &mut Vec<ComponentId>) {}
 
     unsafe fn write(self, _archetype: &mut Archetype, _row: usize) {}
 }
@@ -245,12 +482,8 @@ macro_rules! impl_bundle_tuple {
         // SAFETY: Each declared component is written once. Storage rejects
         // duplicate types before reserving a row.
         unsafe impl<$($name: Component),+> Bundle for ($($name,)+) {
-            fn register(registry: &mut ComponentRegistry) {
-                $(registry.register::<$name>();)+
-            }
-
-            fn collect_types(out: &mut Vec<TypeId>) {
-                $(out.push(TypeId::of::<$name>());)+
+            fn component_ids(registry: &ComponentRegistry, out: &mut Vec<ComponentId>) {
+                $(out.push(registry.expect_id::<$name>());)+
             }
 
             #[allow(non_snake_case)]
@@ -270,3 +503,24 @@ impl_bundle_tuple!(A, B, C, D, E);
 impl_bundle_tuple!(A, B, C, D, E, F);
 impl_bundle_tuple!(A, B, C, D, E, F, G);
 impl_bundle_tuple!(A, B, C, D, E, F, G, H);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn name_id_matches_fnv1a_64() {
+        assert_eq!(name_id(""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(name_id("a"), 0xaf63_dc4c_8601_ec8c);
+        assert_eq!(name_id("foobar"), 0x8594_4171_f739_67e8);
+    }
+
+    #[test]
+    #[should_panic(expected = "both have id")]
+    fn id_collisions_name_both_components() {
+        let mut registry = ComponentRegistry::new();
+        let layout = Layout::new::<u32>();
+        registry.register_dynamic(ComponentDesc::new("A", layout).id(ComponentId::from_raw(7)));
+        registry.register_dynamic(ComponentDesc::new("B", layout).id(ComponentId::from_raw(7)));
+    }
+}

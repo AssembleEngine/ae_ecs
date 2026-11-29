@@ -1,6 +1,6 @@
 # recs for AssembleEngine: memory, views and streaming
 
-Status: agreed design, not implemented yet · 2026-11-29
+Status: implemented in recs · 2026-11-30
 
 recs replaces Flecs in AssembleEngine. It runs on the host, the same way Flecs
 does today. Its entity and component columns live inside a WASM guest's linear
@@ -62,12 +62,19 @@ The `World` constructor takes one memory block through a trait, and every arena
 in the world allocates from it.
 
 ```rust
-trait MemoryBlock {
+unsafe trait MemoryBlock: Send + 'static {
     fn base(&self) -> NonNull<u8>;          // never moves
     fn len(&self) -> usize;
     fn resize(&mut self, new_len: usize) -> bool;
 }
+
+let world = World::with_memory::<3, 0>(block);   // 3 arenas, vector entities
 ```
+
+The trait is `unsafe` because recs relies on the implementation's promises:
+the range is valid, used by nothing else, and keeps its contents when it
+grows. recs ships `ReservedBlock`, a heap buffer that grows up to a fixed
+capacity, for tests and tools.
 
 - **Growth.** The block is one range that grows at its end; its base never
   moves. When recs' own allocation fails, it calls `resize` to ask for more. If
@@ -76,8 +83,11 @@ trait MemoryBlock {
   pages in as needed.
 - **One shared allocator.** It is owned by the world and serves all N arenas
   (W, R and M in the render world), with no fixed share or reservation per
-  arena. It can free memory, and freed blocks go back to the shared pool. The
-  allocator doesn't need to be deterministic.
+  arena. It can free memory, and freed blocks go back to the shared pool. It
+  is a buddy allocator (power-of-two blocks from 16 bytes, naturally aligned,
+  lowest address reused first), so it is deterministic too. Its free lists live
+  on the host heap; nothing but column bytes is written into the block. Free
+  blocks at the top merge back into the unused tail.
 - **What lives in the block:** entity columns and component columns.
 - **What stays on the host heap:** entity indices, archetype tables and other
   metadata.
@@ -105,8 +115,9 @@ same in every world.
 - **Up front only.** Using a component that was never registered crashes.
 - **Name:** the bare struct name, for example `Position`, overridable with
   `#[recs::component(name = "...")]`.
-- **Stable id:** `ComponentId(u32)` is the FNV-1a hash of the name, overridable
-  with `#[recs::component(id = N)]`.
+- **Stable id:** `ComponentId(u64)` is the FNV-1a 64 hash of the name, the
+  same function as AssembleEngine's `ae_abi::name_id`, overridable with
+  `#[recs::component(id = N)]`.
   - Render never needs to look up components by name, because the sim's ids are
     valid there too.
   - Internally each id maps to a dense index for fast column lookup.
@@ -114,6 +125,9 @@ same in every world.
   explicit `id`, crash at registration, and the message names both. Fix it by
   hand with `id = N`. Both worlds register from the same crate, so both always
   hit the same collision.
+- **Typed access** finds a column by the type's id and then checks its
+  `TypeId`, so a second type that happens to share an id is never mistaken for
+  the registered one.
 - **Views bitmask:** `#[recs::component(views = A | B)]` stores a `u32` per
   component, like AssembleEngine's `#[field(view = ...)]` but for the whole
   component.
@@ -138,9 +152,12 @@ different threads at the same time.
   the same time; for example, W is written while R is read. This is required
   behaviour.
 - **Rotation is outside recs.** AssembleEngine decides which index is W, R or M
-  and passes it in. recs doesn't check how the arenas are used. A writer and a
-  reader on the same arena must not happen, but guarding against it isn't recs'
-  job.
+  and passes it in.
+- **Checked views.** `world.write(i)` and `world.read(i)` take views through
+  `&World`. Each arena has an atomic flag, checked once when a view is created:
+  either one writable view or any number of read views, and a conflicting view
+  panics. That catches a rotation bug at the moment it happens, and it makes
+  `write` safe. `world.view(i)` through `&mut World` needs no check.
 - **Within one arena:** several threads may write rows of existing columns in
   parallel. Structural changes happen on one thread. Deferred changes apply
   after each parallel section, when there are any.
@@ -158,7 +175,11 @@ different threads at the same time.
 Queries form one thread-safe interface at the world level and work on any arena.
 
 - **Create and delete** through `&World`, from any thread. They lock
-  internally; running a query takes no lock.
+  internally. Running a query takes a short shared lock to fetch its
+  definition, then none while iterating.
+- **Match lists live per arena.** They are extended as new archetypes appear
+  and updated only through writable views, so W creating an archetype never
+  touches R. A read view whose cached list is behind scans without caching.
 - **Fixed once created.** You add and remove queries; there is no modify.
 - **Delayed deletion.** Deleting a query marks it deleted at once. It is freed
   when no thread is running it any more.
@@ -219,8 +240,13 @@ sequenceDiagram
 - **Entity ids are kept.** Sim entity ids are written into the render entity
   column unchanged.
 - **Plain data only.** Bulk raw access (segments and `reserve`) is allowed only
-  for components without `Drop`. Any other component crashes when the
-  archetype is set up.
+  for components without `Drop`. Any other component crashes when segments or
+  a reservation are requested for its archetype.
+- **One id source per arena.** An arena takes either ids it allocates itself
+  (`spawn`) or streamed ids (`commit`) until it is cleared, so the two never
+  collide.
+- **`commit` is `unsafe`.** The caller promises every byte was written with a
+  valid value. Dropping a reservation without committing discards its rows.
 - **W is rebuilt by AssembleEngine.** recs provides a fast `clear()`, but
   whether W is fully rebuilt each frame is up to AssembleEngine.
 
@@ -235,22 +261,25 @@ sequenceDiagram
 - **Memory mapping:** reserving the range, mapping pages in, and freeing pages
   back to the OS.
 
-## Impact on the current code
+## Implementation notes
 
-The current `MemorySpan` support splits one span evenly into bump-allocated
-parts per arena. It is replaced by the trait and shared allocator above, and its
-tests are rewritten.
-
-Suggested order, each step on top of the previous:
-
-1. `MemoryBlock` trait and the shared allocator with free, growth through
-   `resize`, and crash on failure. Columns allocate and free through it.
-2. `clear()` that keeps capacity, and `compact()` per world and per arena.
-3. Component registration: names, hashed `ComponentId`, collision crash,
-   views bitmask, runtime registration.
-4. Read-only and writable views on `&World` across arenas, with archetypes
-   still per arena.
-5. World-level query interface: create, delayed delete, untyped "any of"
-   query.
-6. Segments on the read side, and `ensure_capacity` / `reserve` / `commit` on
-   the write side.
+- **Where it lives:** `src/memory.rs` (block trait, allocator),
+  `src/component.rs` (registry), `src/world.rs` and `src/world_view.rs`
+  (views, checks), `src/query.rs` (world-level queries, match caches) and
+  `src/stream.rs` (segments, reservations).
+- **Tests:** `tests/assemble.rs` covers each section above, including W being
+  streamed into on one thread while R is queried on another.
+- **Replaced:** the earlier `MemorySpan` bump arenas and `Arena` type are gone.
+- **API changes for existing callers:**
+  - `World::new_custom::<N, P>()` takes no argument.
+  - Components must be registered before use.
+  - `clear` no longer frees memory; call `compact` for that.
+  - `World::storage`, `archetype`, `query_repository`, `get_in`, `has_in`,
+    `is_alive_in`, `location_in` and `entity_count_in` take `&mut self`. Use
+    `world.read(i)` for shared access.
+  - `WorldView::register` is gone; register on the `World`, and look ids up
+    with `component_id`.
+  - `Arena` and `MemorySpan` are no longer exported.
+  - Custom `Bundle` and `QueryData` impls implement `component_ids` in place of
+    `register` and `collect_types`.
+  - `ComponentInfo::name` is a `Box<str>` and `type_id` an `Option<TypeId>`.

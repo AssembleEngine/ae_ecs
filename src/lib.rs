@@ -1,39 +1,49 @@
-//! `recs` — a small archetype ECS scaffold modeled after Flecs.
+//! `recs` — a small archetype ECS modeled after Flecs, built to run on a host
+//! with its columns inside a WASM guest's linear memory.
 //!
-//! The prototype focuses on the storage architecture:
-//!
-//! * archetype columns for entities and components;
-//! * per-component and per-entity page sizes selected with attribute macros;
-//! * component/entity memory isolated in per-storage arenas;
-//! * multiple arenas exposed through arena-bound views;
-//! * per-arena query repositories;
-//! * immediate component mutation but deferred structural mutation;
-//! * deterministic, seed-ordered entity spawning from parallel queries.
+//! * Archetype columns for entities and components, as vectors or pages, with
+//!   page sizes chosen per component and per world.
+//! * One column allocator per world, on the heap or over a growable
+//!   [`MemoryBlock`], shared by all of the world's arenas.
+//! * Components registered up front, with stable FNV-1a 64 ids from their
+//!   names and an opaque views bitmask.
+//! * Several arenas per world, used through writable [`WorldView`]s and
+//!   read-only [`ReadView`]s, from different threads at once.
+//! * World-level queries created and deleted from any thread.
+//! * Immediate component mutation but deferred structural mutation, with
+//!   deterministic, seed-ordered spawning from parallel queries.
+//! * Raw segments of plain-data columns for streaming between worlds, and a
+//!   `reserve` / `commit` write path that takes them.
 //!
 //! It intentionally omits the larger Flecs feature surface (relationships,
 //! hierarchies, observers, systems, reflection, prefabs, ...).
 
-mod arena;
 mod column;
 mod component;
 mod deferred;
 mod entity;
+mod memory;
 mod query;
 mod storage;
+mod stream;
 mod world;
 mod world_view;
 
-pub use arena::{Arena, MemorySpan};
 pub use column::{Column, ColumnView};
 pub use component::{
-    Bundle, Component, ComponentId, ComponentInfo, ComponentRegistry, ComponentValue,
-    EntityStorage, Signature,
+    name_id, Bundle, Component, ComponentDesc, ComponentId, ComponentInfo, ComponentRegistry,
+    ComponentValue, EntityStorage, Signature,
 };
 pub use deferred::{Deferred, OrderKey, PreEntity};
 pub use entity::{Entity, Location};
-pub use query::{Query, QueryData, QueryRepository};
+pub use memory::{MemoryBlock, MemoryStats, ReservedBlock};
+pub use query::{
+    ArchetypeMatch, Query, QueryData, QueryDesc, QueryHandle, QueryId, QueryRepository,
+    ReadOnlyQueryData,
+};
 pub use storage::{Archetype, ArchetypeId, ArenaId, Storage};
+pub use stream::{ColumnSpan, RawSpan, Reservation, Segment};
 pub use world::World;
-pub use world_view::WorldView;
+pub use world_view::{ReadGuard, ReadView, WorldView, WriteGuard};
 
 pub use recs_macros::{component, entity_storage};

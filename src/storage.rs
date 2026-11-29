@@ -1,16 +1,18 @@
 //! Archetypes and the storage arena that owns them.
 
+use std::any::TypeId;
 use std::collections::HashMap;
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
-use crate::arena::Arena;
 use crate::column::Column;
 use crate::component::{
     Bundle, Component, ComponentId, ComponentRegistry, ComponentValue, Signature,
 };
 use crate::entity::{Entity, EntityMeta, Location};
-use crate::query::QueryRepository;
+use crate::memory::ColumnAllocator;
+use crate::query::{QueryMatchCache, QueryRepository};
 
 static NEXT_STORAGE_INSTANCE: AtomicU64 = AtomicU64::new(0);
 
@@ -41,7 +43,7 @@ pub struct Archetype {
     pub(crate) id: ArchetypeId,
     signature: Signature,
     component_ids: Vec<ComponentId>,
-    type_ids: Vec<std::any::TypeId>,
+    type_ids: Vec<Option<TypeId>>,
     transitions: HashMap<ComponentId, ArchetypeId>,
     entities: Column,
     columns: Vec<Column>,
@@ -55,7 +57,7 @@ impl Archetype {
         id: ArchetypeId,
         signature: Signature,
         registry: &ComponentRegistry,
-        arena: &mut Arena,
+        allocator: &Arc<ColumnAllocator>,
         entity_page_size: usize,
     ) -> Self {
         let mut component_ids = Vec::with_capacity(signature.len());
@@ -66,14 +68,14 @@ impl Archetype {
             component_ids.push(*component_id);
             type_ids.push(info.type_id);
             columns.push(Column::new(
-                arena,
+                allocator,
                 info.layout,
                 info.page_size,
                 info.drop_fn,
             ));
         }
         let entities = Column::new(
-            arena,
+            allocator,
             std::alloc::Layout::new::<Entity>(),
             entity_page_size,
             None,
@@ -116,8 +118,9 @@ impl Archetype {
         &self.component_ids
     }
 
+    /// The Rust type of each column, or `None` for a runtime component.
     #[inline]
-    pub fn type_ids(&self) -> &[std::any::TypeId] {
+    pub fn type_ids(&self) -> &[Option<TypeId>] {
         &self.type_ids
     }
 
@@ -127,8 +130,30 @@ impl Archetype {
     }
 
     #[inline]
-    pub fn position_of_type(&self, type_id: std::any::TypeId) -> Option<usize> {
-        self.type_ids.iter().position(|other| *other == type_id)
+    pub fn position_of_type(&self, type_id: TypeId) -> Option<usize> {
+        self.type_ids.iter().position(|other| *other == Some(type_id))
+    }
+
+    /// Column position of `T`. The id comes from `T` and the column's type is
+    /// checked, so another type sharing `T`'s id is never mistaken for it.
+    #[inline]
+    pub fn position_of<T: Component>(&self) -> Option<usize> {
+        let position = self.component_ids.binary_search(&T::ID).ok()?;
+        (self.type_ids[position] == Some(TypeId::of::<T>())).then_some(position)
+    }
+
+    /// Rows the archetype can hold before its columns grow.
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Bytes of column memory held by this archetype.
+    pub fn reserved_bytes(&self) -> usize {
+        std::iter::once(&self.entities)
+            .chain(&self.columns)
+            .map(Column::reserved_bytes)
+            .sum()
     }
 
     #[inline]
@@ -142,12 +167,12 @@ impl Archetype {
         &self.entities
     }
 
-    /// Bytes per row across the entity column and the columns for `types`
+    /// Bytes per row across the entity column and the columns for `ids`
     /// that this archetype has.
-    pub(crate) fn row_bytes_for(&self, types: &[std::any::TypeId]) -> usize {
-        let components: usize = types
+    pub(crate) fn row_bytes_for(&self, ids: &[ComponentId]) -> usize {
+        let components: usize = ids
             .iter()
-            .filter_map(|type_id| self.position_of_type(*type_id))
+            .filter_map(|id| self.position_of_id(*id))
             .map(|position| self.columns[position].element_size())
             .sum();
         self.entities.element_size() + components
@@ -168,9 +193,20 @@ impl Archetype {
     #[inline]
     pub(crate) fn column_for_type<T: Component>(&self) -> &Column {
         let position = self
-            .position_of_type(std::any::TypeId::of::<T>())
-            .unwrap_or_else(|| panic!("archetype does not contain {}", std::any::type_name::<T>()));
+            .position_of::<T>()
+            .unwrap_or_else(|| panic!("archetype does not contain `{}`", T::NAME));
         &self.columns[position]
+    }
+
+    #[inline]
+    pub(crate) fn columns(&self) -> &[Column] {
+        &self.columns
+    }
+
+    fn refresh_type_ids(&mut self, registry: &ComponentRegistry) {
+        for (type_id, id) in self.type_ids.iter_mut().zip(&self.component_ids) {
+            *type_id = registry.info(*id).type_id;
+        }
     }
 
     pub(crate) fn entity_vec(&self) -> Vec<Entity> {
@@ -181,7 +217,7 @@ impl Archetype {
         self.reserve_rows(1);
     }
 
-    fn reserve_rows(&mut self, count: usize) {
+    pub(crate) fn reserve_rows(&mut self, count: usize) {
         let needed = self
             .len
             .checked_add(count)
@@ -220,10 +256,9 @@ impl Archetype {
     }
 
     pub(crate) fn write_component<T: Component>(&mut self, row: usize, value: T) {
-        let type_id = std::any::TypeId::of::<T>();
         let position = self
-            .position_of_type(type_id)
-            .unwrap_or_else(|| panic!("archetype does not contain {}", std::any::type_name::<T>()));
+            .position_of::<T>()
+            .unwrap_or_else(|| panic!("archetype does not contain `{}`", T::NAME));
         debug_assert!(row < self.len);
         unsafe {
             ptr::write(self.columns[position].ptr(row) as *mut T, value);
@@ -312,6 +347,28 @@ impl Archetype {
         }
     }
 
+    /// Make `count` rows past the length, already written in every column,
+    /// part of the archetype.
+    pub(crate) fn push_written_rows(&mut self, count: usize) {
+        debug_assert!(self.len + count <= self.capacity);
+        self.entities.push_reserved_n(count);
+        for column in &mut self.columns {
+            column.push_reserved_n(count);
+        }
+        self.len += count;
+    }
+
+    /// Shrink every column's capacity to the archetype's length.
+    pub(crate) fn compact(&mut self) {
+        self.entities.compact();
+        let mut capacity = self.entities.capacity();
+        for column in &mut self.columns {
+            column.compact();
+            capacity = capacity.min(column.capacity());
+        }
+        self.capacity = capacity;
+    }
+
     /// Undo a row appended by [`Archetype::push_reserved_row`] without running any
     /// destructor. This is used when row initialization panics: partial values
     /// are leaked rather than dropped, because we cannot know which columns
@@ -369,32 +426,45 @@ fn recycle_index(meta: &mut EntityMeta, index: u32, free: &mut Vec<u32>) {
     }
 }
 
-/// One storage arena: entity index + archetypes + query cache.
+/// Where an arena's entity ids come from. It is fixed by the first spawn or
+/// commit and reset by `clear`, so recs-allocated ids and streamed ids never
+/// collide.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IdSource {
+    Unset,
+    /// Ids allocated by this arena (`spawn`).
+    Fresh,
+    /// Ids written from outside and committed (`reserve` / `commit`).
+    External,
+}
+
+/// One storage arena: entity index + archetypes + query caches.
 ///
-/// Multiple `Storage` values can live in a `World`.  The component/entity
-/// columns of each storage are allocated from its own `Arena`; the entity index
-/// and archetype metadata live on the heap.  Each storage is reached through a
-/// [`WorldView`](crate::WorldView) that carries its arena index.
+/// Multiple `Storage` values can live in a `World`. The entity and component
+/// columns of every storage come from the world's shared column allocator; the
+/// entity index and archetype metadata live on the heap. Each storage is
+/// reached through a [`WorldView`](crate::WorldView) or
+/// [`ReadView`](crate::ReadView) that carries its arena index.
 pub struct Storage {
     pub(crate) id: ArenaId,
     pub(crate) instance: u64,
-    pub(crate) arena: Box<Arena>,
     pub(crate) entities: Vec<EntityMeta>,
     free: Vec<u32>,
+    alive: usize,
     fresh_generation: u32,
     max_generation: u32,
+    id_source: IdSource,
     pub(crate) archetypes: Vec<Archetype>,
     signature_map: HashMap<Signature, ArchetypeId>,
     pub(crate) queries: QueryRepository,
+    pub(crate) query_matches: QueryMatchCache,
     entity_page_size: usize,
+    // Declared last: columns free into it when the archetypes drop.
+    allocator: Arc<ColumnAllocator>,
 }
 
 impl Storage {
-    pub(crate) fn new(id: ArenaId, entity_page_size: usize) -> Self {
-        Self::with_arena(id, entity_page_size, Arena::new())
-    }
-
-    pub(crate) fn with_arena(id: ArenaId, entity_page_size: usize, arena: Arena) -> Self {
+    pub(crate) fn new(id: ArenaId, entity_page_size: usize, allocator: Arc<ColumnAllocator>) -> Self {
         assert!(
             entity_page_size == 0 || entity_page_size.is_power_of_two(),
             "entity storage page size must be 0 or a power of two"
@@ -407,15 +477,18 @@ impl Storage {
             instance: NEXT_STORAGE_INSTANCE
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
                 .expect("storage instance id exhausted"),
-            arena: Box::new(arena),
             entities,
             free: Vec::new(),
+            alive: 0,
             fresh_generation: 0,
             max_generation: 0,
+            id_source: IdSource::Unset,
             archetypes: Vec::new(),
             signature_map: HashMap::new(),
             queries: QueryRepository::new(),
+            query_matches: QueryMatchCache::default(),
             entity_page_size,
+            allocator,
         }
     }
 
@@ -429,9 +502,9 @@ impl Storage {
         self.entity_page_size
     }
 
-    #[inline]
-    pub fn arena(&self) -> &Arena {
-        &self.arena
+    /// Bytes of column memory held by this arena's archetypes.
+    pub fn reserved_bytes(&self) -> usize {
+        self.archetypes.iter().map(Archetype::reserved_bytes).sum()
     }
 
     pub fn archetype(&self, id: ArchetypeId) -> &Archetype {
@@ -454,7 +527,13 @@ impl Storage {
         self.signature_map.get(signature).copied()
     }
 
-    fn get_or_create_archetype(
+    pub(crate) fn refresh_type_ids(&mut self, registry: &ComponentRegistry) {
+        for archetype in &mut self.archetypes {
+            archetype.refresh_type_ids(registry);
+        }
+    }
+
+    pub(crate) fn get_or_create_archetype(
         &mut self,
         signature: Signature,
         registry: &ComponentRegistry,
@@ -467,7 +546,7 @@ impl Storage {
             id,
             signature.clone(),
             registry,
-            &mut self.arena,
+            &self.allocator,
             self.entity_page_size,
         );
         self.archetypes.push(archetype);
@@ -525,7 +604,7 @@ impl Storage {
     }
 
     pub fn entity_count(&self) -> usize {
-        self.entities.iter().filter(|meta| meta.alive).count()
+        self.alive
     }
 
     pub fn archetype_count(&self) -> usize {
@@ -533,6 +612,14 @@ impl Storage {
     }
 
     fn alloc_entity(&mut self) -> Entity {
+        match self.id_source {
+            IdSource::Fresh => {}
+            IdSource::Unset => self.id_source = IdSource::Fresh,
+            IdSource::External => panic!(
+                "arena {} holds streamed entity ids and cannot spawn until it is cleared",
+                self.id.0
+            ),
+        }
         let index = match self.free.pop() {
             Some(index) => index,
             None => {
@@ -547,24 +634,15 @@ impl Storage {
         Entity::new(index, meta.generation)
     }
 
-    fn signature_for_bundle<B: Bundle>(registry: &mut ComponentRegistry) -> Signature {
-        B::register(registry);
-        let mut types = Vec::new();
-        B::collect_types(&mut types);
-        let ids = types
-            .into_iter()
-            .map(|type_id| {
-                registry
-                    .id_for_type(type_id)
-                    .unwrap_or_else(|| panic!("component type {type_id:?} was not registered"))
-            })
-            .collect();
+    fn signature_for_bundle<B: Bundle>(registry: &ComponentRegistry) -> Signature {
+        let mut ids = Vec::new();
+        B::component_ids(registry, &mut ids);
         Signature::from_ids(ids)
     }
 
     pub(crate) fn spawn_bundle<B: Bundle>(
         &mut self,
-        registry: &mut ComponentRegistry,
+        registry: &ComponentRegistry,
         bundle: B,
     ) -> Entity {
         let signature = Self::signature_for_bundle::<B>(registry);
@@ -574,10 +652,10 @@ impl Storage {
 
     pub(crate) fn spawn_pending(
         &mut self,
-        registry: &mut ComponentRegistry,
+        registry: &ComponentRegistry,
         components: Vec<ComponentValue>,
     ) -> Entity {
-        let ids = components.iter().map(|value| value.register(registry));
+        let ids = components.iter().map(|value| value.id(registry));
         let signature = Signature::from_ids(ids.collect());
         let archetype_id = self.get_or_create_archetype(signature, registry);
         // SAFETY: The signature contains exactly the types the values write.
@@ -634,12 +712,13 @@ impl Storage {
         });
         guard.meta.alive = true;
         guard.committed = true;
+        self.alive += 1;
         entity
     }
 
     pub(crate) fn spawn_many<B, F>(
         &mut self,
-        registry: &mut ComponentRegistry,
+        registry: &ComponentRegistry,
         count: usize,
         mut make: F,
     ) -> Vec<Entity>
@@ -696,6 +775,7 @@ impl Storage {
         // reached (or dropped) again.
         let meta = &mut self.entities[entity.index() as usize];
         recycle_index(meta, entity.index(), &mut self.free);
+        self.alive -= 1;
 
         let archetype = &self.archetypes[location.archetype.0 as usize];
         unsafe { archetype.drop_components_at(removed_row) };
@@ -704,11 +784,11 @@ impl Storage {
 
     pub(crate) fn insert_component<T: Component>(
         &mut self,
-        registry: &mut ComponentRegistry,
+        registry: &ComponentRegistry,
         entity: Entity,
         value: T,
     ) {
-        let component_id = registry.register::<T>();
+        let component_id = registry.expect_id::<T>();
         let Some(location) = self.location(entity) else {
             panic!("cannot insert into a dead entity {entity:?}");
         };
@@ -759,7 +839,7 @@ impl Storage {
     pub fn has<T: Component>(&self, entity: Entity) -> bool {
         self.location(entity).is_some_and(|location| {
             self.archetypes[location.archetype.0 as usize]
-                .position_of_type(std::any::TypeId::of::<T>())
+                .position_of::<T>()
                 .is_some()
         })
     }
@@ -767,14 +847,14 @@ impl Storage {
     pub fn get<T: Component>(&self, entity: Entity) -> Option<&T> {
         let location = self.location(entity)?;
         let archetype = &self.archetypes[location.archetype.0 as usize];
-        let position = archetype.position_of_type(std::any::TypeId::of::<T>())?;
+        let position = archetype.position_of::<T>()?;
         unsafe { Some(&*(archetype.column_at(position).ptr(location.row) as *const T)) }
     }
 
     pub fn get_mut<T: Component>(&mut self, entity: Entity) -> Option<&mut T> {
         let location = self.location(entity)?;
         let archetype = &mut self.archetypes[location.archetype.0 as usize];
-        let position = archetype.position_of_type(std::any::TypeId::of::<T>())?;
+        let position = archetype.position_of::<T>()?;
         unsafe { Some(&mut *(archetype.column_at(position).ptr(location.row) as *mut T)) }
     }
 
@@ -861,6 +941,7 @@ impl Storage {
             let meta = &mut self.entities[entity.index() as usize];
             if meta.alive && meta.generation == entity.generation() {
                 recycle_index(meta, entity.index(), &mut self.free);
+                self.alive -= 1;
             }
         }
         let archetype = &mut self.archetypes[archetype_id.0 as usize];
@@ -870,7 +951,7 @@ impl Storage {
 
     pub(crate) fn archetype_add_default<T: Component + Default>(
         &mut self,
-        registry: &mut ComponentRegistry,
+        registry: &ComponentRegistry,
         archetype_id: ArchetypeId,
     ) -> usize {
         let entities = self.archetypes[archetype_id.0 as usize].entity_vec();
@@ -883,10 +964,10 @@ impl Storage {
 
     pub(crate) fn archetype_remove<T: Component>(
         &mut self,
-        registry: &mut ComponentRegistry,
+        registry: &ComponentRegistry,
         archetype_id: ArchetypeId,
     ) -> usize {
-        registry.register::<T>();
+        registry.expect_id::<T>();
         let entities = self.archetypes[archetype_id.0 as usize].entity_vec();
         let count = entities.len();
         for entity in entities {
@@ -895,8 +976,10 @@ impl Storage {
         count
     }
 
-    /// Drop all values and reclaim the arena. Fresh entities start above every
-    /// generation issued before this clear.
+    /// Drop every entity and component value at once, keeping archetypes,
+    /// their ids and their column capacity, so refilling the arena usually
+    /// allocates nothing. Fresh entities start above every generation issued
+    /// before this clear. Use [`Storage::compact`] to give the memory back.
     ///
     /// # Panics
     ///
@@ -908,35 +991,63 @@ impl Storage {
                 .checked_add(1)
                 .expect("entity generation exhausted");
         }
-
-        struct ResetArena<'a>(&'a mut Arena);
-
-        impl Drop for ResetArena<'_> {
-            fn drop(&mut self) {
-                self.0.reset();
-            }
-        }
-
         self.entities.truncate(1);
         self.free.clear();
-        self.signature_map.clear();
-        self.queries.clear();
-        // Vec clears its logical length before dropping elements and finishes
-        // dropping the other archetypes if a destructor unwinds.
-        let _reset = ResetArena(&mut self.arena);
-        self.archetypes.clear();
+        self.alive = 0;
+        self.id_source = IdSource::Unset;
+        // Each archetype finishes clearing its other columns if a destructor
+        // unwinds; carry on with the remaining archetypes the same way.
+        struct ClearRest<'a>(&'a mut [Archetype]);
+        impl Drop for ClearRest<'_> {
+            fn drop(&mut self) {
+                for archetype in self.0.iter_mut() {
+                    archetype.clear();
+                }
+            }
+        }
+        let mut rest = ClearRest(&mut self.archetypes);
+        while let Some((first, tail)) = std::mem::take(&mut rest.0).split_first_mut() {
+            rest.0 = tail;
+            first.clear();
+        }
+    }
+
+    /// Shrink every column's capacity to its length, down to nothing for an
+    /// empty archetype, and give the memory back to the world's shared
+    /// allocator. Archetypes and their ids are kept.
+    pub fn compact(&mut self) {
+        for archetype in &mut self.archetypes {
+            archetype.compact();
+        }
+    }
+
+    pub(crate) fn id_source(&self) -> IdSource {
+        self.id_source
+    }
+
+    /// Mark the arena as holding external ids, `count` of which become alive.
+    pub(crate) fn commit_external(&mut self, count: usize, max_generation: u32) {
+        assert!(
+            self.id_source != IdSource::Fresh,
+            "arena {} allocates its own entity ids and cannot take streamed ids until it is \
+             cleared",
+            self.id.0
+        );
+        self.id_source = IdSource::External;
+        self.alive += count;
+        self.max_generation = self.max_generation.max(max_generation);
     }
 }
 
 impl Drop for Storage {
     fn drop(&mut self) {
-        // Columns hold raw memory owned by the arena. Drop live component
-        // values before the arena frees its chunks.
+        // Drop live component values; each column then frees its memory.
         self.archetypes.clear();
     }
 }
 
-// Parallel queries share `&Storage` across workers. Workers only read
-// archetype metadata and access disjoint rows through raw column pointers; no
-// worker allocates from the arena or mutates the entity index.
+// Parallel queries and read views share `&Storage` across threads. They only
+// read archetype metadata and access rows through raw column pointers (disjoint
+// rows when writing); nothing allocates or mutates the entity index through a
+// shared reference.
 unsafe impl Sync for Storage {}
