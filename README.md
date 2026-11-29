@@ -185,7 +185,6 @@ The Divan benchmark wrapper prints a comparison table with one row per
 build disables Flecs debug checks. Structural benchmarks time operations on
 fresh inputs and exclude world construction and teardown. Both serial query
 benchmarks reuse their query and accumulate the same values in 64-bit floats.
-Scenarios without a Flecs implementation (`query_iteration_parallel`) show `-`.
 Use `--rows` for the detailed per-implementation table (fastest/slowest/median/
 mean/samples/iters), or `--tree` for Divan's original tree. Filters and
 `--test`/`--list` are handled by Divan itself.
@@ -200,11 +199,12 @@ Scenarios:
 | `remove_component` | Remove `Health` from every existing entity |
 | `delete_entities` | Delete all entities |
 | `query_iteration` | Iterate `(&Position, &Velocity)` and read both |
-| `query_iteration_parallel` | Rayon-backed `Query::each_par` |
+| `query_iteration_parallel` | 4 threads: Rayon-backed `Query::each_par` vs. a `multi_threaded` Flecs system run with `ecs_progress` |
 
-Sizes are `1k`, `10k`, and `100k` entities.  The Flecs multithreaded iteration
-comparison is marked `TODO(UNSUPPORTED)` because the benchmark shim only wraps
-single-threaded Flecs query iteration.
+Sizes are `1k`, `10k`, and `100k` entities.  In the parallel scenario each
+Flecs sample is one pipeline frame on worker threads started with
+`ecs_set_threads`, including the sync point; the recs sample likewise includes
+applying the (empty) deferred buffer.
 
 ## Architecture
 

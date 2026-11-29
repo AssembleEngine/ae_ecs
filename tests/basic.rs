@@ -1117,3 +1117,66 @@ fn failed_column_reservation_leaves_entity_metadata_unchanged() {
     assert_eq!(view.get::<Health>(next), Some(&Health(3)));
     assert!(!view.is_alive(existing));
 }
+
+#[test]
+fn deferred_edits_skip_entities_despawned_earlier_in_the_buffer() {
+    let mut world = World::new();
+    let mut view = world.view(0);
+    let doomed = view.spawn((Seed(0),));
+    let survivor = view.spawn((Seed(1),));
+    let health = view.register::<Health>();
+
+    let deferred = view.query::<&Seed>().each(|entity, _, ctx| {
+        if entity == doomed {
+            ctx.despawn(doomed);
+        } else {
+            // Sorted after the despawn because `doomed` is the seed.
+            ctx.add(doomed, Health(1));
+            ctx.assign_by_id(doomed, health, ComponentValue::new(Health(2)));
+            ctx.add(survivor, Health(3));
+        }
+    });
+    view.apply(deferred);
+
+    assert!(!view.is_alive(doomed));
+    assert_eq!(view.get::<Health>(survivor), Some(&Health(3)));
+    assert_eq!(view.entity_count(), 1);
+}
+
+fn spawned_order_after_swap_remove(parallel: bool) -> Vec<(u32, u32)> {
+    let mut world = World::new();
+    let mut view = world.view(0);
+    let seed = view.spawn((Seed(0),));
+    let entities = view.spawn_many(4, |i| (Seed(i as u32 + 1),));
+    // Move the last row into the first slot so row order differs from
+    // entity id order.
+    view.despawn(entities[0]);
+
+    let callback = |_: Entity, value: &Seed, ctx: &mut Deferred| {
+        ctx.spawn_after(seed).add(Spawned {
+            seed: value.0,
+            ordinal: 0,
+        });
+    };
+    let deferred = if parallel {
+        let pool = test_pool(2);
+        view.query::<&Seed>().each_par(&pool, callback)
+    } else {
+        view.query::<&Seed>().each(callback)
+    };
+    view.apply(deferred);
+
+    let mut out = Vec::new();
+    let deferred = view
+        .query::<(Entity, &Spawned)>()
+        .each(|_, (entity, spawned), _| out.push((entity.index(), spawned.seed)));
+    view.apply(deferred);
+    out
+}
+
+#[test]
+fn serial_and_parallel_queries_apply_commands_in_the_same_order() {
+    let serial = spawned_order_after_swap_remove(false);
+    assert_eq!(serial.len(), 4);
+    assert_eq!(serial, spawned_order_after_swap_remove(true));
+}

@@ -22,6 +22,9 @@ extern "C" {
     fn fb_delete_entities(world: *mut BenchWorld, entities: *const u64, count: i32);
 
     fn fb_query_sum(world: *mut BenchWorld) -> f64;
+
+    fn fb_enable_parallel(world: *mut BenchWorld, threads: i32) -> bool;
+    fn fb_run_parallel(world: *mut BenchWorld) -> f64;
 }
 
 /// Owned Flecs world configured with `Position`, `Velocity`, and `Health`.
@@ -93,6 +96,21 @@ impl FlecsWorld {
 
     pub fn query_sum(&mut self) -> f64 {
         unsafe { fb_query_sum(self.ptr) }
+    }
+
+    /// Registers a multi-threaded `(Position, Velocity)` system and starts
+    /// `threads` Flecs worker threads. Call once per world.
+    pub fn enable_parallel(&mut self, threads: usize) {
+        let threads = i32::try_from(threads).expect("thread count fits in i32");
+        let ok = unsafe { fb_enable_parallel(self.ptr, threads) };
+        assert!(ok, "failed to enable Flecs multi-threaded system");
+    }
+
+    /// Runs one `ecs_progress` frame of the system registered by
+    /// [`Self::enable_parallel`] and returns the sum of `position.x +
+    /// velocity.x` across all workers.
+    pub fn run_parallel(&mut self) -> f64 {
+        unsafe { fb_run_parallel(self.ptr) }
     }
 }
 

@@ -16,9 +16,9 @@
 //! The Flecs side calls a small C shim around `vendor/flecs`.  Both sides use
 //! the same workload sizes and the same high-level operations.
 //!
-//! Multithreaded query iteration uses Rayon via `recs::Query::each_par`.
-//! Flecs is not wrapped for multithreaded iteration here, so that comparison is
-//! marked TODO rather than pretending the C shim supports it.
+//! Multithreaded query iteration uses Rayon via `recs::Query::each_par` on a
+//! caller-owned pool, and a `multi_threaded` Flecs system run by
+//! `ecs_progress` on Flecs worker threads. Both use `PARALLEL_THREADS`.
 
 use std::ffi::OsString;
 use std::process::{Command, ExitCode};
@@ -47,6 +47,9 @@ struct Health {
 }
 
 const COUNTS: [usize; 3] = [1_000, 10_000, 100_000];
+
+/// Worker threads for both sides of `query_iteration_parallel`.
+const PARALLEL_THREADS: usize = 4;
 
 fn recs_world() -> World {
     let mut world = World::new();
@@ -308,7 +311,7 @@ mod query_iteration_parallel {
     #[divan::bench(name = "recs_rayon", args = COUNTS, sample_count = 10)]
     fn recs_rayon(bencher: divan::Bencher, count: usize) {
         let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(4)
+            .num_threads(PARALLEL_THREADS)
             .build()
             .unwrap();
         let (mut world, _) = recs_world_with_positions_velocities(count);
@@ -325,9 +328,18 @@ mod query_iteration_parallel {
         });
     }
 
-    // TODO(UNSUPPORTED): the C shim currently exposes only single-threaded
-    // Flecs query iteration. Add a worker/pipeline wrapper before making
-    // this comparison.
+    // Flecs owns its worker threads (`ecs_set_threads`) and splits the
+    // multi-threaded system's matched tables across them. Each sample is one
+    // `ecs_progress` frame, which includes the pipeline's sync point, just as
+    // the recs side includes `apply`.
+    #[divan::bench(name = "flecs", args = COUNTS, sample_count = 10)]
+    fn flecs(bencher: divan::Bencher, count: usize) {
+        let (mut world, _) = FlecsWorld::with_positions_velocities(count);
+        world.enable_parallel(PARALLEL_THREADS);
+        // The workers must cover every row exactly once.
+        assert_eq!(world.run_parallel(), world.query_sum());
+        bencher.bench_local(|| divan::black_box(world.run_parallel()));
+    }
 }
 
 fn is_flag(arg: &OsString, flag: &str) -> bool {

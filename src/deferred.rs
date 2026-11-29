@@ -256,12 +256,17 @@ impl Deferred {
     }
 
     /// Schedule a component add (or replacement) after the query section.
+    ///
+    /// Skipped if `entity` is dead when the buffer is applied, for example
+    /// because an earlier command in the same buffer despawned it.
     pub fn add<T: Component>(&mut self, entity: Entity, value: T) {
         let key = self.next_key(entity.id());
         self.commands.push((
             key,
             Command::Edit(Box::new(move |world, arena| {
-                world.insert_in(arena, entity, value);
+                if world.is_alive_in(arena, entity) {
+                    world.insert_in(arena, entity, value);
+                }
             })),
         ));
     }
@@ -281,12 +286,15 @@ impl Deferred {
     ///
     /// Applying the buffer panics if the ID is unknown or the value has a
     /// different type. Use an ID from the world that will apply the buffer.
+    /// Like [`Self::add`], the command is skipped if `entity` is dead by then.
     pub fn assign_by_id(&mut self, entity: Entity, id: ComponentId, value: ComponentValue) {
         let key = self.next_key(entity.id());
         self.commands.push((
             key,
             Command::Edit(Box::new(move |world, arena| {
-                world.insert_by_id_in(arena, entity, id, value);
+                if world.is_alive_in(arena, entity) {
+                    world.insert_by_id_in(arena, entity, id, value);
+                }
             })),
         ));
     }

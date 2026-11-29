@@ -19,12 +19,22 @@ typedef struct {
     int32_t value;
 } Health;
 
+/* One accumulator per worker stage, padded to a cache line so workers do not
+ * contend on the same line. */
+typedef struct {
+    double value;
+    char pad[64 - sizeof(double)];
+} PaddedSum;
+
 typedef struct BenchWorld {
     ecs_world_t *world;
     ecs_entity_t position;
     ecs_entity_t velocity;
     ecs_entity_t health;
     ecs_query_t *query;
+    ecs_entity_t parallel_system;
+    int32_t threads;
+    PaddedSum *stage_sums;
 } BenchWorld;
 
 BenchWorld *fb_world_new(void) {
@@ -75,6 +85,7 @@ void fb_world_free(BenchWorld *bw) {
     if (bw->world) {
         ecs_fini(bw->world);
     }
+    free(bw->stage_sums);
     free(bw);
 }
 
@@ -176,6 +187,66 @@ double fb_query_sum(BenchWorld *bw) {
         for (int32_t i = 0; i < it.count; i++) {
             sum += (double)positions[i].x + (double)velocities[i].x;
         }
+    }
+    return sum;
+}
+
+static void fb_parallel_sum_system(ecs_iter_t *it) {
+    BenchWorld *bw = (BenchWorld *)it->ctx;
+    Position *positions = ecs_field(it, Position, 0);
+    Velocity *velocities = ecs_field(it, Velocity, 1);
+    double sum = 0.0;
+    for (int32_t i = 0; i < it->count; i++) {
+        sum += (double)positions[i].x + (double)velocities[i].x;
+    }
+    bw->stage_sums[ecs_stage_get_id(it->world)].value += sum;
+}
+
+/* Registers a multi-threaded system over (Position, Velocity) and starts
+ * `threads` Flecs worker threads. Flecs splits each matched table across the
+ * workers. Returns false on failure or if already enabled. */
+bool fb_enable_parallel(BenchWorld *bw, int32_t threads) {
+    if (bw->parallel_system || threads <= 0) {
+        return false;
+    }
+
+    bw->stage_sums = (PaddedSum *)calloc((size_t)threads, sizeof(PaddedSum));
+    if (!bw->stage_sums) {
+        return false;
+    }
+
+    ecs_system_desc_t desc = {0};
+    desc.entity = ecs_entity(bw->world, { .name = "ParallelSum" });
+    desc.phase = EcsOnUpdate;
+    desc.query.terms[0].id = bw->position;
+    desc.query.terms[1].id = bw->velocity;
+    desc.query.terms[0].inout = EcsIn;
+    desc.query.terms[1].inout = EcsIn;
+    desc.callback = fb_parallel_sum_system;
+    desc.ctx = bw;
+    desc.multi_threaded = true;
+    bw->parallel_system = ecs_system_init(bw->world, &desc);
+    if (!bw->parallel_system) {
+        free(bw->stage_sums);
+        bw->stage_sums = NULL;
+        return false;
+    }
+
+    bw->threads = threads;
+    ecs_set_threads(bw->world, threads);
+    return true;
+}
+
+/* Runs one frame of the pipeline (the parallel system on all workers, then
+ * the sync point) and returns the combined sum. */
+double fb_run_parallel(BenchWorld *bw) {
+    for (int32_t i = 0; i < bw->threads; i++) {
+        bw->stage_sums[i].value = 0.0;
+    }
+    ecs_progress(bw->world, 0);
+    double sum = 0.0;
+    for (int32_t i = 0; i < bw->threads; i++) {
+        sum += bw->stage_sums[i].value;
     }
     return sum;
 }

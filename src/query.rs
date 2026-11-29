@@ -338,6 +338,7 @@ impl<'w, Q: QueryData> Query<'w, Q> {
                     for row in row..len {
                         let entity = unsafe { ptr::read(entity_fields.ptr(row).cast::<Entity>()) };
                         let item = unsafe { Q::fetch(&fields, row) };
+                        deferred.set_position(entity.id());
                         f(entity, item, &mut deferred);
                     }
                     break;
@@ -348,6 +349,9 @@ impl<'w, Q: QueryData> Query<'w, Q> {
                     // all columns, and each row is visited once.
                     let entity = unsafe { ptr::read(entities.chunk_ptr::<Entity>(offset)) };
                     let item = unsafe { Q::fetch_chunk(&chunk, offset) };
+                    // Order commands by the row's entity, as `each_par` does,
+                    // so serial and parallel iteration apply identically.
+                    deferred.set_position(entity.id());
                     f(entity, item, &mut deferred);
                 }
                 row += count;
