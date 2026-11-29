@@ -1,5 +1,5 @@
 //! The world: component registry, query registry, column memory, and multiple
-//! storage arenas.
+//! stores.
 
 use std::any::TypeId;
 use std::cell::UnsafeCell;
@@ -13,45 +13,45 @@ use crate::deferred::Deferred;
 use crate::entity::{Entity, Location};
 use crate::memory::{ColumnAllocator, MemoryBlock, MemoryStats};
 use crate::query::{Query, QueryData, QueryDesc, QueryHandle, QueryId, QueryRegistry};
-use crate::storage::{Archetype, ArchetypeId, ArenaId, Storage};
-use crate::world_view::{ArenaFlag, ReadGuard, WorldView, WriteGuard};
+use crate::store::{Archetype, ArchetypeId, Store, StoreId};
+use crate::world_view::{ReadGuard, StoreFlag, WorldView, WriteGuard};
 
-pub(crate) struct ArenaCell {
-    pub(crate) storage: UnsafeCell<Storage>,
-    pub(crate) flag: ArenaFlag,
+pub(crate) struct StoreCell {
+    pub(crate) store: UnsafeCell<Store>,
+    pub(crate) flag: StoreFlag,
 }
 
 /// Owns a component registry, a query registry, the column memory and one or
-/// more independent storage arenas.
+/// more independent stores.
 ///
-/// Every arena allocates its entity and component columns from one allocator
+/// Every store allocates its entity and component columns from one allocator
 /// shared by the whole world: the global heap, or a [`MemoryBlock`] given to
 /// [`World::with_memory`].
 ///
-/// Each arena is used through a view:
+/// Each store is used through a view:
 ///
 /// * [`World::view`] gives a writable [`WorldView`] through `&mut World`.
 /// * [`World::write`] gives a writable view through `&World`, so different
-///   threads can write and read *different* arenas at once.
+///   threads can write and read *different* stores at once.
 /// * [`World::read`] gives a read-only [`ReadView`](crate::ReadView) through `&World`.
 ///
 /// Views through `&World` are checked when created, with one atomic
-/// operation: an arena has either one writable view or any number of read
+/// operation: a store has either one writable view or any number of read
 /// views. A conflicting view panics.
 ///
 /// Registration needs `&mut World`, so components are registered up front.
 pub struct World {
-    // Declared first: arenas drop, and free their columns, before the
+    // Declared first: stores drop, and free their columns, before the
     // allocator.
-    arenas: Vec<ArenaCell>,
+    stores: Vec<StoreCell>,
     components: ComponentRegistry,
     queries: QueryRegistry,
     allocator: Arc<ColumnAllocator>,
     entity_page_size: usize,
 }
 
-// SAFETY: shared access to an arena only goes through `read` and `write`,
-// whose arena flag allows one writer or any number of readers per arena.
+// SAFETY: shared access to a store only goes through `read` and `write`,
+// whose store flag allows one writer or any number of readers per store.
 // The registry only changes through `&mut World`, the query registry is
 // locked, and the allocator is thread-safe.
 unsafe impl Sync for World {}
@@ -63,25 +63,25 @@ impl Default for World {
 }
 
 impl World {
-    /// Create a world with one heap-backed arena and vector-stored entities.
+    /// Create a world with one heap-backed store and vector-stored entities.
     pub fn new() -> Self {
         Self::with_entity_page_size(0, 1)
     }
 
-    /// Create a world with `N` heap-backed arenas and entity column pages of
+    /// Create a world with `N` heap-backed stores and entity column pages of
     /// `P` elements.
     ///
     /// `P = 0` uses contiguous vector storage; non-zero page sizes must be
     /// powers of two. For example, `World::new_custom::<2, 512>()` creates two
-    /// arenas with 512 entities per page.
+    /// stores with 512 entities per page.
     pub fn new_custom<const N: usize, const P: usize>() -> Self {
         Self::build(P, N, ColumnAllocator::heap())
     }
 
-    /// Create a world with `N` arenas whose entity and component columns all
+    /// Create a world with `N` stores whose entity and component columns all
     /// live in `memory`, with entity column pages of `P` elements.
     ///
-    /// The arenas share the block with no fixed part each: one allocator
+    /// The stores share the block with no fixed part each: one allocator
     /// serves all of them and reuses what any of them frees. When the block
     /// is full, recs calls [`MemoryBlock::resize`] to grow it and panics if
     /// that fails. Only column data lives in the block; the entity index,
@@ -101,50 +101,54 @@ impl World {
         Self::build(P, N, ColumnAllocator::block(Box::new(memory)))
     }
 
-    /// Create a world with `arena_count` arenas in `memory`. See
+    /// Create a world with `store_count` stores in `memory`. See
     /// [`World::with_memory`].
     pub fn with_memory_block(
         entity_page_size: usize,
-        arena_count: usize,
+        store_count: usize,
         memory: Box<dyn MemoryBlock>,
     ) -> Self {
-        Self::build(entity_page_size, arena_count, ColumnAllocator::block(memory))
+        Self::build(
+            entity_page_size,
+            store_count,
+            ColumnAllocator::block(memory),
+        )
     }
 
-    /// Create a world with `arena_count` heap-backed arenas.
-    pub fn with_entity_page_size(entity_page_size: usize, arena_count: usize) -> Self {
-        Self::build(entity_page_size, arena_count, ColumnAllocator::heap())
+    /// Create a world with `store_count` heap-backed stores.
+    pub fn with_entity_page_size(entity_page_size: usize, store_count: usize) -> Self {
+        Self::build(entity_page_size, store_count, ColumnAllocator::heap())
     }
 
-    fn build(entity_page_size: usize, arena_count: usize, allocator: ColumnAllocator) -> Self {
-        assert!(arena_count > 0, "a world needs at least one arena");
+    fn build(entity_page_size: usize, store_count: usize, allocator: ColumnAllocator) -> Self {
+        assert!(store_count > 0, "a world needs at least one store");
         assert!(
             entity_page_size == 0 || entity_page_size.is_power_of_two(),
             "entity page size must be 0 or a power of two"
         );
         let mut world = Self {
-            arenas: Vec::with_capacity(arena_count),
+            stores: Vec::with_capacity(store_count),
             components: ComponentRegistry::new(),
             queries: QueryRegistry::default(),
             allocator: Arc::new(allocator),
             entity_page_size,
         };
-        for _ in 0..arena_count {
-            world.add_arena();
+        for _ in 0..store_count {
+            world.add_store();
         }
         world
     }
 
-    /// Add an arena that allocates from the world's shared column memory.
-    pub fn add_arena(&mut self) -> ArenaId {
-        let id = ArenaId(self.arenas.len());
-        self.arenas.push(ArenaCell {
-            storage: UnsafeCell::new(Storage::new(
+    /// Add a store that allocates from the world's shared column memory.
+    pub fn add_store(&mut self) -> StoreId {
+        let id = StoreId(self.stores.len());
+        self.stores.push(StoreCell {
+            store: UnsafeCell::new(Store::new(
                 id,
                 self.entity_page_size,
                 self.allocator.clone(),
             )),
-            flag: ArenaFlag::default(),
+            flag: StoreFlag::default(),
         });
         id
     }
@@ -154,21 +158,21 @@ impl World {
         self.entity_page_size
     }
 
-    pub fn arena_count(&self) -> usize {
-        self.arenas.len()
+    pub fn store_count(&self) -> usize {
+        self.stores.len()
     }
 
-    fn cell(&self, index: usize) -> &ArenaCell {
-        self.arenas
+    fn cell(&self, index: usize) -> &StoreCell {
+        self.stores
             .get(index)
-            .unwrap_or_else(|| panic!("arena index {index} out of bounds"))
+            .unwrap_or_else(|| panic!("store index {index} out of bounds"))
     }
 
     // ------------------------------------------------------------------
     // Views
     // ------------------------------------------------------------------
 
-    /// Borrow arena `index` as a writable [`WorldView`].
+    /// Borrow store `index` as a writable [`WorldView`].
     ///
     /// ```
     /// # use recs::World;
@@ -180,57 +184,57 @@ impl World {
     /// ```
     pub fn view(&mut self, index: usize) -> WorldView<'_> {
         let cell = self
-            .arenas
+            .stores
             .get_mut(index)
-            .unwrap_or_else(|| panic!("arena index {index} out of bounds"));
+            .unwrap_or_else(|| panic!("store index {index} out of bounds"));
         // `&mut self` excludes every other view; forget any leaked guard.
         cell.flag.reset();
-        let cell = &self.arenas[index];
+        let cell = &self.stores[index];
         WorldView::new(self, cell, index)
     }
 
-    /// View an arena by id.
-    pub fn view_of(&mut self, arena: ArenaId) -> WorldView<'_> {
-        self.view(arena.index())
+    /// View a store by id.
+    pub fn view_of(&mut self, store: StoreId) -> WorldView<'_> {
+        self.view(store.index())
     }
 
-    /// Borrow arena `index` as a writable view through a shared world, to
-    /// write one arena while other threads use others.
+    /// Borrow store `index` as a writable view through a shared world, to
+    /// write one store while other threads use others.
     ///
     /// # Panics
     ///
-    /// Panics if the arena already has a writable or read view taken through
+    /// Panics if the store already has a writable or read view taken through
     /// `&World`.
     pub fn write(&self, index: usize) -> WriteGuard<'_> {
         WriteGuard::new(self, self.cell(index), index)
     }
 
-    /// Borrow arena `index` as a read-only view. Any number of read views of
-    /// an arena may exist at once, on any threads.
+    /// Borrow store `index` as a read-only view. Any number of read views of
+    /// a store may exist at once, on any threads.
     ///
     /// # Panics
     ///
-    /// Panics if the arena has a writable view taken through `&World`.
+    /// Panics if the store has a writable view taken through `&World`.
     pub fn read(&self, index: usize) -> ReadGuard<'_> {
         ReadGuard::new(self, self.cell(index), index)
     }
 
-    pub fn storage(&mut self, arena: ArenaId) -> &Storage {
-        self.parts_mut(arena).0
+    pub fn store(&mut self, store: StoreId) -> &Store {
+        self.parts_mut(store).0
     }
 
-    fn parts_mut(&mut self, arena: ArenaId) -> (&mut Storage, &ComponentRegistry) {
-        let storage = self
-            .arenas
-            .get_mut(arena.0)
-            .unwrap_or_else(|| panic!("arena index {} out of bounds", arena.0))
-            .storage
+    fn parts_mut(&mut self, store: StoreId) -> (&mut Store, &ComponentRegistry) {
+        let store = self
+            .stores
+            .get_mut(store.0)
+            .unwrap_or_else(|| panic!("store index {} out of bounds", store.0))
+            .store
             .get_mut();
-        (storage, &self.components)
+        (store, &self.components)
     }
 
-    pub fn query_repository(&mut self, arena: ArenaId) -> &crate::query::QueryRepository {
-        self.storage(arena).query_repository()
+    pub fn query_repository(&mut self, store: StoreId) -> &crate::query::QueryRepository {
+        self.store(store).query_repository()
     }
 
     pub(crate) fn components(&self) -> &ComponentRegistry {
@@ -255,8 +259,8 @@ impl World {
     pub fn register<T: Component>(&mut self) -> ComponentId {
         let (id, registered) = self.components.register_typed::<T>();
         if let Registered::AttachedType = registered {
-            for cell in &mut self.arenas {
-                cell.storage.get_mut().refresh_type_ids(&self.components);
+            for cell in &mut self.stores {
+                cell.store.get_mut().refresh_type_ids(&self.components);
             }
         }
         id
@@ -302,7 +306,7 @@ impl World {
     // World-level queries
     // ------------------------------------------------------------------
 
-    /// Create a typed query usable on any arena. Thread-safe.
+    /// Create a typed query usable on any store. Thread-safe.
     pub fn create_query<Q: QueryData>(&self) -> QueryHandle<Q> {
         self.queries.typed::<Q>(&self.components)
     }
@@ -357,11 +361,11 @@ impl World {
         self.allocator.with_block(f)
     }
 
-    /// Shrink every arena's columns to their lengths and return the memory to
-    /// the shared allocator. See [`Storage::compact`].
+    /// Shrink every store's columns to their lengths and return the memory to
+    /// the shared allocator. See [`Store::compact`].
     pub fn compact(&mut self) {
-        for cell in &mut self.arenas {
-            cell.storage.get_mut().compact();
+        for cell in &mut self.stores {
+            cell.store.get_mut().compact();
         }
     }
 
@@ -369,56 +373,56 @@ impl World {
     // Entity lifecycle
     // ------------------------------------------------------------------
 
-    pub fn spawn_in<B: Bundle>(&mut self, arena: ArenaId, bundle: B) -> Entity {
-        let (storage, registry) = self.parts_mut(arena);
-        storage.spawn_bundle(registry, bundle)
+    pub fn spawn_in<B: Bundle>(&mut self, store: StoreId, bundle: B) -> Entity {
+        let (store, registry) = self.parts_mut(store);
+        store.spawn_bundle(registry, bundle)
     }
 
-    pub fn spawn_many_in<B, F>(&mut self, arena: ArenaId, count: usize, make: F) -> Vec<Entity>
+    pub fn spawn_many_in<B, F>(&mut self, store: StoreId, count: usize, make: F) -> Vec<Entity>
     where
         B: Bundle,
         F: FnMut(usize) -> B,
     {
-        let (storage, registry) = self.parts_mut(arena);
-        storage.spawn_many(registry, count, make)
+        let (store, registry) = self.parts_mut(store);
+        store.spawn_many(registry, count, make)
     }
 
-    pub fn despawn_in(&mut self, arena: ArenaId, entity: Entity) -> bool {
-        self.parts_mut(arena).0.despawn(entity)
+    pub fn despawn_in(&mut self, store: StoreId, entity: Entity) -> bool {
+        self.parts_mut(store).0.despawn(entity)
     }
 
-    pub fn despawn_archetype(&mut self, arena: ArenaId, archetype: ArchetypeId) -> usize {
-        self.parts_mut(arena).0.despawn_archetype(archetype)
+    pub fn despawn_archetype(&mut self, store: StoreId, archetype: ArchetypeId) -> usize {
+        self.parts_mut(store).0.despawn_archetype(archetype)
     }
 
-    pub fn is_alive_in(&mut self, arena: ArenaId, entity: Entity) -> bool {
-        self.storage(arena).is_alive(entity)
+    pub fn is_alive_in(&mut self, store: StoreId, entity: Entity) -> bool {
+        self.store(store).is_alive(entity)
     }
 
-    pub fn location_in(&mut self, arena: ArenaId, entity: Entity) -> Option<Location> {
-        self.storage(arena).location(entity)
+    pub fn location_in(&mut self, store: StoreId, entity: Entity) -> Option<Location> {
+        self.store(store).location(entity)
     }
 
-    pub fn entity_count_in(&mut self, arena: ArenaId) -> usize {
-        self.storage(arena).entity_count()
+    pub fn entity_count_in(&mut self, store: StoreId) -> usize {
+        self.store(store).entity_count()
     }
 
     // ------------------------------------------------------------------
     // Component mutation (immediate)
     // ------------------------------------------------------------------
 
-    pub fn insert_in<T: Component>(&mut self, arena: ArenaId, entity: Entity, value: T) {
-        let (storage, registry) = self.parts_mut(arena);
-        storage.insert_component(registry, entity, value);
+    pub fn insert_in<T: Component>(&mut self, store: StoreId, entity: Entity, value: T) {
+        let (store, registry) = self.parts_mut(store);
+        store.insert_component(registry, entity, value);
     }
 
-    pub fn add_in<T: Component + Default>(&mut self, arena: ArenaId, entity: Entity) {
-        self.insert_in(arena, entity, T::default());
+    pub fn add_in<T: Component + Default>(&mut self, store: StoreId, entity: Entity) {
+        self.insert_in(store, entity, T::default());
     }
 
-    pub fn remove_in<T: Component>(&mut self, arena: ArenaId, entity: Entity) {
-        let (storage, registry) = self.parts_mut(arena);
-        storage.remove_component::<T>(registry, entity);
+    pub fn remove_in<T: Component>(&mut self, store: StoreId, entity: Entity) {
+        let (store, registry) = self.parts_mut(store);
+        store.remove_component::<T>(registry, entity);
     }
 
     /// Insert or replace an entity's component by its registered ID.
@@ -426,17 +430,17 @@ impl World {
     /// # Panics
     ///
     /// Panics if the ID is unknown, the value's type differs from the
-    /// registered type, or the entity is dead in the selected arena.
+    /// registered type, or the entity is dead in the selected store.
     pub fn insert_by_id_in(
         &mut self,
-        arena: ArenaId,
+        store: StoreId,
         entity: Entity,
         id: ComponentId,
         value: ComponentValue,
     ) {
-        let (storage, registry) = self.parts_mut(arena);
+        let (store, registry) = self.parts_mut(store);
         value.assert_type(id, registry);
-        value.insert(storage, registry, entity);
+        value.insert(store, registry, entity);
     }
 
     /// Remove an entity's component by its registered ID if present.
@@ -444,92 +448,92 @@ impl World {
     /// # Panics
     ///
     /// Panics if the ID is unknown in this world.
-    pub fn remove_by_id_in(&mut self, arena: ArenaId, entity: Entity, id: ComponentId) {
-        let (storage, registry) = self.parts_mut(arena);
+    pub fn remove_by_id_in(&mut self, store: StoreId, entity: Entity, id: ComponentId) {
+        let (store, registry) = self.parts_mut(store);
         registry.info(id);
-        storage.remove_component_by_id(registry, entity, id);
+        store.remove_component_by_id(registry, entity, id);
     }
 
-    pub fn has_in<T: Component>(&mut self, arena: ArenaId, entity: Entity) -> bool {
-        self.storage(arena).has::<T>(entity)
+    pub fn has_in<T: Component>(&mut self, store: StoreId, entity: Entity) -> bool {
+        self.store(store).has::<T>(entity)
     }
 
-    pub fn get_in<T: Component>(&mut self, arena: ArenaId, entity: Entity) -> Option<&T> {
-        self.storage(arena).get::<T>(entity)
+    pub fn get_in<T: Component>(&mut self, store: StoreId, entity: Entity) -> Option<&T> {
+        self.store(store).get::<T>(entity)
     }
 
-    pub fn get_mut_in<T: Component>(&mut self, arena: ArenaId, entity: Entity) -> Option<&mut T> {
-        self.parts_mut(arena).0.get_mut::<T>(entity)
+    pub fn get_mut_in<T: Component>(&mut self, store: StoreId, entity: Entity) -> Option<&mut T> {
+        self.parts_mut(store).0.get_mut::<T>(entity)
     }
 
     // ------------------------------------------------------------------
     // Queries
     // ------------------------------------------------------------------
 
-    /// Build a query against a specific arena. Matches are cached in that
-    /// arena's query repository; arenas never share a match set.
-    pub fn query_in<Q: QueryData>(&mut self, arena: ArenaId) -> Query<'_, Q> {
-        let (storage, registry) = self.parts_mut(arena);
-        crate::world_view::typed_query_mut(storage, registry)
+    /// Build a query against a specific store. Matches are cached in that
+    /// store's query repository; stores never share a match set.
+    pub fn query_in<Q: QueryData>(&mut self, store: StoreId) -> Query<'_, Q> {
+        let (store, registry) = self.parts_mut(store);
+        crate::world_view::typed_query_mut(store, registry)
     }
 
-    /// Apply a deferred buffer to the arena it was created for.
+    /// Apply a deferred buffer to the store it was created for.
     pub fn apply(&mut self, deferred: Deferred) {
-        let (storage, registry) = self.parts_mut(deferred.arena());
-        deferred.apply_to(storage, registry);
+        let (store, registry) = self.parts_mut(deferred.store_id());
+        deferred.apply_to(store, registry);
     }
 
-    /// Apply a deferred buffer to `arena`.
+    /// Apply a deferred buffer to `store`.
     ///
     /// # Panics
     ///
-    /// Panics if `deferred` belongs to another arena or world. This prevents a
-    /// view from accidentally mutating a different arena than the one it wraps.
-    pub fn apply_in(&mut self, arena: ArenaId, deferred: Deferred) {
-        let (storage, registry) = self.parts_mut(arena);
-        deferred.apply_to(storage, registry);
+    /// Panics if `deferred` belongs to another store or world. This prevents a
+    /// view from accidentally mutating a different store than the one it wraps.
+    pub fn apply_in(&mut self, store: StoreId, deferred: Deferred) {
+        let (store, registry) = self.parts_mut(store);
+        deferred.apply_to(store, registry);
     }
 
     // ------------------------------------------------------------------
     // Bulk operations on an archetype
     // ------------------------------------------------------------------
 
-    pub fn archetype(&mut self, arena: ArenaId, archetype: ArchetypeId) -> &Archetype {
-        self.storage(arena).archetype(archetype)
+    pub fn archetype(&mut self, store: StoreId, archetype: ArchetypeId) -> &Archetype {
+        self.store(store).archetype(archetype)
     }
 
     pub fn add_archetype_default<T: Component + Default>(
         &mut self,
-        arena: ArenaId,
+        store: StoreId,
         archetype: ArchetypeId,
     ) -> usize {
-        let (storage, registry) = self.parts_mut(arena);
-        storage.archetype_add_default::<T>(registry, archetype)
+        let (store, registry) = self.parts_mut(store);
+        store.archetype_add_default::<T>(registry, archetype)
     }
 
     pub fn remove_archetype_component<T: Component>(
         &mut self,
-        arena: ArenaId,
+        store: StoreId,
         archetype: ArchetypeId,
     ) -> usize {
-        let (storage, registry) = self.parts_mut(arena);
-        storage.archetype_remove::<T>(registry, archetype)
+        let (store, registry) = self.parts_mut(store);
+        store.archetype_remove::<T>(registry, archetype)
     }
 
     // ------------------------------------------------------------------
     // Clear
     // ------------------------------------------------------------------
 
-    /// Drop every entity in `arena`, keeping its capacity. See
-    /// [`Storage::clear`].
-    pub fn clear_in(&mut self, arena: ArenaId) {
-        self.parts_mut(arena).0.clear();
+    /// Drop every entity in `store`, keeping its capacity. See
+    /// [`Store::clear`].
+    pub fn clear_in(&mut self, store: StoreId) {
+        self.parts_mut(store).0.clear();
     }
 
-    /// Clear every arena. The component and query registries are kept.
+    /// Clear every store. The component and query registries are kept.
     pub fn clear_all(&mut self) {
-        for cell in &mut self.arenas {
-            cell.storage.get_mut().clear();
+        for cell in &mut self.stores {
+            cell.store.get_mut().clear();
         }
     }
 }

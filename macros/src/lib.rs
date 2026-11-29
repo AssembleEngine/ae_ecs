@@ -91,10 +91,12 @@ impl Parse for ComponentArgs {
             return Ok(args);
         }
         // `#[component(256)]` is a bare page size.
-        if input.peek(syn::LitInt) && (input.peek2(Token![,]) || {
-            let fork = input.fork();
-            fork.parse::<syn::LitInt>().is_ok() && fork.is_empty()
-        }) {
+        if input.peek(syn::LitInt)
+            && (input.peek2(Token![,]) || {
+                let fork = input.fork();
+                fork.parse::<syn::LitInt>().is_ok() && fork.is_empty()
+            })
+        {
             args.page_size = Some(input.parse()?);
             if input.is_empty() {
                 return Ok(args);
@@ -189,16 +191,16 @@ pub fn component(attr: TokenStream, item: TokenStream) -> TokenStream {
         .into();
     };
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
-    let page_size = args
-        .page_size
-        .unwrap_or_else(|| syn::parse_quote!(0usize));
+    let page_size = args.page_size.unwrap_or_else(|| syn::parse_quote!(0usize));
     let name = args
         .name
         .unwrap_or_else(|| syn::LitStr::new(&ident.to_string(), ident.span()));
     let id = args.id.map(|id| {
         quote! { const ID: ::recs::ComponentId = ::recs::ComponentId::from_raw(#id); }
     });
-    let views = args.views.map(|views| quote! { const VIEWS: u32 = #views; });
+    let views = args
+        .views
+        .map(|views| quote! { const VIEWS: u32 = #views; });
 
     quote! {
         #item
@@ -263,7 +265,7 @@ pub fn entity_storage(attr: TokenStream, item: TokenStream) -> TokenStream {
             let page_size: usize = #page_size;
             assert!(
                 page_size == 0 || page_size.is_power_of_two(),
-                "entity storage page size must be 0 or a power of two"
+                "entity store page size must be 0 or a power of two"
             );
         };
     }

@@ -13,7 +13,7 @@ use std::fmt;
 use std::mem;
 
 use crate::entity::Entity;
-use crate::storage::{Archetype, Storage};
+use crate::store::{Archetype, Store};
 
 /// FNV-1a 64 of `name`: the default [`ComponentId`] of a component.
 pub const fn name_id(name: &str) -> u64 {
@@ -150,8 +150,8 @@ impl ComponentValue {
         self.0.write(archetype, row);
     }
 
-    pub(crate) fn insert(self, storage: &mut Storage, registry: &ComponentRegistry, entity: Entity) {
-        self.0.insert(storage, registry, entity);
+    pub(crate) fn insert(self, store: &mut Store, registry: &ComponentRegistry, entity: Entity) {
+        self.0.insert(store, registry, entity);
     }
 
     pub(crate) fn assert_type(&self, id: ComponentId, registry: &ComponentRegistry) {
@@ -169,7 +169,7 @@ trait ErasedComponent: Send + Sync {
     fn component_type(&self) -> TypeId;
     fn id(&self, registry: &ComponentRegistry) -> ComponentId;
     fn write(self: Box<Self>, archetype: &mut Archetype, row: usize);
-    fn insert(self: Box<Self>, storage: &mut Storage, registry: &ComponentRegistry, entity: Entity);
+    fn insert(self: Box<Self>, store: &mut Store, registry: &ComponentRegistry, entity: Entity);
 }
 
 impl<T: Component> ErasedComponent for T {
@@ -185,8 +185,8 @@ impl<T: Component> ErasedComponent for T {
         archetype.write_component(row, *self);
     }
 
-    fn insert(self: Box<Self>, storage: &mut Storage, registry: &ComponentRegistry, entity: Entity) {
-        storage.insert_component(registry, entity, *self);
+    fn insert(self: Box<Self>, store: &mut Store, registry: &ComponentRegistry, entity: Entity) {
+        store.insert_component(registry, entity, *self);
     }
 }
 
@@ -343,7 +343,11 @@ impl ComponentRegistry {
             );
             return match (existing.type_id, info.type_id) {
                 (Some(a), Some(b)) => {
-                    assert!(a == b, "component `{}` is registered by two Rust types", info.name);
+                    assert!(
+                        a == b,
+                        "component `{}` is registered by two Rust types",
+                        info.name
+                    );
                     Registered::Existing
                 }
                 (None, Some(type_id)) => {
@@ -479,7 +483,7 @@ unsafe impl Bundle for () {
 
 macro_rules! impl_bundle_tuple {
     ($($name:ident),+) => {
-        // SAFETY: Each declared component is written once. Storage rejects
+        // SAFETY: Each declared component is written once. Store rejects
         // duplicate types before reserving a row.
         unsafe impl<$($name: Component),+> Bundle for ($($name,)+) {
             fn component_ids(registry: &ComponentRegistry, out: &mut Vec<ComponentId>) {

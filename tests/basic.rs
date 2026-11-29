@@ -2,8 +2,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use recs::{
-    Archetype, Bundle, Component, ComponentId, ComponentRegistry, ComponentValue, Deferred,
-    Entity, EntityStorage, World,
+    Archetype, Bundle, Component, ComponentId, ComponentRegistry, ComponentValue, Deferred, Entity,
+    EntityStorage, World,
 };
 
 #[recs::component]
@@ -333,7 +333,7 @@ fn appended_query_commands_apply_in_query_order() {
 }
 
 #[test]
-#[should_panic(expected = "cannot merge deferred buffers from different storage instances")]
+#[should_panic(expected = "cannot merge deferred buffers from different store instances")]
 fn appending_query_commands_from_a_different_world_panics() {
     let mut first = registered(World::new());
     let mut second = registered(World::new());
@@ -384,10 +384,10 @@ fn pending_spawn_is_created_with_its_final_components() {
 
     assert_eq!(deferred.len(), 1);
     assert_eq!(view.entity_count(), 1);
-    let archetype_count = view.storage().archetype_count();
+    let archetype_count = view.store().archetype_count();
     view.apply(deferred);
     assert_eq!(view.entity_count(), 2);
-    assert_eq!(view.storage().archetype_count(), archetype_count + 1);
+    assert_eq!(view.store().archetype_count(), archetype_count + 1);
     assert_eq!(view.get::<Seed>(seed), Some(&Seed(42)));
 
     let mut spawned = Vec::new();
@@ -412,7 +412,7 @@ fn pending_spawn_without_components_creates_an_empty_entity() {
     view.apply(deferred);
 
     let mut signatures = view
-        .storage()
+        .store()
         .archetypes()
         .iter()
         .filter(|archetype| !archetype.is_empty())
@@ -512,13 +512,13 @@ fn bulk_archetype_operations() {
 }
 
 #[test]
-fn multiple_arenas_are_independent() {
+fn multiple_stores_are_independent() {
     let mut world = registered(World::new_custom::<2, 0>());
 
     let e0 = world.view(0).spawn((Position { x: 1.0, y: 0.0 },));
     let e1 = world.view(1).spawn((Velocity { x: 2.0, y: 0.0 },));
 
-    // Entity indexes are per-arena, so they can coincide.
+    // Entity indexes are per-store, so they can coincide.
     assert_eq!(e0.index(), e1.index());
     assert_eq!(world.view(0).entity_count(), 1);
     assert_eq!(world.view(1).entity_count(), 1);
@@ -555,7 +555,7 @@ fn clear_drops_values_and_compact_reclaims_memory() {
     let mut view = world.view(0);
     let entities = view.spawn_many(128, |_| (DropCounter(drops.clone()),));
     assert_eq!(drops.load(Ordering::SeqCst), 0);
-    let reserved = view.storage().reserved_bytes();
+    let reserved = view.store().reserved_bytes();
     assert!(reserved > 0);
 
     view.remove::<DropCounter>(entities[0]);
@@ -568,15 +568,15 @@ fn clear_drops_values_and_compact_reclaims_memory() {
     assert_eq!(drops.load(Ordering::SeqCst), 128);
     assert_eq!(view.entity_count(), 0);
     // Clearing keeps archetypes and capacity for the next refill.
-    let archetype = view.storage().archetypes().len();
-    assert!(view.storage().reserved_bytes() >= reserved);
+    let archetype = view.store().archetypes().len();
+    assert!(view.store().reserved_bytes() >= reserved);
     view.spawn_many(128, |_| (DropCounter(drops.clone()),));
-    assert!(view.storage().reserved_bytes() >= reserved);
-    assert_eq!(view.storage().archetypes().len(), archetype);
+    assert!(view.store().reserved_bytes() >= reserved);
+    assert_eq!(view.store().archetypes().len(), archetype);
 
     view.clear();
     view.compact();
-    assert_eq!(view.storage().reserved_bytes(), 0);
+    assert_eq!(view.store().reserved_bytes(), 0);
     assert_eq!(world.memory_stats().used, 0);
 }
 
@@ -780,7 +780,7 @@ fn per_component_and_entity_page_sizes() {
 
     let mut world = registered(World::new_custom::<2, { Entities::PAGE_SIZE }>());
     assert_eq!(world.entity_page_size(), 128);
-    assert_eq!(world.view(0).storage().entity_page_size(), 128);
+    assert_eq!(world.view(0).store().entity_page_size(), 128);
 
     {
         let mut view = world.view(0);
@@ -921,8 +921,8 @@ fn clear_does_not_revive_stale_handles() {
 }
 
 #[test]
-#[should_panic(expected = "deferred buffer belongs to arena")]
-fn applying_a_deferred_buffer_to_another_arena_panics() {
+#[should_panic(expected = "deferred buffer belongs to store")]
+fn applying_a_deferred_buffer_to_another_store_panics() {
     let mut world = registered(World::new_custom::<2, 0>());
     let _entity = world.view(0).spawn((Health(1),));
     let deferred = world
@@ -1104,7 +1104,7 @@ fn clear_and_archetype_despawn_finish_cleanup_after_a_drop_panic() {
         if full_clear {
             // A clear that unwound still left every column empty.
             view.compact();
-            assert_eq!(view.storage().reserved_bytes(), 0);
+            assert_eq!(view.store().reserved_bytes(), 0);
         }
 
         let fresh = view.spawn((PanicOnce(false), DropCounter(drops.clone())));

@@ -11,7 +11,7 @@ use std::ptr::NonNull;
 use crate::column::Column;
 use crate::component::{ComponentId, ComponentRegistry};
 use crate::entity::{Entity, EntityMeta, Location};
-use crate::storage::{Archetype, ArchetypeId, Storage};
+use crate::store::{Archetype, ArchetypeId, Store};
 
 /// A run of raw bytes inside a column.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,7 +21,7 @@ pub struct RawSpan {
 }
 
 // SAFETY: a span is only an address range; reading or writing through it is
-// unsafe and governed by the view rules of the arena it came from.
+// unsafe and governed by the view rules of the store it came from.
 unsafe impl Send for RawSpan {}
 unsafe impl Sync for RawSpan {}
 
@@ -85,7 +85,11 @@ fn plain_columns(
         .map(|id| {
             let info = registry.info(*id);
             let position = archetype.position_of_id(*id).unwrap_or_else(|| {
-                panic!("archetype {:?} does not contain `{}`", archetype.id(), info.name)
+                panic!(
+                    "archetype {:?} does not contain `{}`",
+                    archetype.id(),
+                    info.name
+                )
             });
             assert!(
                 info.is_plain_data(),
@@ -150,7 +154,7 @@ unsafe fn build_segments(
     segments
 }
 
-impl Storage {
+impl Store {
     /// Segments covering every row of `archetype`, with spans for `ids`.
     pub(crate) fn segments(
         &self,
@@ -185,13 +189,13 @@ impl Storage {
     ///
     /// # Panics
     ///
-    /// Panics if an id is null, already alive in this arena (including twice
-    /// in this batch), or the arena allocates its own ids. Nothing becomes
+    /// Panics if an id is null, already alive in this store (including twice
+    /// in this batch), or the store allocates its own ids. Nothing becomes
     /// visible then.
     pub(crate) fn commit_reserved(&mut self, archetype_id: ArchetypeId, rows: usize) {
         assert!(
-            self.id_source() != crate::storage::IdSource::Fresh,
-            "arena {} allocates its own entity ids and cannot take streamed ids until it is \
+            self.id_source() != crate::store::IdSource::Fresh,
+            "store {} allocates its own entity ids and cannot take streamed ids until it is \
              cleared",
             self.id.0
         );
@@ -240,14 +244,14 @@ impl Storage {
     }
 }
 
-/// Rows reserved in one archetype of a writable arena, waiting to be written
+/// Rows reserved in one archetype of a writable store, waiting to be written
 /// and committed.
 ///
-/// The reservation borrows the arena, so nothing else can move its columns in
+/// The reservation borrows the store, so nothing else can move its columns in
 /// the meantime. Dropping it without [`commit`](Self::commit) discards the
 /// rows.
 pub struct Reservation<'a> {
-    pub(crate) storage: &'a mut Storage,
+    pub(crate) store: &'a mut Store,
     pub(crate) archetype: ArchetypeId,
     pub(crate) rows: usize,
     pub(crate) segments: Vec<Segment>,
@@ -278,10 +282,10 @@ impl Reservation<'_> {
     ///
     /// # Panics
     ///
-    /// Panics if an entity id is null or already alive in this arena,
-    /// including twice in this reservation, or if the arena allocates its own
+    /// Panics if an entity id is null or already alive in this store,
+    /// including twice in this reservation, or if the store allocates its own
     /// ids. Nothing becomes visible then.
     pub unsafe fn commit(self) {
-        self.storage.commit_reserved(self.archetype, self.rows);
+        self.store.commit_reserved(self.archetype, self.rows);
     }
 }

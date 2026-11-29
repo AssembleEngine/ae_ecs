@@ -75,15 +75,18 @@ mod memory {
     use super::*;
 
     #[test]
-    fn arenas_share_one_block_and_reuse_freed_memory() {
+    fn stores_share_one_block_and_reuse_freed_memory() {
         let mut world = World::with_memory::<3, 0>(ReservedBlock::new(4 << 20));
         register(&mut world);
         assert!(world.uses_memory_block());
         assert_eq!(world.memory_stats().block_len, 0);
 
-        let first = world
-            .view(0)
-            .spawn_many(1000, |i| (Position { x: i as f32, y: 0.0 },));
+        let first = world.view(0).spawn_many(1000, |i| {
+            (Position {
+                x: i as f32,
+                y: 0.0,
+            },)
+        });
         let range = block_range(&world);
         assert!(!range.is_empty(), "the block grew through resize");
         let address = world.view(0).get::<Position>(first[0]).unwrap() as *const _ as usize;
@@ -91,13 +94,16 @@ mod memory {
         let used = world.memory_stats().used;
         assert!(used > 0);
 
-        // Arena 0 gives its memory back; arena 1 then reuses the same bytes.
+        // Store 0 gives its memory back; store 1 then reuses the same bytes.
         world.view(0).clear();
         world.view(0).compact();
         assert_eq!(world.memory_stats().used, 0);
-        let second = world
-            .view(1)
-            .spawn_many(1000, |i| (Position { x: 0.0, y: i as f32 },));
+        let second = world.view(1).spawn_many(1000, |i| {
+            (Position {
+                x: 0.0,
+                y: i as f32,
+            },)
+        });
         let reused = world.view(1).get::<Position>(second[0]).unwrap() as *const _ as usize;
         assert_eq!(reused, address);
         assert_eq!(world.memory_stats().used, used);
@@ -147,9 +153,9 @@ mod memory {
         for entity in &entities[10..] {
             view.despawn(*entity);
         }
-        let before = view.storage().reserved_bytes();
+        let before = view.store().reserved_bytes();
         view.compact();
-        let after = view.storage().reserved_bytes();
+        let after = view.store().reserved_bytes();
         assert!(after < before / 10, "{after} vs {before}");
         for entity in &entities[..10] {
             assert!(view.get::<Position>(*entity).is_some());
@@ -182,14 +188,16 @@ mod memory {
     fn running_out_of_block_panics() {
         let mut world = World::with_memory::<1, 0>(ReservedBlock::new(64 * 1024));
         register(&mut world);
-        world.view(0).spawn_many(100_000, |_| (Position::default(),));
+        world
+            .view(0)
+            .spawn_many(100_000, |_| (Position::default(),));
     }
 
     #[test]
-    fn added_arenas_use_the_same_block() {
+    fn added_stores_use_the_same_block() {
         let mut world = World::with_memory::<1, 256>(ReservedBlock::new(1 << 20));
         register(&mut world);
-        let added = world.add_arena();
+        let added = world.add_store();
         let entity = world.view_of(added).spawn((Health(7),));
         let address = world.view_of(added).get::<Health>(entity).unwrap() as *const _ as usize;
         assert!(block_range(&world).contains(&address));
@@ -245,9 +253,8 @@ mod components {
     #[test]
     fn runtime_components_and_attached_types() {
         let mut world = World::new();
-        let id = world.register_dynamic(
-            ComponentDesc::new("Health", Layout::new::<Health>()).views(NET),
-        );
+        let id = world
+            .register_dynamic(ComponentDesc::new("Health", Layout::new::<Health>()).views(NET));
         assert_eq!(id, Health::ID);
         let archetype = world.view(0).find_or_create_archetype(&[id]);
         assert_eq!(world.view(0).archetype(archetype).type_ids(), &[None]);
@@ -255,9 +262,8 @@ mod components {
         // The Rust type attaches to the runtime component of the same name.
         let health_views = world.component_info(id).unwrap().views;
         assert_eq!(health_views, NET);
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            world.register::<Health>()
-        }));
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| world.register::<Health>()));
         // Views differ (the typed one has none), so registration is refused.
         assert!(result.is_err());
 
@@ -277,12 +283,10 @@ mod views {
     use super::*;
 
     #[test]
-    fn writers_and_readers_of_different_arenas_run_concurrently() {
+    fn writers_and_readers_of_different_stores_run_concurrently() {
         let mut world = World::new_custom::<3, 0>();
         register(&mut world);
-        world
-            .view(1)
-            .spawn_many(1000, |i| (Health(i as u32),));
+        world.view(1).spawn_many(1000, |i| (Health(i as u32),));
         let query = world.create_query::<&Health>();
 
         let world = &world;
@@ -311,24 +315,24 @@ mod views {
     }
 
     #[test]
-    #[should_panic(expected = "arena 0 is already in use by a writable view")]
-    fn two_writers_on_one_arena_panic() {
+    #[should_panic(expected = "store 0 is already in use by a writable view")]
+    fn two_writers_on_one_store_panic() {
         let world = World::new();
         let _first = world.write(0);
         let _second = world.write(0);
     }
 
     #[test]
-    #[should_panic(expected = "arena 0 is in use by a writable view")]
-    fn reading_an_arena_being_written_panics() {
+    #[should_panic(expected = "store 0 is in use by a writable view")]
+    fn reading_an_store_being_written_panics() {
         let world = World::new();
         let _writer = world.write(0);
         let _reader = world.read(0);
     }
 
     #[test]
-    #[should_panic(expected = "arena 0 is already in use by 2 read view(s)")]
-    fn writing_an_arena_being_read_panics() {
+    #[should_panic(expected = "store 0 is already in use by 2 read view(s)")]
+    fn writing_an_store_being_read_panics() {
         let world = World::new();
         let _a = world.read(0);
         let _b = world.read(0);
@@ -336,7 +340,7 @@ mod views {
     }
 
     #[test]
-    fn released_views_free_the_arena() {
+    fn released_views_free_the_store() {
         let mut world = World::new();
         register(&mut world);
         drop(world.read(0));
@@ -355,21 +359,25 @@ mod queries {
     use super::*;
 
     #[test]
-    fn world_queries_run_on_any_arena_and_see_new_archetypes() {
+    fn world_queries_run_on_any_store_and_see_new_archetypes() {
         let mut world = World::new_custom::<2, 0>();
         register(&mut world);
         let query = world.create_query::<(&mut Health, &Position)>();
         world.view(0).spawn((Health(1), Position::default()));
 
-        for arena in 0..2 {
-            world.view(arena).each(&query, |_, (health, _), _| health.0 += 10);
+        for store in 0..2 {
+            world
+                .view(store)
+                .each(&query, |_, (health, _), _| health.0 += 10);
         }
         world
             .view(1)
             .spawn((Health(2), Position::default(), Velocity::default()));
         let mut seen = Vec::new();
-        for arena in 0..2 {
-            world.view(arena).each(&query, |_, (health, _), _| seen.push(health.0));
+        for store in 0..2 {
+            world
+                .view(store)
+                .each(&query, |_, (health, _), _| seen.push(health.0));
         }
         assert_eq!(seen, vec![11, 2]);
         assert_eq!(world.query_count(), 1);
@@ -381,7 +389,10 @@ mod queries {
         register(&mut world);
         let query = world.create_query::<&Health>();
         let entity = world.view(0).spawn((Health(1),));
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
         world.view(0).each_par(&query, &pool, |entity, _, ctx| {
             ctx.add(entity, Position { x: 1.0, y: 2.0 });
         });
@@ -511,13 +522,13 @@ mod streaming {
         copies
     }
 
-    /// Stream the RENDER components of every sim archetype into `arena` of
+    /// Stream the RENDER components of every sim archetype into `store` of
     /// the render world.
-    fn stream(sim: &World, render: &World, arena: usize) {
+    fn stream(sim: &World, render: &World, store: usize) {
         let shared = sim.components_with_views(RENDER);
         let query = sim.create_query_any(&shared);
         let reader = sim.read(0);
-        let mut writer = render.write(arena);
+        let mut writer = render.write(store);
         writer.clear();
         for found in reader.matches(query) {
             if found.rows == 0 {
@@ -539,12 +550,23 @@ mod streaming {
         let mut view = sim.view(0);
         let mut entities = view.spawn_many(300, |i| {
             (
-                Position { x: i as f32, y: 0.0 },
-                Velocity { x: 0.0, y: i as f32 },
+                Position {
+                    x: i as f32,
+                    y: 0.0,
+                },
+                Velocity {
+                    x: 0.0,
+                    y: i as f32,
+                },
                 Health(i as u32),
             )
         });
-        entities.extend(view.spawn_many(50, |i| (Position { x: -(i as f32), y: 1.0 },)));
+        entities.extend(view.spawn_many(50, |i| {
+            (Position {
+                x: -(i as f32),
+                y: 1.0,
+            },)
+        }));
         entities.extend(view.spawn_many(20, |i| (Health(i as u32),)));
         // Leave holes so sim entity indices are not dense.
         for entity in entities.iter().step_by(7) {
@@ -554,20 +576,20 @@ mod streaming {
     }
 
     #[test]
-    fn sim_segments_stream_into_render_arenas_with_one_copy() {
+    fn sim_segments_stream_into_render_stores_with_one_copy() {
         let (sim, entities) = sim_world();
         // Render pages entities differently from the sim (256 vs 128).
         let mut render = World::with_memory::<3, 256>(ReservedBlock::new(8 << 20));
         register(&mut render);
         let render = render;
 
-        // Rotate W over the three arenas, streaming each frame.
+        // Rotate W over the three stores, streaming each frame.
         for frame in 0..3 {
             stream(&sim, &render, frame % 3);
         }
         let sim_view = sim.read(0);
-        for arena in 0..3 {
-            let view = render.read(arena);
+        for store in 0..3 {
+            let view = render.read(store);
             let mut alive = 0;
             for entity in &entities {
                 if !sim_view.is_alive(*entity) {
@@ -588,7 +610,9 @@ mod streaming {
             let mut sum = 0.0;
             view.query::<&Position>().each(|_, p, _| sum += p.x);
             let mut expected = 0.0;
-            sim_view.query::<&Position>().each(|_, p, _| expected += p.x);
+            sim_view
+                .query::<&Position>()
+                .each(|_, p, _| expected += p.x);
             assert_eq!(sum, expected);
         }
     }
@@ -618,8 +642,16 @@ mod streaming {
         let reservation = view.reserve(archetype, ids.len());
         let segment = &reservation.segments()[0];
         unsafe {
-            std::ptr::copy_nonoverlapping(ids.as_ptr(), segment.entities.as_ptr().cast(), ids.len());
-            std::ptr::write_bytes(segment.column(Health::ID).unwrap().as_ptr(), 0, ids.len() * 4);
+            std::ptr::copy_nonoverlapping(
+                ids.as_ptr(),
+                segment.entities.as_ptr().cast(),
+                ids.len(),
+            );
+            std::ptr::write_bytes(
+                segment.column(Health::ID).unwrap().as_ptr(),
+                0,
+                ids.len() * 4,
+            );
             reservation.commit();
         }
     }
@@ -629,12 +661,18 @@ mod streaming {
         let mut render = World::new();
         register(&mut render);
         let mut view = render.view(0);
-        let ids = [Entity::from_parts(5, 1), Entity::from_parts(6, 0), Entity::from_parts(5, 1)];
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            write_ids(&mut view, &ids)
-        }));
+        let ids = [
+            Entity::from_parts(5, 1),
+            Entity::from_parts(6, 0),
+            Entity::from_parts(5, 1),
+        ];
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| write_ids(&mut view, &ids)));
         let message = result.unwrap_err();
-        assert!(message.downcast_ref::<String>().unwrap().contains("already alive"));
+        assert!(message
+            .downcast_ref::<String>()
+            .unwrap()
+            .contains("already alive"));
         assert_eq!(view.entity_count(), 0);
         assert!(!view.is_alive(ids[1]));
         assert!(view.query::<&Health>().is_empty());
@@ -653,7 +691,7 @@ mod streaming {
     }
 
     #[test]
-    fn an_arena_takes_either_spawned_or_streamed_ids_until_cleared() {
+    fn an_store_takes_either_spawned_or_streamed_ids_until_cleared() {
         let mut render = World::new();
         register(&mut render);
         let mut view = render.view(0);

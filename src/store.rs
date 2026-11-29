@@ -1,4 +1,4 @@
-//! Archetypes and the storage arena that owns them.
+//! Archetypes and the store that owns them.
 
 use std::any::TypeId;
 use std::collections::HashMap;
@@ -17,9 +17,9 @@ use crate::query::{QueryMatchCache, QueryRepository};
 static NEXT_STORAGE_INSTANCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ArenaId(pub(crate) usize);
+pub struct StoreId(pub(crate) usize);
 
-impl ArenaId {
+impl StoreId {
     pub fn new(index: usize) -> Self {
         Self(index)
     }
@@ -131,7 +131,9 @@ impl Archetype {
 
     #[inline]
     pub fn position_of_type(&self, type_id: TypeId) -> Option<usize> {
-        self.type_ids.iter().position(|other| *other == Some(type_id))
+        self.type_ids
+            .iter()
+            .position(|other| *other == Some(type_id))
     }
 
     /// Column position of `T`. The id comes from `T` and the column's type is
@@ -426,27 +428,27 @@ fn recycle_index(meta: &mut EntityMeta, index: u32, free: &mut Vec<u32>) {
     }
 }
 
-/// Where an arena's entity ids come from. It is fixed by the first spawn or
+/// Where a store's entity ids come from. It is fixed by the first spawn or
 /// commit and reset by `clear`, so recs-allocated ids and streamed ids never
 /// collide.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum IdSource {
     Unset,
-    /// Ids allocated by this arena (`spawn`).
+    /// Ids allocated by this store (`spawn`).
     Fresh,
     /// Ids written from outside and committed (`reserve` / `commit`).
     External,
 }
 
-/// One storage arena: entity index + archetypes + query caches.
+/// One store: entity index + archetypes + query caches.
 ///
-/// Multiple `Storage` values can live in a `World`. The entity and component
-/// columns of every storage come from the world's shared column allocator; the
-/// entity index and archetype metadata live on the heap. Each storage is
+/// Multiple `Store` values can live in a `World`. The entity and component
+/// columns of every store come from the world's shared column allocator; the
+/// entity index and archetype metadata live on the heap. Each store is
 /// reached through a [`WorldView`](crate::WorldView) or
-/// [`ReadView`](crate::ReadView) that carries its arena index.
-pub struct Storage {
-    pub(crate) id: ArenaId,
+/// [`ReadView`](crate::ReadView) that carries its store index.
+pub struct Store {
+    pub(crate) id: StoreId,
     pub(crate) instance: u64,
     pub(crate) entities: Vec<EntityMeta>,
     free: Vec<u32>,
@@ -463,11 +465,15 @@ pub struct Storage {
     allocator: Arc<ColumnAllocator>,
 }
 
-impl Storage {
-    pub(crate) fn new(id: ArenaId, entity_page_size: usize, allocator: Arc<ColumnAllocator>) -> Self {
+impl Store {
+    pub(crate) fn new(
+        id: StoreId,
+        entity_page_size: usize,
+        allocator: Arc<ColumnAllocator>,
+    ) -> Self {
         assert!(
             entity_page_size == 0 || entity_page_size.is_power_of_two(),
-            "entity storage page size must be 0 or a power of two"
+            "entity store page size must be 0 or a power of two"
         );
         let mut entities = Vec::with_capacity(16);
         // Index 0 is reserved so Entity::NULL can never be a valid entity.
@@ -476,7 +482,7 @@ impl Storage {
             id,
             instance: NEXT_STORAGE_INSTANCE
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-                .expect("storage instance id exhausted"),
+                .expect("store instance id exhausted"),
             entities,
             free: Vec::new(),
             alive: 0,
@@ -493,7 +499,7 @@ impl Storage {
     }
 
     #[inline]
-    pub fn id(&self) -> ArenaId {
+    pub fn id(&self) -> StoreId {
         self.id
     }
 
@@ -502,7 +508,7 @@ impl Storage {
         self.entity_page_size
     }
 
-    /// Bytes of column memory held by this arena's archetypes.
+    /// Bytes of column memory held by this store's archetypes.
     pub fn reserved_bytes(&self) -> usize {
         self.archetypes.iter().map(Archetype::reserved_bytes).sum()
     }
@@ -616,7 +622,7 @@ impl Storage {
             IdSource::Fresh => {}
             IdSource::Unset => self.id_source = IdSource::Fresh,
             IdSource::External => panic!(
-                "arena {} holds streamed entity ids and cannot spawn until it is cleared",
+                "store {} holds streamed entity ids and cannot spawn until it is cleared",
                 self.id.0
             ),
         }
@@ -735,7 +741,7 @@ impl Storage {
         self.archetypes[archetype_id.0 as usize].reserve_rows(count);
         self.entities.reserve(count.saturating_sub(self.free.len()));
         for i in 0..count {
-            // Build the bundle before touching storage. If the caller's
+            // Build the bundle before touching the store. If the caller's
             // factory panics, no entity is allocated and no uninitialized row
             // becomes visible.
             let bundle = make(i);
@@ -977,9 +983,9 @@ impl Storage {
     }
 
     /// Drop every entity and component value at once, keeping archetypes,
-    /// their ids and their column capacity, so refilling the arena usually
+    /// their ids and their column capacity, so refilling the store usually
     /// allocates nothing. Fresh entities start above every generation issued
-    /// before this clear. Use [`Storage::compact`] to give the memory back.
+    /// before this clear. Use [`Store::compact`] to give the memory back.
     ///
     /// # Panics
     ///
@@ -1025,11 +1031,11 @@ impl Storage {
         self.id_source
     }
 
-    /// Mark the arena as holding external ids, `count` of which become alive.
+    /// Mark the store as holding external ids, `count` of which become alive.
     pub(crate) fn commit_external(&mut self, count: usize, max_generation: u32) {
         assert!(
             self.id_source != IdSource::Fresh,
-            "arena {} allocates its own entity ids and cannot take streamed ids until it is \
+            "store {} allocates its own entity ids and cannot take streamed ids until it is \
              cleared",
             self.id.0
         );
@@ -1039,15 +1045,15 @@ impl Storage {
     }
 }
 
-impl Drop for Storage {
+impl Drop for Store {
     fn drop(&mut self) {
         // Drop live component values; each column then frees its memory.
         self.archetypes.clear();
     }
 }
 
-// Parallel queries and read views share `&Storage` across threads. They only
+// Parallel queries and read views share `&Store` across threads. They only
 // read archetype metadata and access rows through raw column pointers (disjoint
 // rows when writing); nothing allocates or mutates the entity index through a
 // shared reference.
-unsafe impl Sync for Storage {}
+unsafe impl Sync for Store {}

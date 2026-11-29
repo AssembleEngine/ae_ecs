@@ -1,4 +1,4 @@
-//! Typed queries, world-level query handles, and per-arena match caches.
+//! Typed queries, world-level query handles, and per-store match caches.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -11,12 +11,12 @@ use crate::column::ColumnView;
 use crate::component::{Component, ComponentId, ComponentRegistry, Signature};
 use crate::deferred::Deferred;
 use crate::entity::Entity;
-use crate::storage::{Archetype, ArchetypeId, ArenaId, Storage};
+use crate::store::{Archetype, ArchetypeId, Store, StoreId};
 
 /// Describes the component access shape of a query.
 ///
 /// `&T` is read-only, `&mut T` is writable, and tuples combine shapes. A
-/// query with writable access borrows its arena exclusively, so writable
+/// query with writable access borrows its store exclusively, so writable
 /// access is safe even though iteration fetches rows through raw pointers.
 ///
 /// `Fields` is resolved once per archetype.  Iteration then only does pointer
@@ -169,7 +169,7 @@ unsafe impl<T: Component> QueryData for &mut T {
 
 macro_rules! impl_query_tuple {
     ($($name:ident),+) => {
-        // SAFETY: Storage rejects duplicate component accesses before
+        // SAFETY: Store rejects duplicate component accesses before
         // iteration. Each field obeys its own row and aliasing contract.
         unsafe impl<$($name: QueryData),+> QueryData for ($($name,)+) {
             type Item<'a> = ($($name::Item<'a>,)+);
@@ -220,7 +220,7 @@ impl_query_tuple!(A, B, C, D, E, F, G);
 impl_query_tuple!(A, B, C, D, E, F, G, H);
 
 /// A query shape with no writable access, which may run on a shared
-/// [`ReadView`](crate::ReadView) while other threads read the same arena.
+/// [`ReadView`](crate::ReadView) while other threads read the same store.
 ///
 /// # Safety
 ///
@@ -372,8 +372,8 @@ struct QuerySlot {
 ///
 /// A run takes a short shared lock to fetch the definition and keeps its own
 /// reference while it iterates, so deleting a query never frees a definition
-/// that a thread is still running. Match lists are cached per arena, inside
-/// each arena's storage.
+/// that a thread is still running. Match lists are cached per store, inside
+/// each store.
 #[derive(Default)]
 pub(crate) struct QueryRegistry {
     slots: RwLock<(Vec<QuerySlot>, Vec<u32>)>,
@@ -389,7 +389,10 @@ impl QueryRegistry {
         any.sort_unstable();
         any.dedup();
         let def = Arc::new(QueryDef { all, any });
-        let mut guard = self.slots.write().unwrap_or_else(|poison| poison.into_inner());
+        let mut guard = self
+            .slots
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner());
         let (slots, free) = &mut *guard;
         let slot = match free.pop() {
             Some(slot) => slot,
@@ -423,7 +426,10 @@ impl QueryRegistry {
     ///
     /// Panics if the query was already deleted.
     pub(crate) fn delete(&self, id: QueryId) {
-        let mut guard = self.slots.write().unwrap_or_else(|poison| poison.into_inner());
+        let mut guard = self
+            .slots
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner());
         let (slots, free) = &mut *guard;
         let entry = slots
             .get_mut(id.slot as usize)
@@ -438,7 +444,10 @@ impl QueryRegistry {
     }
 
     pub(crate) fn get(&self, id: QueryId) -> Arc<QueryDef> {
-        let guard = self.slots.read().unwrap_or_else(|poison| poison.into_inner());
+        let guard = self
+            .slots
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner());
         guard
             .0
             .get(id.slot as usize)
@@ -448,12 +457,15 @@ impl QueryRegistry {
     }
 
     pub(crate) fn len(&self) -> usize {
-        let guard = self.slots.read().unwrap_or_else(|poison| poison.into_inner());
+        let guard = self
+            .slots
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner());
         guard.0.iter().filter(|entry| entry.def.is_some()).count()
     }
 }
 
-/// One arena's match lists for world-level queries, indexed by query slot.
+/// One store's match lists for world-level queries, indexed by query slot.
 ///
 /// Archetypes are never removed, so a list is extended by scanning only the
 /// archetypes created since it was last updated. Only writable access updates
@@ -504,16 +516,16 @@ impl QueryMatchCache {
     }
 }
 
-/// Archetypes of `storage` that `def` matches, from the cache or a scan.
+/// Archetypes of `store` that `def` matches, from the cache or a scan.
 pub(crate) fn matches_shared<'s>(
-    storage: &'s Storage,
+    store: &'s Store,
     id: QueryId,
     def: &QueryDef,
 ) -> Cow<'s, [ArchetypeId]> {
-    match storage.query_matches.get(id, storage.archetypes.len()) {
+    match store.query_matches.get(id, store.archetypes.len()) {
         Some(cached) => Cow::Borrowed(cached),
         None => Cow::Owned(
-            storage
+            store
                 .archetypes
                 .iter()
                 .filter(|archetype| def.matches(archetype))
@@ -523,19 +535,19 @@ pub(crate) fn matches_shared<'s>(
     }
 }
 
-/// Archetypes of `storage` that `def` matches, updating the cache.
+/// Archetypes of `store` that `def` matches, updating the cache.
 pub(crate) fn matches_mut<'s>(
-    storage: &'s mut Storage,
+    store: &'s mut Store,
     id: QueryId,
     def: &QueryDef,
-) -> (&'s Storage, &'s [ArchetypeId]) {
-    storage.query_matches.update(id, def, &storage.archetypes);
-    let storage: &'s Storage = storage;
-    let matched = storage
+) -> (&'s Store, &'s [ArchetypeId]) {
+    store.query_matches.update(id, def, &store.archetypes);
+    let store: &'s Store = store;
+    let matched = store
         .query_matches
-        .get(id, storage.archetypes.len())
+        .get(id, store.archetypes.len())
         .expect("cache was just updated");
-    (storage, matched)
+    (store, matched)
 }
 
 /// One archetype matched by an untyped query.
@@ -549,14 +561,14 @@ pub struct ArchetypeMatch {
 }
 
 pub(crate) fn describe_matches(
-    storage: &Storage,
+    store: &Store,
     def: &QueryDef,
     archetypes: &[ArchetypeId],
 ) -> Vec<ArchetypeMatch> {
     archetypes
         .iter()
         .map(|id| {
-            let archetype = storage.archetype(*id);
+            let archetype = store.archetype(*id);
             ArchetypeMatch {
                 archetype: *id,
                 rows: archetype.len(),
@@ -566,10 +578,10 @@ pub(crate) fn describe_matches(
         .collect()
 }
 
-/// Caches archetype matches per query shape for one storage arena.
+/// Caches archetype matches per query shape for one store.
 ///
-/// The repository is intentionally per-storage: the same query interface can
-/// be evaluated against different arenas, each with its own archetypes.
+/// The repository is intentionally per-store: the same query interface can
+/// be evaluated against different stores, each with its own archetypes.
 #[derive(Default)]
 pub struct QueryRepository {
     cache: HashMap<Vec<ComponentId>, Vec<ArchetypeId>>,
@@ -612,33 +624,33 @@ fn scan_all(archetypes: &[Archetype], ids: &[ComponentId]) -> Vec<ArchetypeId> {
 
 /// Archetypes matching `ids` from the repository, or a scan on a miss.
 pub(crate) fn repository_matches_shared<'s>(
-    storage: &'s Storage,
+    store: &'s Store,
     ids: &[ComponentId],
 ) -> Cow<'s, [ArchetypeId]> {
-    match storage.queries.get(ids) {
+    match store.queries.get(ids) {
         Some(cached) => Cow::Borrowed(cached),
-        None => Cow::Owned(scan_all(&storage.archetypes, ids)),
+        None => Cow::Owned(scan_all(&store.archetypes, ids)),
     }
 }
 
 /// Archetypes matching `ids`, cached in the repository.
 pub(crate) fn repository_matches_mut<'s>(
-    storage: &'s mut Storage,
+    store: &'s mut Store,
     ids: &[ComponentId],
-) -> (&'s Storage, &'s [ArchetypeId]) {
-    storage.queries.update(&storage.archetypes, ids);
-    let storage: &'s Storage = storage;
-    let matched = storage.queries.get(ids).expect("repository was just updated");
-    (storage, matched)
+) -> (&'s Store, &'s [ArchetypeId]) {
+    store.queries.update(&store.archetypes, ids);
+    let store: &'s Store = store;
+    let matched = store.queries.get(ids).expect("repository was just updated");
+    (store, matched)
 }
 
-/// A query over one storage arena.
+/// A query over one store.
 ///
 /// A query with writable access is built from a writable view, which borrows
-/// the arena exclusively; a read-only one can be built from a shared
+/// the store exclusively; a read-only one can be built from a shared
 /// [`ReadView`](crate::ReadView).
 pub struct Query<'w, Q: QueryData> {
-    storage: &'w Storage,
+    store: &'w Store,
     archetypes: Cow<'w, [ArchetypeId]>,
     ids: Vec<ComponentId>,
     marker: PhantomData<fn() -> Q>,
@@ -647,15 +659,15 @@ pub struct Query<'w, Q: QueryData> {
 impl<'w, Q: QueryData> Query<'w, Q> {
     /// # Safety
     ///
-    /// Unless `Q` is read-only, nothing else may access the storage's rows
+    /// Unless `Q` is read-only, nothing else may access the store's rows
     /// for `'w`.
     pub(crate) unsafe fn new(
-        storage: &'w Storage,
+        store: &'w Store,
         archetypes: Cow<'w, [ArchetypeId]>,
         ids: Vec<ComponentId>,
     ) -> Self {
         Self {
-            storage,
+            store,
             archetypes,
             ids,
             marker: PhantomData,
@@ -663,8 +675,8 @@ impl<'w, Q: QueryData> Query<'w, Q> {
     }
 
     #[inline]
-    pub fn arena(&self) -> ArenaId {
-        self.storage.id
+    pub fn store_id(&self) -> StoreId {
+        self.store.id
     }
 
     #[inline]
@@ -676,7 +688,7 @@ impl<'w, Q: QueryData> Query<'w, Q> {
     pub fn is_empty(&self) -> bool {
         self.archetypes
             .iter()
-            .all(|id| self.storage.archetype(*id).is_empty())
+            .all(|id| self.store.archetype(*id).is_empty())
     }
 
     /// Iterate matching rows in the current thread.  Deferred mutations are
@@ -690,14 +702,14 @@ impl<'w, Q: QueryData> Query<'w, Q> {
     }
 
     /// Iterate without consuming the query, so its matches can be reused
-    /// while it holds the arena borrow. Apply commands after releasing it.
+    /// while it holds the store borrow. Apply commands after releasing it.
     pub fn each_ref<F>(&mut self, mut f: F) -> Deferred
     where
         F: for<'a> FnMut(Entity, Q::Item<'a>, &mut Deferred),
     {
-        let mut deferred = Deferred::for_query(self.storage);
+        let mut deferred = Deferred::for_query(self.store);
         for archetype_id in self.archetypes.iter() {
-            let archetype = &self.storage.archetypes[archetype_id.0 as usize];
+            let archetype = &self.store.archetypes[archetype_id.0 as usize];
             let len = archetype.len();
             if len == 0 {
                 continue;
@@ -709,7 +721,7 @@ impl<'w, Q: QueryData> Query<'w, Q> {
                 each_row_in::<Q, F>(&fields, &entity_fields, 0, len, &mut deferred, &mut f);
             }
         }
-        deferred.finish_query(self.storage);
+        deferred.finish_query(self.store);
         deferred
     }
 
@@ -746,7 +758,7 @@ impl<'w, Q: QueryData> Query<'w, Q> {
             pool.current_num_threads() + usize::from(pool.current_thread_index().is_none());
         let mut tasks = Vec::new();
         for archetype_id in self.archetypes.iter() {
-            let archetype = &self.storage.archetypes[archetype_id.0 as usize];
+            let archetype = &self.store.archetypes[archetype_id.0 as usize];
             let len = archetype.len();
             if len == 0 {
                 continue;
@@ -769,7 +781,7 @@ impl<'w, Q: QueryData> Query<'w, Q> {
             }
         }
 
-        let storage: &Storage = self.storage;
+        let store: &Store = self.store;
         let f = &f;
         let tasks = &tasks;
         // Every participant claims the next task from a shared counter until
@@ -779,14 +791,14 @@ impl<'w, Q: QueryData> Query<'w, Q> {
         let next_task = std::sync::atomic::AtomicUsize::new(0);
         let next_task = &next_task;
         let run_worker = move || {
-            let mut deferred = Deferred::for_query(storage);
+            let mut deferred = Deferred::for_query(store);
             let mut f = f;
             loop {
                 let index = next_task.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let Some(task) = tasks.get(index) else {
                     break;
                 };
-                let archetype = &storage.archetypes[task.archetype];
+                let archetype = &store.archetypes[task.archetype];
                 let fields = Q::resolve(archetype);
                 let entity_fields = archetype.entities().view();
                 // SAFETY: the task range was derived from this archetype's
@@ -803,7 +815,7 @@ impl<'w, Q: QueryData> Query<'w, Q> {
                     );
                 }
             }
-            deferred.finish_query(storage);
+            deferred.finish_query(store);
             deferred
         };
         // The caller plus up to one helper job per pool thread; there is no
@@ -824,11 +836,11 @@ impl<'w, Q: QueryData> Query<'w, Q> {
             });
         }
 
-        let mut merged = Deferred::for_query(storage);
+        let mut merged = Deferred::for_query(store);
         for deferred in per_worker.into_iter().flatten() {
             merged.merge_task(deferred);
         }
-        merged.finish_query(storage);
+        merged.finish_query(store);
         merged
     }
 }

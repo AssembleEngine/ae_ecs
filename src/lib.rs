@@ -4,10 +4,10 @@
 //! * Archetype columns for entities and components, as vectors or pages, with
 //!   page sizes chosen per component and per world.
 //! * One column allocator per world, on the heap or over a growable
-//!   [`MemoryBlock`], shared by all of the world's arenas.
+//!   [`MemoryBlock`], shared by all of the world's stores.
 //! * Components registered up front, with stable FNV-1a 64 ids from their
 //!   names and an opaque views bitmask.
-//! * Several arenas per world, used through writable [`WorldView`]s and
+//! * Several stores per world, used through writable [`WorldView`]s and
 //!   read-only [`ReadView`]s, from different threads at once.
 //! * World-level queries created and deleted from any thread.
 //! * Immediate component mutation but deferred structural mutation, with
@@ -24,7 +24,7 @@ mod deferred;
 mod entity;
 mod memory;
 mod query;
-mod storage;
+mod store;
 mod stream;
 mod world;
 mod world_view;
@@ -41,7 +41,7 @@ pub use query::{
     ArchetypeMatch, Query, QueryData, QueryDesc, QueryHandle, QueryId, QueryRepository,
     ReadOnlyQueryData,
 };
-pub use storage::{Archetype, ArchetypeId, ArenaId, Storage};
+pub use store::{Archetype, ArchetypeId, Store, StoreId};
 pub use stream::{ColumnSpan, RawSpan, Reservation, Segment};
 pub use world::World;
 pub use world_view::{ReadGuard, ReadView, WorldView, WriteGuard};

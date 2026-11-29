@@ -1,6 +1,6 @@
 //! Column memory: the global heap, or one caller-provided growable block.
 //!
-//! A [`World`](crate::World) owns one [`ColumnAllocator`] that every arena in it
+//! A [`World`](crate::World) owns one [`ColumnAllocator`] that every store in it
 //! allocates entity and component columns from. With no [`MemoryBlock`] the
 //! allocator uses the Rust global heap. With a block, it runs a deterministic
 //! buddy allocator over that block:
@@ -121,7 +121,7 @@ const MAX_ALIGN: usize = 4096;
 /// Growth granule: one WASM page.
 const GROW_GRANULE: usize = 64 * 1024;
 
-/// The allocator shared by all arenas of one world.
+/// The allocator shared by all stores of one world.
 pub(crate) struct ColumnAllocator {
     kind: Kind,
 }
@@ -245,7 +245,9 @@ impl BlockAllocator {
             base,
             origin,
             top: 0,
-            free: (0..usize::BITS - MIN_SHIFT).map(|_| BTreeSet::new()).collect(),
+            free: (0..usize::BITS - MIN_SHIFT)
+                .map(|_| BTreeSet::new())
+                .collect(),
             used: 0,
         }
     }
@@ -293,7 +295,9 @@ impl BlockAllocator {
             .top
             .checked_next_multiple_of(size)
             .expect("memory block offset overflow");
-        let end = offset.checked_add(size).expect("memory block offset overflow");
+        let end = offset
+            .checked_add(size)
+            .expect("memory block offset overflow");
         self.ensure_len(self.origin + end, layout);
         // The alignment gap becomes free blocks, each naturally aligned.
         let mut gap = self.top;
@@ -314,7 +318,11 @@ impl BlockAllocator {
         if needed <= len {
             return;
         }
-        let round = |bytes: usize| bytes.checked_next_multiple_of(GROW_GRANULE).unwrap_or(bytes);
+        let round = |bytes: usize| {
+            bytes
+                .checked_next_multiple_of(GROW_GRANULE)
+                .unwrap_or(bytes)
+        };
         let wanted = round(needed.max(len.saturating_add(len / 2)));
         let exact = round(needed);
         let grown = self.block.resize(wanted) || (exact < wanted && self.block.resize(exact));
@@ -343,7 +351,10 @@ impl BlockAllocator {
     fn free(&mut self, ptr: NonNull<u8>, layout: Layout) {
         let (mut size, mut class) = Self::class_of(layout);
         let mut offset = ptr.as_ptr() as usize - self.base.as_ptr() as usize - self.origin;
-        debug_assert!(offset.is_multiple_of(size) && offset + size <= self.top, "foreign block freed");
+        debug_assert!(
+            offset.is_multiple_of(size) && offset + size <= self.top,
+            "foreign block freed"
+        );
         self.used -= size;
         // Merge with free buddies.
         while class + 1 < self.free.len() && self.free[class].remove(&(offset ^ size)) {
@@ -397,7 +408,10 @@ mod tests {
             unsafe { allocator.free(ptr, layout) };
         }
         let stats = allocator.stats();
-        assert_eq!((stats.used, stats.high_water - stats.high_water % MAX_ALIGN), (0, 0));
+        assert_eq!(
+            (stats.used, stats.high_water - stats.high_water % MAX_ALIGN),
+            (0, 0)
+        );
     }
 
     #[test]

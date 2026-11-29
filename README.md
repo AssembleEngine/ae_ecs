@@ -19,14 +19,14 @@ The workspace contains the `recs` library and the `recs-macros` proc-macro crate
 | Column layout | Contiguous vector by default; per-component and per-entity paged columns via macros |
 | Entity ids | 64-bit handles with 32-bit index and 32-bit generation; index recycling |
 | Components | Registered up front; name = bare struct name, stable `ComponentId` = FNV-1a 64 of the name (overridable), opaque `views` bitmask, runtime registration by name and layout |
-| Column memory | One allocator per world, shared by all arenas: the heap, or a buddy allocator over a growable `MemoryBlock` |
-| Multiple arenas | `World::view(i)` / `World::write(i)` give a writable `WorldView`, `World::read(i)` a `ReadView`; different arenas can be used from different threads at once |
+| Column memory | One allocator per world, shared by all stores: the heap, or a buddy allocator over a growable `MemoryBlock` |
+| Multiple stores | `World::view(i)` / `World::write(i)` give a writable `WorldView`, `World::read(i)` a `ReadView`; different stores can be used from different threads at once |
 | Queries | Typed `QueryData` for `Entity`, `&T`, `&mut T`, and tuples up to 8; world-level query handles; untyped "all / any of" queries |
-| Query caches | Per-arena match lists for ad-hoc and world-level queries |
+| Query caches | Per-store match lists for ad-hoc and world-level queries |
 | Bulk lifecycle | `spawn_many`, `despawn_archetype`, `add_archetype_default`, `remove_archetype_component` |
 | Streaming | Raw page-split `Segment`s of plain-data columns; `ensure_capacity` / `reserve` / `commit` writes rows with external entity ids |
 | Clear / compact | `clear` drops values and keeps archetypes and capacity; `compact` shrinks columns and returns memory to the shared allocator |
-| Deferred mutation | Add/remove/despawn/spawn collected from queries and applied to the originating arena after the query section |
+| Deferred mutation | Add/remove/despawn/spawn collected from queries and applied to the originating store after the query section |
 | Parallel queries | `Query::each_par` partitions rows into Rayon tasks on a caller-owned pool |
 | Deterministic spawns | Deferred commands use `(seed entity, row position, per-row sequence)` ordering |
 
@@ -64,12 +64,12 @@ let deferred = view.query::<(&mut Position, &Velocity)>()
 view.apply(deferred);
 ```
 
-## Arena views
+## Store views
 
-`World` owns the component registry and one or more independent storage arenas.
-`World::view(index)` (or `World::view_of(arena)`) returns a `WorldView`, a
-mutable handle bound to exactly one arena. It exposes the normal world API
-without `*_in` variants, so an arena id never has to be threaded through
+`World` owns the component registry and one or more independent stores.
+`World::view(index)` (or `World::view_of(id)`) returns a `WorldView`, a
+mutable handle bound to exactly one store. It exposes the normal world API
+without `*_in` variants, so a store id never has to be threaded through
 `spawn`, `query`, or `apply`:
 
 ```rust
@@ -83,12 +83,12 @@ let mut world = recs::World::new_custom::<2, 0>();
     read.apply(deferred);
 }
 
-// A different arena is a different view.
+// A different store is a different view.
 let mut write = world.view(1);
 write.spawn((Position { x: 7.0, y: 8.0 },));
 ```
 
-`World::view` borrows the world mutably. To use several arenas from different
+`World::view` borrows the world mutably. To use several stores from different
 threads at once, take views through a shared `&World`:
 
 ```rust
@@ -100,11 +100,11 @@ std::thread::scope(|scope| {
 });
 ```
 
-`write` and `read` check each arena with one atomic operation when the view is
-created: an arena has either one writable view or any number of read views,
+`write` and `read` check each store with one atomic operation when the view is
+created: a store has either one writable view or any number of read views,
 and a conflicting view panics. `ReadView` only offers read access (`get`,
-read-only queries, `matches`, `segments`). The arena index belongs to the view
-itself; the world does not maintain a global active arena.
+read-only queries, `matches`, `segments`). The store index belongs to the view
+itself; the world does not maintain a global active store.
 
 ### World-level queries
 
@@ -113,7 +113,7 @@ itself; the world does not maintain a global active arena.
 from any thread; `delete_query` removes one. A query is fixed once created.
 Deleting a query that another thread is running lets that run finish; running
 a deleted handle, or one whose slot was reused, panics. Run a query on any
-arena with `view.query_with(&handle)`, or `view.each` / `view.each_par`, which
+store with `view.query_with(&handle)`, or `view.each` / `view.each_par`, which
 also apply the deferred changes afterwards. `view.matches(id)` lists the
 matched archetypes with the subset of the query's components each holds.
 
@@ -138,7 +138,7 @@ entirely under the caller's control.
 
 ### Applying commands from multiple queries
 
-Run both queries on the same arena, append their buffers in query order with
+Run both queries on the same store, append their buffers in query order with
 `first.append(second)`, then call `view.apply(first)`. Structural changes from
 both queries take effect at apply time. Edits through `&mut T` are immediate
 and are visible to subsequent queries.
@@ -193,15 +193,15 @@ storage; non-zero sizes must be powers of two.  Different components in the
 same archetype can use different layouts, and the entity column is configured
 independently through the `EntityStorage` marker.
 
-`World::new_custom::<N, P>()` takes the arena count `N` and entity page size
-`P` as const parameters. `World::new()` uses one arena and vector entity
+`World::new_custom::<N, P>()` takes the store count `N` and entity page size
+`P` as const parameters. `World::new()` uses one store and vector entity
 storage, while `World::new_custom::<n, { E::PAGE_SIZE }>()` combines an
-`EntityStorage` marker with multiple arenas.
+`EntityStorage` marker with multiple stores.
 
 ### External memory
 
 `World::with_memory::<N, P>(block)` places every entity and component column
-of all `N` arenas in one `MemoryBlock`, such as a reserved range of WASM linear
+of all `N` stores in one `MemoryBlock`, such as a reserved range of WASM linear
 memory:
 
 ```rust
@@ -213,13 +213,13 @@ let mut world = World::with_memory::<3, 0>(ReservedBlock::new(64 << 20));
 - `MemoryBlock` is an `unsafe trait` with `base()` (never moves), `len()` and
   `resize(new_len) -> bool`. `ReservedBlock` is a heap-backed implementation
   that grows up to a fixed capacity.
-- One deterministic buddy allocator serves all arenas, with no fixed share
-  each. Freed blocks merge and are reused by any arena. Its bookkeeping stays
+- One deterministic buddy allocator serves all stores, with no fixed share
+  each. Freed blocks merge and are reused by any store. Its bookkeeping stays
   on the host heap; only column bytes are written into the block.
 - When the block is full, recs calls `resize`; if that fails, it panics with
   the requested, used and block sizes.
 - The entity index, archetype tables and query caches stay on the Rust heap.
-- `clear` keeps capacity; `compact` (per arena or world) gives it back.
+- `clear` keeps capacity; `compact` (per store or world) gives it back.
 
 ### Streaming
 
@@ -229,7 +229,7 @@ For copying sim data into a render world with one copy:
    then `read.matches(query)` and `read.segments(archetype, &components)` give
    `(pointer, bytes)` spans for the entity column and each column, split at the
    smallest page boundary.
-2. On the destination arena, `find_or_create_archetype(&ids)` (ids are the same
+2. On the destination store, `find_or_create_archetype(&ids)` (ids are the same
    in both worlds), optionally `ensure_capacity`, then `reserve(archetype, n)`
    returns destination segments in its own column memory.
 3. Copy every byte, entity ids included, splitting at whichever side's page
@@ -237,7 +237,7 @@ For copying sim data into a render world with one copy:
 
 `commit` indexes the copied entity ids, which keep their source values, and
 panics on null or duplicate ids without publishing any row. Raw segment access
-is only allowed for components without `Drop`. An arena takes either spawned
+is only allowed for components without `Drop`. A store takes either spawned
 or streamed ids until it is cleared.
 
 ## Benchmarks
@@ -289,7 +289,7 @@ may want the same setting, or LTO.
 ## Architecture
 
 The design for embedding recs in AssembleEngine, covering caller-provided
-memory, render arenas and streaming, is in
+memory, render stores and streaming, is in
 [`docs/assemble-engine-design.md`](docs/assemble-engine-design.md).
 
 ```
@@ -297,7 +297,7 @@ World
 ├── ComponentRegistry          heap: stable id -> name, layout, page size, views, drop fn
 ├── QueryRegistry              heap, locked: world-level query definitions
 ├── ColumnAllocator            heap or buddy allocator over a MemoryBlock, shared
-└── Vec<Storage>               one independent storage arena per index
+└── Vec<Store>               one independent store per index
     ├── EntityIndex            heap: generation + location per entity
     ├── Vec<Archetype>         heap metadata; columns point into column memory
     ├── QueryRepository        heap: ad-hoc query shape -> matching archetype ids
@@ -312,7 +312,7 @@ World
 * **Column memory** comes from the world's allocator. Columns free their old
   buffer when they grow, and `compact` shrinks them; `clear` keeps capacity.
 * **Query** matches archetypes by signature. The repository caches matches per
-  storage, so the same query interface can be run against another arena through
+  storage, so the same query interface can be run against another store through
   `World::view(i).query()`.
 * **Query iteration** resolves each column once per archetype. Serial iteration
   resolves page pointers once per contiguous run, stopping at the nearest page
@@ -328,24 +328,24 @@ World
 | Flecs | recs prototype |
 |---|---|
 | `ecs_entity_t` with generation | `Entity(u64)` |
-| `ecs_entity_index_t` dense/page records | `Storage::entities` + free list |
+| `ecs_entity_index_t` dense/page records | `Store::entities` + free list |
 | `ecs_table_t` | `Archetype` |
 | `ecs_data_t` columns + entity array | `Column` per component + entity column |
 | table graph / cached add-remove edges | not yet; target signature is recomputed |
 | `ecs_query_t` + cache | `Query` + `QueryRepository` |
 | stages + command queue | `Deferred` per parallel query task |
 | `ecs_readonly_begin/end` + merge | `Query::each*` returns `Deferred`; `World::apply` |
-| multiple worlds | multiple arenas in one `World`; each arena exposed as a `WorldView` |
+| multiple worlds | multiple stores in one `World`; each store exposed as a `WorldView` |
 
 ## Deliberate prototype omissions
 
 * Relationships, pairs, wildcards, `ChildOf`, `IsA`, prefabs, hierarchies.
 * Observers, systems, pipelines, scheduling, change detection.
 * Sparse/non-fragmenting storage, toggles, names/paths.
-* Real copy-on-write arena swapping. Switching arenas means opening a view for
-  another index; there is no cloning of one arena into another. The intended
-  read/write pattern is to build both arenas explicitly and switch views when
-  the write arena is ready.
+* Real copy-on-write store swapping. Switching stores means opening a view for
+  another index; there is no cloning of one store into another. The intended
+  read/write pattern is to build both stores explicitly and switch views when
+  the write store is ready.
 * Query matching does not yet support `Not`, `Optional`, wildcards, or terms
   beyond "signature contains these components".
 
@@ -369,4 +369,4 @@ The invariants are:
    `Deferred` and applied by `World::apply` after the query borrow ends;
 5. component types are `Send + Sync + 'static`, and column memory stays valid
    until the column is compacted or dropped;
-6. an arena has one writable view or any number of read views at a time.
+6. a store has one writable view or any number of read views at a time.

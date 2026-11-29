@@ -459,7 +459,11 @@ impl Column {
             if let Some((old_ptr, _)) = old {
                 if self.len > 0 {
                     unsafe {
-                        ptr::copy_nonoverlapping(old_ptr.as_ptr(), new_ptr.as_ptr(), self.len * size)
+                        ptr::copy_nonoverlapping(
+                            old_ptr.as_ptr(),
+                            new_ptr.as_ptr(),
+                            self.len * size,
+                        )
                     };
                 }
             }
@@ -516,7 +520,8 @@ impl Column {
     ///
     /// `ptr` must come from `alloc_bytes(size)` and not be used again.
     unsafe fn free_bytes(&self, ptr: NonNull<u8>, size: usize) {
-        let layout = Layout::from_size_align(size, self.layout.align()).expect("valid column layout");
+        let layout =
+            Layout::from_size_align(size, self.layout.align()).expect("valid column layout");
         unsafe { self.allocator.free(ptr, layout) };
     }
 }
@@ -525,7 +530,10 @@ impl Drop for Column {
     /// Free the column's memory. Values must already be dropped; the owning
     /// archetype clears its rows first.
     fn drop(&mut self) {
-        debug_assert!(self.len == 0 || self.drop_fn.is_none(), "column dropped with live values");
+        debug_assert!(
+            self.len == 0 || self.drop_fn.is_none(),
+            "column dropped with live values"
+        );
         self.len = 0;
         self.compact();
     }
@@ -537,5 +545,5 @@ unsafe impl Send for Column {}
 
 // Columns are only shared with worker threads for read access to their
 // metadata; row mutation is partitioned by the query scheduler and goes
-// through raw pointers. The owning Storage is not mutated concurrently.
+// through raw pointers. The owning Store is not mutated concurrently.
 unsafe impl Sync for Column {}

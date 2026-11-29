@@ -10,7 +10,7 @@ use std::any::TypeId;
 
 use crate::component::{Component, ComponentId, ComponentRegistry, ComponentValue};
 use crate::entity::Entity;
-use crate::storage::{ArenaId, Storage};
+use crate::store::{Store, StoreId};
 use crate::world::World;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -26,7 +26,7 @@ pub struct OrderKey {
     pub seq: u32,
 }
 
-type WorldEdit = Box<dyn FnOnce(&mut Storage, &ComponentRegistry) + Send>;
+type WorldEdit = Box<dyn FnOnce(&mut Store, &ComponentRegistry) + Send>;
 
 enum Command {
     Edit(WorldEdit),
@@ -170,8 +170,8 @@ fn pending_position(values: &[ComponentValue], type_id: TypeId) -> Option<usize>
 
 /// A buffer of structural mutations to apply after one or more queries.
 pub struct Deferred {
-    arena: ArenaId,
-    storage_instance: Option<u64>,
+    store: StoreId,
+    store_instance: Option<u64>,
     in_query: bool,
     position: u64,
     seq: u32,
@@ -180,13 +180,13 @@ pub struct Deferred {
 }
 
 impl Deferred {
-    /// Create a manual command buffer for an arena index. Applying it selects
-    /// that arena in the supplied world. Query-produced buffers are bound to
-    /// their originating storage instance.
-    pub fn new(arena: ArenaId) -> Self {
+    /// Create a manual command buffer for a store index. Applying it selects
+    /// that store in the supplied world. Query-produced buffers are bound to
+    /// their originating store instance.
+    pub fn new(store: StoreId) -> Self {
         Self {
-            arena,
-            storage_instance: None,
+            store,
+            store_instance: None,
             in_query: false,
             position: 0,
             seq: 0,
@@ -195,25 +195,25 @@ impl Deferred {
         }
     }
 
-    pub(crate) fn for_query(storage: &Storage) -> Self {
+    pub(crate) fn for_query(store: &Store) -> Self {
         Self {
-            storage_instance: Some(storage.instance),
+            store_instance: Some(store.instance),
             in_query: true,
-            ..Self::new(storage.id)
+            ..Self::new(store.id)
         }
     }
 
-    pub(crate) fn finish_query(&mut self, storage: &Storage) {
+    pub(crate) fn finish_query(&mut self, store: &Store) {
         assert_eq!(
-            (self.arena, self.storage_instance, self.in_query),
-            (storage.id, Some(storage.instance), true),
+            (self.store, self.store_instance, self.in_query),
+            (store.id, Some(store.instance), true),
             "query callback replaced its deferred buffer"
         );
         self.in_query = false;
     }
 
-    pub fn arena(&self) -> ArenaId {
-        self.arena
+    pub fn store_id(&self) -> StoreId {
+        self.store
     }
 
     /// Set the stable position used to order commands scheduled from this
@@ -269,9 +269,9 @@ impl Deferred {
         let key = self.next_key(entity.id());
         self.commands.push((
             key,
-            Command::Edit(Box::new(move |storage, registry| {
-                if storage.is_alive(entity) {
-                    storage.insert_component(registry, entity, value);
+            Command::Edit(Box::new(move |store, registry| {
+                if store.is_alive(entity) {
+                    store.insert_component(registry, entity, value);
                 }
             })),
         ));
@@ -282,8 +282,8 @@ impl Deferred {
         let key = self.next_key(entity.id());
         self.commands.push((
             key,
-            Command::Edit(Box::new(move |storage, registry| {
-                storage.remove_component::<T>(registry, entity);
+            Command::Edit(Box::new(move |store, registry| {
+                store.remove_component::<T>(registry, entity);
             })),
         ));
     }
@@ -297,10 +297,10 @@ impl Deferred {
         let key = self.next_key(entity.id());
         self.commands.push((
             key,
-            Command::Edit(Box::new(move |storage, registry| {
-                if storage.is_alive(entity) {
+            Command::Edit(Box::new(move |store, registry| {
+                if store.is_alive(entity) {
                     value.assert_type(id, registry);
-                    value.insert(storage, registry, entity);
+                    value.insert(store, registry, entity);
                 }
             })),
         ));
@@ -319,9 +319,9 @@ impl Deferred {
         let key = self.next_key(entity.id());
         self.commands.push((
             key,
-            Command::Edit(Box::new(move |storage, registry| {
+            Command::Edit(Box::new(move |store, registry| {
                 registry.info(id);
-                storage.remove_component_by_id(registry, entity, id);
+                store.remove_component_by_id(registry, entity, id);
             })),
         ));
     }
@@ -331,8 +331,8 @@ impl Deferred {
         let key = self.next_key(entity.id());
         self.commands.push((
             key,
-            Command::Edit(Box::new(move |storage, _| {
-                storage.despawn(entity);
+            Command::Edit(Box::new(move |store, _| {
+                store.despawn(entity);
             })),
         ));
     }
@@ -340,8 +340,8 @@ impl Deferred {
     /// Append the commands from another completed query or manual buffer.
     ///
     /// Commands from this buffer run first. Each query keeps its deterministic
-    /// order. Both buffers must belong to the same storage instance, or both
-    /// must be manual buffers for the same arena index.
+    /// order. Both buffers must belong to the same store instance, or both
+    /// must be manual buffers for the same store index.
     ///
     /// # Panics
     ///
@@ -374,9 +374,9 @@ impl Deferred {
 
     fn assert_same_origin(&self, other: &Deferred) {
         assert_eq!(
-            (self.arena, self.storage_instance),
-            (other.arena, other.storage_instance),
-            "cannot merge deferred buffers from different storage instances"
+            (self.store, self.store_instance),
+            (other.store, other.store_instance),
+            "cannot merge deferred buffers from different store instances"
         );
     }
 
@@ -387,21 +387,21 @@ impl Deferred {
     }
 
     /// Apply each batch in append order, sorting its commands by their key,
-    /// to the arena this buffer was created for.
+    /// to the store this buffer was created for.
     pub fn apply(self, world: &mut World) {
         world.apply(self);
     }
 
-    pub(crate) fn apply_to(mut self, storage: &mut Storage, registry: &ComponentRegistry) {
+    pub(crate) fn apply_to(mut self, store: &mut Store, registry: &ComponentRegistry) {
         assert_eq!(
-            self.arena, storage.id,
-            "deferred buffer belongs to arena {:?}, not {:?}",
-            self.arena, storage.id
+            self.store, store.id,
+            "deferred buffer belongs to store {:?}, not {:?}",
+            self.store, store.id
         );
-        if let Some(instance) = self.storage_instance {
+        if let Some(instance) = self.store_instance {
             assert_eq!(
-                instance, storage.instance,
-                "deferred buffer belongs to another storage instance"
+                instance, store.instance,
+                "deferred buffer belongs to another store instance"
             );
         }
         let mut start = 0;
@@ -411,10 +411,10 @@ impl Deferred {
         }
         for (_, command) in self.commands {
             match command {
-                Command::Edit(edit) => edit(storage, registry),
+                Command::Edit(edit) => edit(store, registry),
                 Command::Spawn(pending) => {
                     let values = pending.resolve(registry);
-                    storage.spawn_pending(registry, values);
+                    store.spawn_pending(registry, values);
                 }
             }
         }

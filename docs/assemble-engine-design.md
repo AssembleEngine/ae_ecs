@@ -5,14 +5,14 @@ Status: implemented in recs · 2026-11-30
 recs replaces Flecs in AssembleEngine. It runs on the host, the same way Flecs
 does today. Its entity and component columns live inside a WASM guest's linear
 memory. This document covers how memory is provided, how the render world's
-three arenas are used, and how sim data is streamed into them.
+three stores are used, and how sim data is streamed into them.
 
 ## Contents
 
 1. [Context](#context)
 2. [Memory](#memory)
 3. [Components](#components)
-4. [Arenas and views](#arenas-and-views)
+4. [Stores and views](#stores-and-views)
 5. [Queries](#queries)
 6. [Streaming](#streaming)
 7. [Left to AssembleEngine](#left-to-assembleengine)
@@ -24,7 +24,7 @@ three arenas are used, and how sim data is streamed into them.
   linear memory and its own recs `World` on the host. Both register components
   from one shared crate of component types.
 - **The sim world** is updated each `tick()` and runs parallel queries.
-- **The render world** holds three arenas used as a triple buffer:
+- **The render world** holds three stores used as a triple buffer:
   - **W** is being written.
   - **R** is being read by the rendering thread.
   - **M** holds the last finished data.
@@ -32,15 +32,15 @@ three arenas are used, and how sim data is streamed into them.
   They swap roles each sim and render frame, so a slow render never stalls the
   sim and a slow sim never stalls rendering.
 - **Streaming.** At the end of a tick, a WASM program copies selected sim
-  components into the render world's W arena, conditionally and range by range.
+  components into the render world's W store, conditionally and range by range.
 - **Offsets.** recs gives out host pointers; AssembleEngine turns them into
   guest offsets.
 
 ```mermaid
 flowchart LR
     subgraph Host
-        SW["recs World (sim)<br/>1 arena"]
-        RW["recs World (render)<br/>arenas W, R, M"]
+        SW["recs World (sim)<br/>1 store"]
+        RW["recs World (render)<br/>stores W, R, M"]
         AE["AssembleEngine<br/>rotation + copy"]
     end
     subgraph SimModule["Sim WASM module"]
@@ -58,7 +58,7 @@ flowchart LR
 
 ## Memory
 
-The `World` constructor takes one memory block through a trait, and every arena
+The `World` constructor takes one memory block through a trait, and every store
 in the world allocates from it.
 
 ```rust
@@ -68,7 +68,7 @@ unsafe trait MemoryBlock: Send + 'static {
     fn resize(&mut self, new_len: usize) -> bool;
 }
 
-let world = World::with_memory::<3, 0>(block);   // 3 arenas, vector entities
+let world = World::with_memory::<3, 0>(block);   // 3 stores, vector entities
 ```
 
 The trait is `unsafe` because recs relies on the implementation's promises:
@@ -81,9 +81,9 @@ capacity, for tests and tools.
   `resize` returns `false`, recs crashes.
 - **AssembleEngine's implementation** maps the whole range up front and maps
   pages in as needed.
-- **One shared allocator.** It is owned by the world and serves all N arenas
+- **One shared allocator.** It is owned by the world and serves all N stores
   (W, R and M in the render world), with no fixed share or reservation per
-  arena. It can free memory, and freed blocks go back to the shared pool. It
+  store. It can free memory, and freed blocks go back to the shared pool. It
   is a buddy allocator (power-of-two blocks from 16 bytes, naturally aligned,
   lowest address reused first), so it is deterministic too. Its free lists live
   on the host heap; nothing but column bytes is written into the block. Free
@@ -92,8 +92,8 @@ capacity, for tests and tools.
 - **What stays on the host heap:** entity indices, archetype tables and other
   metadata.
 - **`clear()`** drops the data immediately and keeps the capacity.
-- **`compact()`**, on the world or on one arena, shrinks every vector and paged
-  column's capacity, down to zero for an empty arena. The memory goes back to
+- **`compact()`**, on the world or on one store, shrinks every vector and paged
+  column's capacity, down to zero for an empty store. The memory goes back to
   the shared pool, for example when a game ends.
 
 ```text
@@ -104,7 +104,7 @@ capacity, for tests and tools.
   │ W    │ R    │ free │ M    │ W    │ free │ R    │ M    │ resize() │
   │ page │ page │      │ vec  │ page │      │ page │ page │ on demand│
   └──────┴──────┴──────┴──────┴──────┴──────┴──────┴──────┘┄┄┄┄┄┄┄┄┄┘
-     one shared allocator; blocks of all arenas interleave freely
+     one shared allocator; blocks of all stores interleave freely
 ```
 
 ## Components
@@ -136,29 +136,29 @@ same in every world.
 - **Runtime registration** by name and layout also exists, and the typed API is
   a thin layer over it.
 
-## Arenas and views
+## Stores and views
 
-Each arena owns its archetypes, and AssembleEngine picks arenas by index from
+Each store owns its archetypes, and AssembleEngine picks stores by index from
 different threads at the same time.
 
-- **Archetypes per arena.** They are found or created by their set of
-  component ids. Archetype ids stay per arena, so W creating an archetype never
+- **Archetypes per store.** They are found or created by their set of
+  component ids. Archetype ids stay per store, so W creating an archetype never
   touches R while R is being read.
 - **Two view kinds:**
   - **Read-only:** get, typed and untyped queries, and segments.
   - **Writable:** the full API, including spawn, insert, remove, deferred
     changes, `clear` and the bulk write path. The sim uses it as usual.
-- **Across arenas:** views on different arenas may run on different threads at
+- **Across stores:** views on different stores may run on different threads at
   the same time; for example, W is written while R is read. This is required
   behaviour.
 - **Rotation is outside recs.** AssembleEngine decides which index is W, R or M
   and passes it in.
 - **Checked views.** `world.write(i)` and `world.read(i)` take views through
-  `&World`. Each arena has an atomic flag, checked once when a view is created:
+  `&World`. Each store has an atomic flag, checked once when a view is created:
   either one writable view or any number of read views, and a conflicting view
   panics. That catches a rotation bug at the moment it happens, and it makes
   `write` safe. `world.view(i)` through `&mut World` needs no check.
-- **Within one arena:** several threads may write rows of existing columns in
+- **Within one store:** several threads may write rows of existing columns in
   parallel. Structural changes happen on one thread. Deferred changes apply
   after each parallel section, when there are any.
 
@@ -172,12 +172,12 @@ different threads at the same time.
 
 ## Queries
 
-Queries form one thread-safe interface at the world level and work on any arena.
+Queries form one thread-safe interface at the world level and work on any store.
 
 - **Create and delete** through `&World`, from any thread. They lock
   internally. Running a query takes a short shared lock to fetch its
   definition, then none while iterating.
-- **Match lists live per arena.** They are extended as new archetypes appear
+- **Match lists live per store.** They are extended as new archetypes appear
   and updated only through writable views, so W creating an archetype never
   touches R. A read view whose cached list is behind scans without caching.
 - **Fixed once created.** You add and remove queries; there is no modify.
@@ -224,7 +224,7 @@ gives one segment per archetype, and a paged column one per page.
 sequenceDiagram
     participant AE as AssembleEngine
     participant Sim as sim World
-    participant W as render World, arena W
+    participant W as render World, store W
     AE->>Sim: any-of query over shared components
     Sim-->>AE: segments per archetype (entities + columns)
     AE->>W: find or create archetype by component ids
@@ -242,7 +242,7 @@ sequenceDiagram
 - **Plain data only.** Bulk raw access (segments and `reserve`) is allowed only
   for components without `Drop`. Any other component crashes when segments or
   a reservation are requested for its archetype.
-- **One id source per arena.** An arena takes either ids it allocates itself
+- **One id source per store.** A store takes either ids it allocates itself
   (`spawn`) or streamed ids (`commit`) until it is cleared, so the two never
   collide.
 - **`commit` is `unsafe`.** The caller promises every byte was written with a
@@ -252,7 +252,7 @@ sequenceDiagram
 
 ## Left to AssembleEngine
 
-- **Triple-buffer rotation** and which arena index is W, R or M.
+- **Triple-buffer rotation** and which store index is W, R or M.
 - **Turning pointers into offsets** for the guests.
 - **The copy itself** and planning the copies: recs gives out segments and
   doesn't build copy lists.
@@ -274,12 +274,16 @@ sequenceDiagram
   - `World::new_custom::<N, P>()` takes no argument.
   - Components must be registered before use.
   - `clear` no longer frees memory; call `compact` for that.
-  - `World::storage`, `archetype`, `query_repository`, `get_in`, `has_in`,
+  - `World::store`, `archetype`, `query_repository`, `get_in`, `has_in`,
     `is_alive_in`, `location_in` and `entity_count_in` take `&mut self`. Use
     `world.read(i)` for shared access.
   - `WorldView::register` is gone; register on the `World`, and look ids up
     with `component_id`.
   - `Arena` and `MemorySpan` are no longer exported.
+  - What was called an arena is now a store: `Storage` is `Store`, `ArenaId`
+    is `StoreId`, `World::storage` is `World::store`, `arena_count` and
+    `add_arena` are `store_count` and `add_store`, and the `arena()` accessors
+    on views, queries and deferred buffers are `store_id()`.
   - Custom `Bundle` and `QueryData` impls implement `component_ids` in place of
     `register` and `collect_types`.
   - `ComponentInfo::name` is a `Box<str>` and `type_id` an `Option<TypeId>`.

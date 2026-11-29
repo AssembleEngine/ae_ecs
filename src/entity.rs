@@ -67,7 +67,7 @@ impl fmt::Display for Entity {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Location {
-    pub archetype: crate::storage::ArchetypeId,
+    pub archetype: crate::store::ArchetypeId,
     pub row: usize,
 }
 
