@@ -129,7 +129,7 @@ pub fn component(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// #[recs::entity_storage(page_size = 512)]
 /// struct Entities;
 ///
-/// let mut world = recs::World::new_custom::<1, { Entities::PAGE_SIZE }>();
+/// let mut world = recs::World::new_custom::<1, { Entities::PAGE_SIZE }>(None);
 /// ```
 ///
 /// A page size of `0` means a contiguous vector.  Non-zero values must be a

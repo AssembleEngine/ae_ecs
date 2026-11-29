@@ -23,7 +23,7 @@ mod storage;
 mod world;
 mod world_view;
 
-pub use arena::Arena;
+pub use arena::{Arena, MemorySpan};
 pub use column::{Column, ColumnView};
 pub use component::{
     Bundle, Component, ComponentId, ComponentInfo, ComponentRegistry, ComponentValue,

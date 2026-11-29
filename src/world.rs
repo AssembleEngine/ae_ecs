@@ -2,6 +2,8 @@
 
 use std::any::TypeId;
 
+use crate::arena::{Arena, MemorySpan};
+
 use crate::component::{
     Bundle, Component, ComponentId, ComponentRegistry, ComponentValue, Signature,
 };
@@ -28,30 +30,66 @@ impl Default for World {
 }
 
 impl World {
-    /// Create a world with one arena and vector-stored entities.
+    /// Create a world with one heap-backed arena and vector-stored entities.
     pub fn new() -> Self {
-        Self::new_custom::<1, 0>()
+        Self::with_entity_page_size(0, 1)
     }
 
-    /// Create a world with `N` arenas and entity column pages of `P` elements.
+    /// Create a world with `N` arenas and entity column pages of `P` elements,
+    /// optionally placing all entity and component columns in `memory`.
     ///
     /// `P = 0` uses contiguous vector storage; non-zero page sizes must be
-    /// powers of two. For example, `World::new_custom::<2, 512>()` creates two
-    /// arenas with 512 entities per page, while [`World::new`] creates one arena
-    /// with vector-stored entities.
-    pub fn new_custom<const N: usize, const P: usize>() -> Self {
-        Self::with_entity_page_size(P, N)
+    /// powers of two. For example, `World::new_custom::<2, 512>(None)` creates
+    /// two heap-backed arenas with 512 entities per page.
+    ///
+    /// With a [`MemorySpan`], the span is split into `N` equal, disjoint parts,
+    /// one per arena, and those arenas never allocate column memory from the
+    /// heap. Running out of a part panics. Only column data lives in the span;
+    /// the entity index, archetype tables, query caches and page tables stay
+    /// on the Rust heap. A vector column that grows abandons its old buffer
+    /// until the arena is cleared, so it can use about twice its final size;
+    /// paged columns waste nothing. Arenas added later with
+    /// [`World::add_arena`] use the heap.
+    ///
+    /// ```
+    /// # use std::mem::MaybeUninit;
+    /// # use recs::{MemorySpan, World};
+    /// let buffer: &'static mut [MaybeUninit<u8>] =
+    ///     Box::leak(vec![MaybeUninit::uninit(); 1 << 20].into_boxed_slice());
+    /// let mut world = World::new_custom::<2, 0>(MemorySpan::from_static(buffer));
+    /// world.view(0).spawn(());
+    /// assert_eq!(world.view(0).storage().arena().chunk_count(), 0);
+    /// ```
+    pub fn new_custom<const N: usize, const P: usize>(
+        memory: impl Into<Option<MemorySpan>>,
+    ) -> Self {
+        Self::build(P, N, memory.into())
     }
 
+    /// Create a world with `arena_count` heap-backed arenas.
     pub fn with_entity_page_size(entity_page_size: usize, arena_count: usize) -> Self {
+        Self::build(entity_page_size, arena_count, None)
+    }
+
+    fn build(entity_page_size: usize, arena_count: usize, memory: Option<MemorySpan>) -> Self {
         assert!(arena_count > 0, "a world needs at least one arena");
         assert!(
             entity_page_size == 0 || entity_page_size.is_power_of_two(),
             "entity page size must be 0 or a power of two"
         );
-        let arenas = (0..arena_count)
-            .map(|index| Storage::new(ArenaId(index), entity_page_size))
-            .collect();
+        let arenas = match memory {
+            None => (0..arena_count)
+                .map(|index| Storage::new(ArenaId(index), entity_page_size))
+                .collect(),
+            Some(span) => span
+                .split(arena_count)
+                .into_iter()
+                .enumerate()
+                .map(|(index, part)| {
+                    Storage::with_arena(ArenaId(index), entity_page_size, Arena::with_memory(part))
+                })
+                .collect(),
+        };
         Self {
             components: ComponentRegistry::new(),
             arenas,
@@ -59,6 +97,7 @@ impl World {
         }
     }
 
+    /// Add a heap-backed arena, even to a world built on a [`MemorySpan`].
     pub fn add_arena(&mut self) -> ArenaId {
         let id = ArenaId(self.arenas.len());
         self.arenas.push(Storage::new(id, self.entity_page_size));
@@ -78,7 +117,7 @@ impl World {
     ///
     /// ```
     /// # use recs::World;
-    /// let mut world = World::new_custom::<2, 0>();
+    /// let mut world = World::new_custom::<2, 0>(None);
     /// let mut view = world.view(1);
     /// view.spawn(());
     /// assert_eq!(view.entity_count(), 1);

@@ -391,6 +391,10 @@ pub struct Storage {
 
 impl Storage {
     pub(crate) fn new(id: ArenaId, entity_page_size: usize) -> Self {
+        Self::with_arena(id, entity_page_size, Arena::new())
+    }
+
+    pub(crate) fn with_arena(id: ArenaId, entity_page_size: usize, arena: Arena) -> Self {
         assert!(
             entity_page_size == 0 || entity_page_size.is_power_of_two(),
             "entity storage page size must be 0 or a power of two"
@@ -403,7 +407,7 @@ impl Storage {
             instance: NEXT_STORAGE_INSTANCE
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
                 .expect("storage instance id exhausted"),
-            arena: Box::new(Arena::new()),
+            arena: Box::new(arena),
             entities,
             free: Vec::new(),
             fresh_generation: 0,

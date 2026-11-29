@@ -1,4 +1,7 @@
-use recs::World;
+use std::mem::MaybeUninit;
+use std::ptr::NonNull;
+
+use recs::{MemorySpan, World};
 
 #[recs::component]
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
@@ -19,7 +22,15 @@ struct Velocity {
 struct SpawnedBy(u32);
 
 fn main() {
-    let mut world = World::new_custom::<2, 2048>();
+    // Entity and component columns live in a caller-owned buffer, split
+    // evenly between the two arenas. The buffer is declared before the world
+    // so it outlives it. Pass `None` instead to allocate from the heap.
+    let mut memory = vec![MaybeUninit::<u8>::uninit(); 4 << 20];
+    let span = NonNull::new(memory.as_mut_ptr().cast::<u8>()).unwrap();
+    // SAFETY: `memory` is not touched again until the world is dropped at the
+    // end of `main`, and it is dropped after the world.
+    let span = unsafe { MemorySpan::from_raw_parts(span, memory.len()) };
+    let mut world = World::new_custom::<2, 2048>(span);
 
     // The caller owns the thread pool; recs never creates threads.
     let pool = rayon::ThreadPoolBuilder::new()

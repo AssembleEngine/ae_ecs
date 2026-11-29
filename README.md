@@ -18,7 +18,7 @@ The workspace contains the `recs` library and the `recs-macros` proc-macro crate
 | Archetype storage | Sorted component signatures, entity + component columns, table transitions by move |
 | Column layout | Contiguous vector by default; per-component and per-entity paged columns via macros |
 | Entity ids | 64-bit handles with 32-bit index and 32-bit generation; index recycling |
-| Multiple arenas | Each `Storage` owns its own bump `Arena`; `World::view(i)` returns an arena-bound `WorldView` |
+| Multiple arenas | Each `Storage` owns its own bump `Arena`, on the heap or in a caller-provided `MemorySpan`; `World::view(i)` returns an arena-bound `WorldView` |
 | Queries | Typed `QueryData` for `Entity`, `&T`, `&mut T`, and tuples up to 8 |
 | Query repository | Per-arena cache of component-set → matching archetypes |
 | Bulk lifecycle | `spawn_many`, `despawn_archetype`, `add_archetype_default`, `remove_archetype_component` |
@@ -66,7 +66,7 @@ without `*_in` variants, so an arena id never has to be threaded through
 `spawn`, `query`, or `apply`:
 
 ```rust
-let mut world = recs::World::new_custom::<2, 0>();
+let mut world = recs::World::new_custom::<2, 0>(None);
 
 {
     let mut read = world.view(0);
@@ -152,7 +152,7 @@ struct Velocity { x: f32, y: f32 }
 #[recs::entity_storage(page_size = 512)]
 struct Entities;
 
-let mut world = recs::World::new_custom::<1, { Entities::PAGE_SIZE }>();
+let mut world = recs::World::new_custom::<1, { Entities::PAGE_SIZE }>(None);
 ```
 
 Macro arguments are compile-time constants.  A page size of `0` means vector
@@ -160,11 +160,49 @@ storage; non-zero sizes must be powers of two.  Different components in the
 same archetype can use different layouts, and the entity column is configured
 independently through the `EntityStorage` marker.
 
-`World::new_custom::<N, P>()` takes the arena count `N` and entity page size `P`
-as const parameters. `World::new()` uses one arena and vector entity storage,
-while `World::new_custom::<n, 0>()` creates `n` arenas with vector storage and
-`World::new_custom::<n, { E::PAGE_SIZE }>()` combines an `EntityStorage` marker
-with multiple arenas.
+`World::new_custom::<N, P>(memory)` takes the arena count `N` and entity page
+size `P` as const parameters. `World::new()` uses one arena and vector entity
+storage, while `World::new_custom::<n, 0>(None)` creates `n` heap-backed arenas
+with vector storage and `World::new_custom::<n, { E::PAGE_SIZE }>(None)`
+combines an `EntityStorage` marker with multiple arenas.
+
+### External memory
+
+Pass a `MemorySpan` instead of `None` to place every entity and component
+column in memory you provide, such as a static buffer, an `mmap` region or
+shared memory:
+
+```rust
+use std::mem::MaybeUninit;
+use recs::{MemorySpan, World};
+
+static mut MEMORY: [MaybeUninit<u8>; 1 << 20] = [MaybeUninit::uninit(); 1 << 20];
+
+// SAFETY: MEMORY is used by this world alone and lives for the whole program.
+let span = unsafe {
+    MemorySpan::from_raw_parts(
+        std::ptr::NonNull::new(std::ptr::addr_of_mut!(MEMORY).cast::<u8>()).unwrap(),
+        1 << 20,
+    )
+};
+let mut world = World::new_custom::<2, 0>(span);
+```
+
+`MemorySpan::from_raw_parts(ptr, len)` is `unsafe`: the bytes must stay valid
+and untouched by anything else until the world is dropped.
+`MemorySpan::from_static` is the safe form for a `&'static mut` buffer.
+
+- The span is split into `N` equal, disjoint parts, one per arena, and those
+  arenas never fall back to the heap. Running out of a part panics with the
+  requested and remaining byte counts.
+- `clear` rewinds an arena to the start of its part. recs never frees the
+  span.
+- Only column data lives in the span. The entity index, archetype tables,
+  query caches and page tables stay on the Rust heap.
+- A vector column that grows abandons its old buffer until the arena is
+  cleared, so it can use about twice its final size. Paged columns waste
+  nothing, which makes them the better fit for a fixed budget.
+- Arenas added later with `World::add_arena` use the heap.
 
 ## Benchmarks
 
@@ -213,6 +251,10 @@ results would swing between builds. Release builds of applications using recs
 may want the same setting, or LTO.
 
 ## Architecture
+
+The design for embedding recs in AssembleEngine, covering caller-provided
+memory, render arenas and streaming, is in
+[`docs/assemble-engine-design.md`](docs/assemble-engine-design.md).
 
 ```
 World

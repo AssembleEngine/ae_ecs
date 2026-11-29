@@ -205,7 +205,7 @@ fn deferred_component_add_remove() {
 
 #[test]
 fn worldview_runtime_ids_edit_existing_entities_immediately() {
-    let mut world = World::new_custom::<2, 0>();
+    let mut world = World::new_custom::<2, 0>(None);
     let other = world.view(0).spawn((Health(1),));
     let mut view = world.view(1);
     let health_id = view.register::<Health>();
@@ -353,7 +353,7 @@ fn deferred_despawn_and_spawn() {
 
 #[test]
 fn pending_spawn_is_created_with_its_final_components() {
-    let mut world = World::new_custom::<2, 0>();
+    let mut world = World::new_custom::<2, 0>(None);
     let mut view = world.view(1);
     let seed = view.spawn((Seed(42),));
     let deferred = view.query::<&Seed>().each(|entity, seed, ctx| {
@@ -501,7 +501,7 @@ fn bulk_archetype_operations() {
 
 #[test]
 fn multiple_arenas_are_independent() {
-    let mut world = World::new_custom::<2, 0>();
+    let mut world = World::new_custom::<2, 0>(None);
 
     let e0 = world.view(0).spawn((Position { x: 1.0, y: 0.0 },));
     let e1 = world.view(1).spawn((Velocity { x: 2.0, y: 0.0 },));
@@ -751,7 +751,7 @@ fn per_component_and_entity_page_sizes() {
     assert_eq!(Counter::PAGE_SIZE, 256);
     assert_eq!(Entities::PAGE_SIZE, 128);
 
-    let mut world = World::new_custom::<2, { Entities::PAGE_SIZE }>();
+    let mut world = World::new_custom::<2, { Entities::PAGE_SIZE }>(None);
     assert_eq!(world.entity_page_size(), 128);
     assert_eq!(world.view(0).storage().entity_page_size(), 128);
 
@@ -797,7 +797,7 @@ fn serial_queries_cross_mixed_page_boundaries() {
         }
     }
 
-    let mut world = World::new_custom::<1, { Entities::PAGE_SIZE }>();
+    let mut world = World::new_custom::<1, { Entities::PAGE_SIZE }>(None);
     let mut view = world.view(0);
     let entities = view.spawn_many(513, |i| {
         (
@@ -896,7 +896,7 @@ fn clear_does_not_revive_stale_handles() {
 #[test]
 #[should_panic(expected = "deferred buffer belongs to arena")]
 fn applying_a_deferred_buffer_to_another_arena_panics() {
-    let mut world = World::new_custom::<2, 0>();
+    let mut world = World::new_custom::<2, 0>(None);
     let _entity = world.view(0).spawn((Health(1),));
     let deferred = world
         .view(0)
@@ -1203,5 +1203,159 @@ fn parallel_query_visits_every_row_once_across_uneven_archetypes() {
 
     for entity in &entities {
         assert_eq!(view.get::<Counter>(*entity), Some(&Counter(4)));
+    }
+}
+
+mod external_memory {
+    use std::mem::MaybeUninit;
+    use std::ptr::NonNull;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use recs::{MemorySpan, World};
+
+    use super::{Counter, Position};
+
+    /// A heap buffer standing in for external memory. Declare it before the
+    /// world so the world is dropped first.
+    struct Buffer(Vec<MaybeUninit<u8>>);
+
+    impl Buffer {
+        fn new(len: usize) -> Self {
+            Self(vec![MaybeUninit::uninit(); len])
+        }
+
+        /// The span starting `offset` bytes into the buffer.
+        fn span(&mut self, offset: usize) -> MemorySpan {
+            let ptr = NonNull::new(self.0.as_mut_ptr().cast::<u8>()).unwrap();
+            // SAFETY: each test uses the buffer for one world only and drops
+            // the world first.
+            unsafe { MemorySpan::from_raw_parts(ptr.add(offset), self.0.len() - offset) }
+        }
+
+        fn range(&self) -> std::ops::Range<usize> {
+            let start = self.0.as_ptr() as usize;
+            start..start + self.0.len()
+        }
+    }
+
+    fn address<T>(value: &T) -> usize {
+        value as *const T as usize
+    }
+
+    #[test]
+    fn columns_live_in_disjoint_halves_of_the_span() {
+        let mut buffer = Buffer::new(256 * 1024);
+        let range = buffer.range();
+        let middle = range.start + range.len() / 2;
+        let mut world = World::new_custom::<2, 0>(buffer.span(0));
+
+        let first = world
+            .view(0)
+            .spawn_many(1000, |i| (Position { x: i as f32, y: 0.0 },));
+        let second = world
+            .view(1)
+            .spawn_many(1000, |i| (Position { x: 0.0, y: i as f32 },));
+
+        for view in 0..2 {
+            let arena = world.storage(recs::ArenaId::new(view)).arena();
+            assert_eq!(arena.chunk_count(), 0, "arena {view} touched the heap");
+            assert!(arena.allocated_bytes() > 0);
+        }
+        for (i, &entity) in first.iter().enumerate() {
+            let position = world.get_in::<Position>(recs::ArenaId::new(0), entity).unwrap();
+            assert_eq!(position.x, i as f32);
+            assert!((range.start..middle).contains(&address(position)));
+        }
+        for &entity in &second {
+            let position = world.get_in::<Position>(recs::ArenaId::new(1), entity).unwrap();
+            assert!((middle..range.end).contains(&address(position)));
+        }
+
+        let mut sum = 0.0;
+        world
+            .view(0)
+            .query::<&Position>()
+            .each(|_, position, _| sum += position.x);
+        assert_eq!(sum, (0..1000).sum::<i32>() as f32);
+        drop(world);
+    }
+
+    #[test]
+    fn misaligned_span_still_aligns_allocations() {
+        #[recs::component]
+        #[repr(align(64))]
+        struct Wide(u8);
+
+        let mut buffer = Buffer::new(64 * 1024);
+        let mut world = World::new_custom::<1, 0>(buffer.span(3));
+        let entities = world.view(0).spawn_many(10, |i| (Wide(i as u8), Counter(i as u32)));
+        let view = world.view(0);
+        for (i, &entity) in entities.iter().enumerate() {
+            let wide = view.get::<Wide>(entity).unwrap();
+            assert_eq!(address(wide) % 64, 0);
+            assert_eq!(wide.0, i as u8);
+            assert_eq!(view.get::<Counter>(entity), Some(&Counter(i as u32)));
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "arena memory span exhausted")]
+    fn exhausting_the_span_panics() {
+        let mut buffer = Buffer::new(4 * 1024);
+        let mut world = World::new_custom::<1, 0>(buffer.span(0));
+        world.view(0).spawn_many(10_000, |_| (Position::default(),));
+    }
+
+    #[test]
+    fn clear_drops_values_and_rewinds_the_span() {
+        #[recs::component]
+        struct DropCounter(Arc<AtomicUsize>);
+        impl Drop for DropCounter {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut buffer = Buffer::new(64 * 1024);
+        let mut world = World::new_custom::<1, 0>(buffer.span(0));
+
+        let mut view = world.view(0);
+        view.spawn_many(100, |_| (DropCounter(drops.clone()),));
+        let used = view.storage().arena().allocated_bytes();
+        assert!(used > 0);
+        view.clear();
+        assert_eq!(drops.load(Ordering::SeqCst), 100);
+        assert_eq!(view.storage().arena().allocated_bytes(), 0);
+
+        // The same bytes are reused after the rewind.
+        view.spawn_many(100, |_| (DropCounter(drops.clone()),));
+        assert_eq!(view.storage().arena().allocated_bytes(), used);
+
+        drop(world);
+        assert_eq!(drops.load(Ordering::SeqCst), 200);
+    }
+
+    #[test]
+    fn paged_world_and_added_arena() {
+        let mut buffer = Buffer::new(512 * 1024);
+        let range = buffer.range();
+        let mut world = World::new_custom::<1, 512>(buffer.span(0));
+        let entities = world.view(0).spawn_many(3000, |i| (Counter(i as u32),));
+        let view = world.view(0);
+        assert_eq!(view.storage().arena().chunk_count(), 0);
+        for (i, &entity) in entities.iter().enumerate() {
+            let counter = view.get::<Counter>(entity).unwrap();
+            assert_eq!(counter.0, i as u32);
+            assert!(range.contains(&address(counter)));
+        }
+
+        // A later arena is heap-backed.
+        let added = world.add_arena();
+        let mut view = world.view_of(added);
+        view.spawn((Counter(7),));
+        assert!(view.storage().arena().memory().is_none());
+        assert_eq!(view.storage().arena().chunk_count(), 1);
     }
 }
