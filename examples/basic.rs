@@ -52,19 +52,20 @@ fn main() {
             )
         });
 
-        // Existing components are modified immediately, in parallel; the
-        // deferred spawns are applied after the parallel section.
-        view.each_par(
-            &movement,
-            &pool,
-            |entity, (position, velocity), deferred| {
-                position.x += velocity.x;
-                position.y += velocity.y;
-                if entity.index() % 10 == 0 {
-                    deferred.spawn_after(entity).add(SpawnedBy(entity.index()));
-                }
-            },
-        );
+        // Existing components are modified immediately, in parallel.
+        view.for_each_par(&movement, &pool, |_, (position, velocity)| {
+            position.x += velocity.x;
+            position.y += velocity.y;
+        });
+
+        // Structural changes can't happen mid-iteration, so `each_par` hands
+        // the closure a deferred buffer; the spawns are applied when it
+        // returns, in a deterministic order.
+        view.each_par(&movement, &pool, |entity, _, deferred| {
+            if entity.index() % 10 == 0 {
+                deferred.spawn_seeded(entity).add(SpawnedBy(entity.index()));
+            }
+        });
         entities
     };
 
@@ -76,7 +77,7 @@ fn main() {
         });
         let reader = world.read(0);
         let mut spawned = 0;
-        reader.query::<&SpawnedBy>().each(|_, _, _| spawned += 1);
+        reader.query::<&SpawnedBy>().for_each(|_, _| spawned += 1);
         println!(
             "store 0 has {} entities, {spawned} deferred spawns",
             reader.entity_count()

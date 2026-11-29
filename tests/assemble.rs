@@ -400,6 +400,32 @@ mod queries {
     }
 
     #[test]
+    fn for_each_modifies_without_a_deferred_buffer() {
+        let mut world = World::new();
+        register(&mut world);
+        let query = world.create_query::<&mut Health>();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .build()
+            .unwrap();
+        let mut view = world.view(0);
+        view.spawn_many(10_000, |i| (Health(i as u32),));
+
+        view.for_each(&query, |_, health| health.0 += 1);
+        view.for_each_par(&query, &pool, |_, health| health.0 += 1);
+        view.query::<&mut Health>()
+            .for_each(|_, health| health.0 += 1);
+        view.query::<&mut Health>()
+            .for_each_par(&pool, |_, health| health.0 += 1);
+
+        let mut sum = 0u64;
+        view.as_read()
+            .query::<&Health>()
+            .for_each(|_, health| sum += health.0 as u64);
+        assert_eq!(sum, (0..10_000u64).map(|i| i + 4).sum::<u64>());
+    }
+
+    #[test]
     fn any_of_queries_report_the_subset_each_archetype_holds() {
         let mut world = World::new();
         register(&mut world);

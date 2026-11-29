@@ -55,12 +55,17 @@ let entities = view.spawn_many(1000, |i| (
 ));
 
 // Immediate mutation of existing components.
-let deferred = view.query::<(&mut Position, &Velocity)>()
-    .each(|_entity, (position, velocity), _deferred| {
+view.query::<(&mut Position, &Velocity)>()
+    .for_each(|_entity, (position, velocity)| {
         position.x += velocity.x;
     });
 
-// Structural mutations collected above are applied here.
+// Queue structural changes with `each`; they are applied afterwards.
+let deferred = view.query::<&Position>().each(|entity, position, deferred| {
+    if position.x > 500.0 {
+        deferred.despawn(entity);
+    }
+});
 view.apply(deferred);
 ```
 
@@ -78,9 +83,8 @@ let mut world = recs::World::new_custom::<2, 0>();
 {
     let mut read = world.view(0);
     let entities = read.spawn_many(1000, |i| (Position { x: i as f32, y: 0.0 },));
-    let deferred = read.query::<&mut Position>()
-        .each(|_, position, _| position.x += 1.0);
-    read.apply(deferred);
+    read.query::<&mut Position>()
+        .for_each(|_, position| position.x += 1.0);
 }
 
 // A different store is a different view.
@@ -96,7 +100,7 @@ let world = &world;
 std::thread::scope(|scope| {
     scope.spawn(move || world.write(0).spawn((Position::default(),)));
     let reader = world.read(1);
-    reader.query::<&Position>().each(|_, _, _| {});
+    reader.query::<&Position>().for_each(|_, _| {});
 });
 ```
 
@@ -114,7 +118,9 @@ from any thread; `delete_query` removes one. A query is fixed once created.
 Deleting a query that another thread is running lets that run finish; running
 a deleted handle, or one whose slot was reused, panics. Run a query on any
 store with `view.query_with(&handle)`, or `view.each` / `view.each_par`, which
-also apply the deferred changes afterwards. `view.matches(id)` lists the
+also apply the deferred changes afterwards. `for_each` / `for_each_par` (on
+views and on `Query`) are the same loops for closures that only modify
+existing components: they take `|entity, item|` with no deferred buffer. `view.matches(id)` lists the
 matched archetypes with the subset of the query's components each holds.
 
 ### Parallel iteration
@@ -125,12 +131,11 @@ matched archetypes with the subset of the query's components each holds.
 ```rust
 let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
 
-let deferred = view
+view
     .query::<&mut Position>()
-    .each_par(&pool, |_entity, position, _deferred| {
+    .for_each_par(&pool, |_entity, position| {
         position.x += 1.0;
     });
-view.apply(deferred);
 ```
 
 Build the pool once and reuse it; the lifetime and size of the thread pool are
@@ -145,14 +150,14 @@ and are visible to subsequent queries.
 
 ### Pending spawns
 
-`Deferred::spawn_after(seed)` returns a `PreEntity` for configuring the
+`Deferred::spawn_seeded(seed)` returns a `PreEntity` for configuring the
 queued spawn. `assign` and `add` both insert or replace a queued component.
 `remove` discards a queued component. Applying the buffer allocates the
 entity ID and creates the entity with its final component set.
 
 ```rust
 let deferred = view.query::<&Position>().each(|entity, position, deferred| {
-    let mut pending = deferred.spawn_after(entity);
+    let mut pending = deferred.spawn_seeded(entity);
     pending
         .add(Position { x: position.x, y: position.y })
         .add(Velocity { x: 1.0, y: 0.0 });

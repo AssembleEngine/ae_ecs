@@ -385,6 +385,29 @@ impl<'w> WorldView<'w> {
         }
     }
 
+    /// Run a world-level query on this thread, modifying existing component
+    /// values in place. Use [`each`](Self::each) to also queue structural
+    /// changes.
+    pub fn for_each<Q, F>(&mut self, query: &QueryHandle<Q>, f: F)
+    where
+        Q: QueryData,
+        F: for<'a> FnMut(Entity, Q::Item<'a>),
+    {
+        self.query_with(query).for_each(f);
+    }
+
+    /// Run a world-level query on `pool`, modifying existing component values
+    /// in place. Use [`each_par`](Self::each_par) to also queue structural
+    /// changes.
+    pub fn for_each_par<Q, F>(&mut self, query: &QueryHandle<Q>, pool: &rayon::ThreadPool, f: F)
+    where
+        Q: QueryData,
+        F: for<'a> Fn(Entity, Q::Item<'a>) + Sync,
+        for<'a> Q::Item<'a>: Send,
+    {
+        self.query_with(query).for_each_par(pool, f);
+    }
+
     /// Archetypes a world-level query matches in this store, with the subset
     /// of its components each holds.
     pub fn matches(&mut self, query: impl Into<QueryId>) -> Vec<ArchetypeMatch> {

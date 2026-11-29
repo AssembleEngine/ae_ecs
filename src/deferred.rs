@@ -251,7 +251,7 @@ impl Deferred {
     /// with the same seed are ordered by the current row and this section's
     /// counter. Use the returned handle to configure the new entity's
     /// components. Leaving the handle untouched queues an empty entity.
-    pub fn spawn_after(&mut self, seed: Entity) -> PreEntity<'_> {
+    pub fn spawn_seeded(&mut self, seed: Entity) -> PreEntity<'_> {
         let key = self.next_key(seed.id());
         self.commands
             .push((key, Command::Spawn(PendingSpawn::Typed(Vec::new()))));

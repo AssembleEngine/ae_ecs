@@ -701,6 +701,17 @@ impl<'w, Q: QueryData> Query<'w, Q> {
         self.each_ref(f)
     }
 
+    /// Iterate matching rows in the current thread, modifying existing
+    /// component values in place. Use [`each`](Self::each) to also queue
+    /// structural changes.
+    pub fn for_each<F>(mut self, mut f: F)
+    where
+        F: for<'a> FnMut(Entity, Q::Item<'a>),
+    {
+        let deferred = self.each_ref(|entity, item, _| f(entity, item));
+        debug_assert!(deferred.is_empty());
+    }
+
     /// Iterate without consuming the query, so its matches can be reused
     /// while it holds the store borrow. Apply commands after releasing it.
     pub fn each_ref<F>(&mut self, mut f: F) -> Deferred
@@ -842,6 +853,18 @@ impl<'w, Q: QueryData> Query<'w, Q> {
         }
         merged.finish_query(store);
         merged
+    }
+
+    /// Iterate matching rows on a caller-owned Rayon pool, like
+    /// [`each_par`](Self::each_par), modifying existing component values in
+    /// place with no deferred buffer.
+    pub fn for_each_par<F>(self, pool: &rayon::ThreadPool, f: F)
+    where
+        F: for<'a> Fn(Entity, Q::Item<'a>) + Sync,
+        for<'a> Q::Item<'a>: Send,
+    {
+        let deferred = self.each_par(pool, |entity, item, _| f(entity, item));
+        debug_assert!(deferred.is_empty());
     }
 }
 

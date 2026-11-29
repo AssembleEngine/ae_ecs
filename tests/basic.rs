@@ -260,7 +260,7 @@ fn deferred_runtime_ids_edit_existing_and_pending_entities() {
         ctx.assign_by_id(entity, counter_id, ComponentValue::new(Counter(11)));
         ctx.remove_by_id(entity, health_id);
 
-        ctx.spawn_after(entity)
+        ctx.spawn_seeded(entity)
             .add(Health(2))
             .remove_by_id(health_id)
             .add_by_id(health_id, ComponentValue::new(Health(3)))
@@ -295,7 +295,7 @@ fn deferred_runtime_ids_reject_mismatched_values() {
         let deferred = view.query::<&Health>().each(|entity, _, ctx| {
             let wrong_value = ComponentValue::new(Counter(2));
             if pending {
-                ctx.spawn_after(entity).add_by_id(health_id, wrong_value);
+                ctx.spawn_seeded(entity).add_by_id(health_id, wrong_value);
             } else {
                 ctx.add_by_id(entity, health_id, wrong_value);
             }
@@ -350,7 +350,7 @@ fn deferred_despawn_and_spawn() {
 
     let deferred = view.query::<&Health>().each(|entity, _, ctx| {
         ctx.despawn(entity);
-        ctx.spawn_after(seed).add(Health(2));
+        ctx.spawn_seeded(seed).add(Health(2));
     });
     view.apply(deferred);
 
@@ -369,7 +369,7 @@ fn pending_spawn_is_created_with_its_final_components() {
     let mut view = world.view(1);
     let seed = view.spawn((Seed(42),));
     let deferred = view.query::<&Seed>().each(|entity, seed, ctx| {
-        let mut pending = ctx.spawn_after(entity);
+        let mut pending = ctx.spawn_seeded(entity);
         pending
             .add(Health(2))
             .add(Id(seed.0))
@@ -407,7 +407,7 @@ fn pending_spawn_without_components_creates_an_empty_entity() {
     let mut view = world.view(0);
     view.spawn((Seed(42),));
     let deferred = view.query::<&Seed>().each(|entity, _, ctx| {
-        ctx.spawn_after(entity);
+        ctx.spawn_seeded(entity);
     });
     view.apply(deferred);
 
@@ -433,7 +433,7 @@ fn parallel_spawns_are_seed_ordered_and_deterministic() {
     let pool = test_pool(4);
     let deferred = view.query::<&Seed>().each_par(&pool, |entity, seed, ctx| {
         for ordinal in 0..3 {
-            ctx.spawn_after(entity)
+            ctx.spawn_seeded(entity)
                 .add(Health(0))
                 .remove::<Health>()
                 .add(Spawned {
@@ -940,7 +940,7 @@ fn parallel_spawned_order(threads: usize) -> Vec<(u32, u32)> {
 
     let pool = test_pool(threads);
     let deferred = view.query::<&Id>().each_par(&pool, |_entity, id, ctx| {
-        ctx.spawn_after(common_seed).add(Spawned {
+        ctx.spawn_seeded(common_seed).add(Spawned {
             seed: id.0,
             ordinal: 0,
         });
@@ -1181,7 +1181,7 @@ fn spawned_order_after_swap_remove(parallel: bool) -> Vec<(u32, u32)> {
     view.despawn(entities[0]);
 
     let callback = |_: Entity, value: &Seed, ctx: &mut Deferred| {
-        ctx.spawn_after(seed).add(Spawned {
+        ctx.spawn_seeded(seed).add(Spawned {
             seed: value.0,
             ordinal: 0,
         });
