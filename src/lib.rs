@@ -12,16 +12,19 @@
 //! * World-level queries created and deleted from any thread.
 //! * Immediate component mutation but deferred structural mutation, with
 //!   deterministic, seed-ordered spawning from parallel queries.
+//! * Per-store parent/child hierarchies that never move entities between
+//!   archetypes, with cascade despawn and parent-first propagation.
 //! * Raw segments of plain-data columns for streaming between worlds, and a
 //!   `reserve` / `commit` write path that takes them.
 //!
 //! It intentionally omits the larger Flecs feature surface (relationships,
-//! hierarchies, observers, systems, reflection, prefabs, ...).
+//! observers, systems, reflection, prefabs, ...).
 
 mod column;
 mod component;
 mod deferred;
 mod entity;
+mod hierarchy;
 mod memory;
 mod query;
 mod store;
@@ -36,6 +39,7 @@ pub use component::{
 };
 pub use deferred::{Deferred, OrderKey, PreEntity};
 pub use entity::{Entity, Location};
+pub use hierarchy::Children;
 pub use memory::{MemoryBlock, MemoryStats, ReservedBlock};
 pub use query::{
     ArchetypeMatch, Query, QueryData, QueryDesc, QueryHandle, QueryId, QueryRepository,

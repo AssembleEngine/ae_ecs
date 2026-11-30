@@ -19,6 +19,16 @@ typedef struct {
     int32_t value;
 } Health;
 
+typedef struct {
+    float x;
+    float y;
+} LocalPos;
+
+typedef struct {
+    float x;
+    float y;
+} WorldPos;
+
 /* One accumulator per worker stage, padded to a cache line so workers do not
  * contend on the same line. */
 typedef struct {
@@ -35,6 +45,11 @@ typedef struct BenchWorld {
     ecs_entity_t parallel_system;
     int32_t threads;
     PaddedSum *stage_sums;
+    ecs_entity_t local_pos;
+    ecs_entity_t world_pos;
+    ecs_query_t *q_cascade;
+    ecs_query_t *q_roots;
+    ecs_query_t *q_parent;
 } BenchWorld;
 
 BenchWorld *fb_world_new(void) {
@@ -52,6 +67,10 @@ BenchWorld *fb_world_new(void) {
     ECS_COMPONENT(bw->world, Position);
     ECS_COMPONENT(bw->world, Velocity);
     ECS_COMPONENT(bw->world, Health);
+    ECS_COMPONENT(bw->world, LocalPos);
+    ECS_COMPONENT(bw->world, WorldPos);
+    bw->local_pos = ecs_id(LocalPos);
+    bw->world_pos = ecs_id(WorldPos);
 
     bw->position = ecs_id(Position);
     bw->velocity = ecs_id(Velocity);
@@ -81,6 +100,15 @@ void fb_world_free(BenchWorld *bw) {
     }
     if (bw->query) {
         ecs_query_fini(bw->query);
+    }
+    if (bw->q_cascade) {
+        ecs_query_fini(bw->q_cascade);
+    }
+    if (bw->q_roots) {
+        ecs_query_fini(bw->q_roots);
+    }
+    if (bw->q_parent) {
+        ecs_query_fini(bw->q_parent);
     }
     if (bw->world) {
         ecs_fini(bw->world);
@@ -249,4 +277,151 @@ double fb_run_parallel(BenchWorld *bw) {
         sum += bw->stage_sums[i].value;
     }
     return sum;
+}
+
+/* ---------------------------------------------------------------------------
+ * Hierarchies. `parent_mode` selects the storage: false uses fragmenting
+ * (ChildOf, parent) pairs, true the non-fragmenting Parent component.
+ * ------------------------------------------------------------------------- */
+
+static void fb_attach(BenchWorld *bw, ecs_entity_t child, ecs_entity_t parent, bool parent_mode) {
+    if (parent_mode) {
+        EcsParent value = {parent};
+        ecs_set_id(bw->world, child, ecs_id(EcsParent), sizeof(EcsParent), &value);
+    } else {
+        ecs_add_pair(bw->world, child, EcsChildOf, parent);
+    }
+}
+
+static ecs_entity_t fb_hier_node(
+    BenchWorld *bw, ecs_entity_t parent, float local, bool parent_mode)
+{
+    ecs_entity_t e = ecs_new(bw->world);
+    if (parent) {
+        fb_attach(bw, e, parent, parent_mode);
+    }
+    LocalPos l = {local, 0.0f};
+    WorldPos w = {0.0f, 0.0f};
+    ecs_set_id(bw->world, e, bw->local_pos, sizeof(LocalPos), &l);
+    ecs_set_id(bw->world, e, bw->world_pos, sizeof(WorldPos), &w);
+    return e;
+}
+
+/* `roots` trees with `fanout` children per node, `depth` levels below each
+ * root, written to `out` tree by tree, level by level. Locals match the recs
+ * bench: root r has r, a child at level d, index i has d * 10 + i + 0.5. */
+void fb_hier_build(
+    BenchWorld *bw, int32_t roots, int32_t fanout, int32_t depth,
+    bool parent_mode, uint64_t *out)
+{
+    int32_t n = 0;
+    for (int32_t r = 0; r < roots; r++) {
+        int32_t level_start = n;
+        out[n++] = fb_hier_node(bw, 0, (float)r, parent_mode);
+        int32_t level_end = n;
+        for (int32_t d = 0; d < depth; d++) {
+            for (int32_t p = level_start; p < level_end; p++) {
+                for (int32_t i = 0; i < fanout; i++) {
+                    out[n++] = fb_hier_node(
+                        bw, out[p], (float)(d * 10 + i) + 0.5f, parent_mode);
+                }
+            }
+            level_start = level_end;
+            level_end = n;
+        }
+    }
+}
+
+void fb_hier_set_parent(BenchWorld *bw, uint64_t child, uint64_t parent, bool parent_mode) {
+    fb_attach(bw, child, parent, parent_mode);
+}
+
+static double fb_propagate_cascade(BenchWorld *bw) {
+    if (!bw->q_cascade) {
+        ecs_query_desc_t desc = {0};
+        desc.terms[0].id = bw->local_pos;
+        desc.terms[0].inout = EcsIn;
+        desc.terms[1].id = bw->world_pos;
+        desc.terms[1].inout = EcsOut;
+        desc.terms[2].id = bw->world_pos;
+        desc.terms[2].src.id = EcsCascade;
+        desc.terms[2].oper = EcsOptional;
+        desc.terms[2].inout = EcsIn;
+        desc.cache_kind = EcsQueryCacheAuto;
+        bw->q_cascade = ecs_query_init(bw->world, &desc);
+    }
+    double sum = 0.0;
+    ecs_iter_t it = ecs_query_iter(bw->world, bw->q_cascade);
+    while (ecs_query_next(&it)) {
+        const LocalPos *l = ecs_field(&it, LocalPos, 0);
+        WorldPos *w = ecs_field(&it, WorldPos, 1);
+        const WorldPos *p = ecs_field_is_set(&it, 2) ? ecs_field(&it, WorldPos, 2) : NULL;
+        float base = p ? p->x : 0.0f;
+        for (int32_t i = 0; i < it.count; i++) {
+            w[i].x = base + l[i].x;
+            sum += (double)w[i].x;
+        }
+    }
+    return sum;
+}
+
+/* Deeper than any bench hierarchy. */
+#define FB_MAX_DEPTH 8
+
+static double fb_propagate_parent(BenchWorld *bw) {
+    if (!bw->q_roots) {
+        ecs_query_desc_t desc = {0};
+        desc.terms[0].id = bw->local_pos;
+        desc.terms[0].inout = EcsIn;
+        desc.terms[1].id = bw->world_pos;
+        desc.terms[1].inout = EcsOut;
+        desc.terms[2].id = ecs_id(EcsParent);
+        desc.terms[2].oper = EcsNot;
+        desc.cache_kind = EcsQueryCacheAuto;
+        bw->q_roots = ecs_query_init(bw->world, &desc);
+    }
+    if (!bw->q_parent) {
+        ecs_query_desc_t desc = {0};
+        desc.terms[0].id = bw->local_pos;
+        desc.terms[0].inout = EcsIn;
+        desc.terms[1].id = bw->world_pos;
+        desc.terms[1].inout = EcsOut;
+        desc.terms[2].id = ecs_id(EcsParent);
+        desc.terms[2].inout = EcsIn;
+        desc.group_by = EcsParentDepth;
+        desc.cache_kind = EcsQueryCacheAuto;
+        bw->q_parent = ecs_query_init(bw->world, &desc);
+    }
+    double sum = 0.0;
+    ecs_iter_t it = ecs_query_iter(bw->world, bw->q_roots);
+    while (ecs_query_next(&it)) {
+        const LocalPos *l = ecs_field(&it, LocalPos, 0);
+        WorldPos *w = ecs_field(&it, WorldPos, 1);
+        for (int32_t i = 0; i < it.count; i++) {
+            w[i].x = l[i].x;
+            sum += (double)w[i].x;
+        }
+    }
+    /* One depth at a time, as the Flecs hierarchy manual does, so parents
+     * are written before their children. */
+    for (int32_t depth = 0; depth < FB_MAX_DEPTH; depth++) {
+        it = ecs_query_iter(bw->world, bw->q_parent);
+        ecs_iter_set_group(&it, (uint64_t)depth);
+        while (ecs_query_next(&it)) {
+            const LocalPos *l = ecs_field(&it, LocalPos, 0);
+            WorldPos *w = ecs_field(&it, WorldPos, 1);
+            const EcsParent *parents = ecs_field(&it, EcsParent, 2);
+            for (int32_t i = 0; i < it.count; i++) {
+                const WorldPos *p = ecs_get_id(bw->world, parents[i].value, bw->world_pos);
+                w[i].x = p->x + l[i].x;
+                sum += (double)w[i].x;
+            }
+        }
+    }
+    return sum;
+}
+
+/* One propagation pass; returns the sum of every world x. */
+double fb_hier_propagate(BenchWorld *bw, bool parent_mode) {
+    return parent_mode ? fb_propagate_parent(bw) : fb_propagate_cascade(bw);
 }

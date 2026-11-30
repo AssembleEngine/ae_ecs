@@ -11,6 +11,7 @@ use crate::component::{
     Bundle, Component, ComponentId, ComponentRegistry, ComponentValue, IdMap, Signature,
 };
 use crate::entity::{Entity, EntityMeta, Location};
+use crate::hierarchy::Hierarchy;
 use crate::memory::ColumnAllocator;
 use crate::query::{QueryMatchCache, QueryRepository};
 
@@ -509,6 +510,7 @@ pub struct Store {
     signature_map: HashMap<Signature, ArchetypeId>,
     pub(crate) queries: QueryRepository,
     pub(crate) query_matches: QueryMatchCache,
+    pub(crate) hierarchy: Hierarchy,
     entity_page_size: usize,
     // Declared last: columns free into it when the archetypes drop.
     allocator: Arc<ColumnAllocator>,
@@ -542,6 +544,7 @@ impl Store {
             signature_map: HashMap::new(),
             queries: QueryRepository::new(),
             query_matches: QueryMatchCache::default(),
+            hierarchy: Hierarchy::new(),
             entity_page_size,
             allocator,
         }
@@ -933,7 +936,22 @@ impl Store {
         }
     }
 
+    /// Despawn `entity`, and with it every descendant it has in the store's
+    /// hierarchy. Returns false if it was already dead.
     pub fn despawn(&mut self, entity: Entity) -> bool {
+        if !self.hierarchy.contains(entity) {
+            return self.despawn_one(entity);
+        }
+        if !self.is_alive(entity) {
+            return false;
+        }
+        for member in self.hierarchy.take_subtree(entity) {
+            self.despawn_one(member);
+        }
+        true
+    }
+
+    fn despawn_one(&mut self, entity: Entity) -> bool {
         let Some(meta) = self.entities.get(entity.index() as usize).copied() else {
             return false;
         };
@@ -1209,6 +1227,17 @@ impl Store {
     pub fn despawn_archetype(&mut self, archetype_id: ArchetypeId) -> usize {
         let entities = self.archetypes[archetype_id.0 as usize].entity_vec();
         let count = entities.len();
+        if self.hierarchy.len() > 0
+            && entities
+                .iter()
+                .any(|entity| self.hierarchy.contains(*entity))
+        {
+            // Descendants may live in other archetypes; take the slow path.
+            for entity in entities {
+                self.despawn(entity);
+            }
+            return count;
+        }
         // Invalidate handles before running destructors. If a destructor
         // panics, the entities are already dead and cannot be observed as live
         // rows pointing into a cleared archetype.
@@ -1270,6 +1299,7 @@ impl Store {
         self.free.clear();
         self.alive = 0;
         self.id_source = IdSource::Unset;
+        self.hierarchy.clear();
         // Each archetype finishes clearing its other columns if a destructor
         // unwinds; carry on with the remaining archetypes the same way.
         struct ClearRest<'a>(&'a mut [Archetype]);
@@ -1294,6 +1324,7 @@ impl Store {
         for archetype in &mut self.archetypes {
             archetype.compact();
         }
+        self.hierarchy.shrink();
     }
 
     pub(crate) fn id_source(&self) -> IdSource {

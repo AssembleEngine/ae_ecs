@@ -29,6 +29,7 @@ The workspace contains the `recs` library and the `recs-macros` proc-macro crate
 | Deferred mutation | Add/remove/despawn/spawn collected from queries and applied to the originating store after the query section |
 | Parallel queries | `Query::each_par` partitions rows into Rayon tasks on a caller-owned pool |
 | Deterministic spawns | Deferred commands use `(seed entity, row position, per-row sequence)` ordering |
+| Hierarchies | Per-store parent/child forest beside the archetypes (parenting never moves an entity); cascade despawn; parent-first `propagate` / `propagate_par` |
 
 ## Quick example
 
@@ -173,6 +174,45 @@ the same component has the same id in every world. Wrap an owned component in
 applies these operations and checks value types immediately. A deferred
 buffer checks types when applied.
 
+## Hierarchies
+
+Each store keeps a parent/child forest next to its archetypes. Parenting
+never changes an entity's archetype, so children of every parent share
+tables and reparenting moves no component data.
+
+```rust
+let root = view.spawn((Local(1.0), Global::default()));
+let child = view.spawn_child(root, (Local(2.0), Global::default()));
+view.set_parent(other, child);           // or deferred.set_parent(..)
+view.remove_parent(other);
+assert_eq!(view.parent(child), Some(root));
+let kids: Vec<Entity> = view.children(root).collect(); // in insertion order
+
+// Parents before children: world = parent world + local.
+view.propagate::<Local, Global, _>(|parent, local, global| {
+    global.0 = parent.map_or(0.0, |p| p.0) + local.0;
+});
+```
+
+* Despawning an entity despawns its descendants, as in Flecs.
+* An entity is in the hierarchy while it has a parent or children.
+  `propagate` visits every entity with both components: each tree depth
+  first, then those outside the hierarchy, as roots. That second pass only
+  runs when some entity outside the hierarchy has both components. A member
+  missing a component is skipped and its children see no parent value.
+* `propagate_par` runs whole trees (and runs of loose rows) as tasks on a
+  caller-owned pool.
+* Internally the forest is linked lists keyed by entity index plus a
+  flattened depth-first order where each parent precedes its children and
+  each tree is one contiguous run. A move inside one tree rewrites only that
+  tree's run; a change of tree size (spawning children, detaching, moving
+  between trees, despawning) rebuilds the order once, on the next
+  `propagate`.
+* Hierarchies are per store; parents and children must live in the same
+  store. They live on the heap beside the archetypes, so streamed segments
+  and `commit` do not carry parent links.
+* Parentage is not a component, so queries cannot filter by it.
+
 ## Storage modes
 
 Column page size is selected per component definition, and separately for the
@@ -281,6 +321,10 @@ Scenarios:
 | `delete_entities` | Delete all entities |
 | `query_iteration` | Iterate `(&Position, &Velocity)` and read both |
 | `query_iteration_parallel` | 4 threads (caller + 3 workers): `Query::each_par` on a 3-thread Rayon pool vs. a `multi_threaded` Flecs system run with `ecs_progress` after `ecs_set_threads(4)` |
+| `hierarchy_propagate_childof` | Forest of trees (fanout 4, 3 levels below each root): `world = parent world + local` parents first. Flecs: `(ChildOf, parent)` pairs and a `cascade` query |
+| `hierarchy_propagate_parent` | Same, Flecs with the non-fragmenting `Parent` component, iterated per `ParentDepth` group with a parent lookup per row |
+| `hierarchy_propagate_parallel` | Same forest, `propagate_par` with 4 threads; recs only |
+| `hierarchy_reparent_propagate` | Per frame, move the first level-1 subtree of every 100th tree between depth 1 and depth 3, then propagate. Flecs `Parent` storage |
 
 Sizes are `1k`, `10k`, and `100k` entities.  In the parallel scenario each
 Flecs sample is one pipeline frame on worker threads started with
@@ -338,23 +382,26 @@ World
 | `ecs_entity_index_t` dense/page records | `Store::entities` + free list |
 | `ecs_table_t` | `Archetype` |
 | `ecs_data_t` columns + entity array | `Column` per component + entity column |
-| table graph / cached add-remove edges | not yet; target signature is recomputed |
+| table graph / cached add-remove edges | per-archetype add/remove transition cache |
 | `ecs_query_t` + cache | `Query` + `QueryRepository` |
 | stages + command queue | `Deferred` per parallel query task |
 | `ecs_readonly_begin/end` + merge | `Query::each*` returns `Deferred`; `World::apply` |
 | multiple worlds | multiple stores in one `World`; each store exposed as a `WorldView` |
+| `Parent` / `ChildOf` hierarchies, `cascade` | per-store forest outside the archetypes; `propagate` |
 
 ## Deliberate prototype omissions
 
-* Relationships, pairs, wildcards, `ChildOf`, `IsA`, prefabs, hierarchies.
+* Relationships, pairs, wildcards, `IsA`, prefabs. Hierarchies exist, but as
+  a store-side forest rather than `ChildOf` pairs, so queries cannot filter by
+  parent.
 * Observers, systems, pipelines, scheduling, change detection.
 * Sparse/non-fragmenting storage, toggles, names/paths.
 * Real copy-on-write store swapping. Switching stores means opening a view for
   another index; there is no cloning of one store into another. The intended
   read/write pattern is to build both stores explicitly and switch views when
   the write store is ready.
-* Query matching does not yet support `Not`, `Optional`, wildcards, or terms
-  beyond "signature contains these components".
+* Query matching supports "all of", "any of" and "none of" components
+  (`QueryDesc`), but not `Optional`, wildcards or relationship traversal.
 
 These are the natural next layers; the storage primitives are already shaped
 for them.

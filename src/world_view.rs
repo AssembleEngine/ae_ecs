@@ -20,6 +20,7 @@ use crate::component::{
 };
 use crate::deferred::Deferred;
 use crate::entity::{Entity, Location};
+use crate::hierarchy::Children;
 use crate::query::{
     describe_matches, matches_mut, matches_shared, query_ids, repository_matches_mut,
     repository_matches_shared, ArchetypeMatch, Query, QueryData, QueryHandle, QueryId,
@@ -278,6 +279,59 @@ impl<'w> WorldView<'w> {
 
     pub fn despawn_archetype(&mut self, archetype: ArchetypeId) -> usize {
         self.store_mut().despawn_archetype(archetype)
+    }
+
+    // ------------------------------------------------------------------
+    // Hierarchy
+    // ------------------------------------------------------------------
+
+    /// Spawn an entity as the last child of `parent`.
+    pub fn spawn_child<B: Bundle>(&mut self, parent: Entity, bundle: B) -> Entity {
+        let child = self.spawn(bundle);
+        self.store_mut().set_parent(child, parent);
+        child
+    }
+
+    /// See [`Store::set_parent`].
+    pub fn set_parent(&mut self, child: Entity, parent: Entity) {
+        self.store_mut().set_parent(child, parent);
+    }
+
+    /// See [`Store::remove_parent`].
+    pub fn remove_parent(&mut self, child: Entity) -> bool {
+        self.store_mut().remove_parent(child)
+    }
+
+    pub fn parent(&self, entity: Entity) -> Option<Entity> {
+        self.store().parent(entity)
+    }
+
+    pub fn children(&self, entity: Entity) -> Children<'_> {
+        self.store().children(entity)
+    }
+
+    pub fn child_count(&self, entity: Entity) -> usize {
+        self.store().child_count(entity)
+    }
+
+    /// See [`Store::propagate`].
+    pub fn propagate<L, W, F>(&mut self, f: F)
+    where
+        L: Component,
+        W: Component,
+        F: FnMut(Option<&W>, &L, &mut W),
+    {
+        self.store_mut().propagate(f);
+    }
+
+    /// See [`Store::propagate_par`].
+    pub fn propagate_par<L, W, F>(&mut self, pool: &rayon::ThreadPool, f: F)
+    where
+        L: Component,
+        W: Component,
+        F: Fn(Option<&W>, &L, &mut W) + Sync,
+    {
+        self.store_mut().propagate_par(pool, f);
     }
 
     pub fn is_alive(&self, entity: Entity) -> bool {
@@ -600,6 +654,18 @@ impl<'w> ReadView<'w> {
 
     pub fn entity_count(&self) -> usize {
         self.store.entity_count()
+    }
+
+    pub fn parent(&self, entity: Entity) -> Option<Entity> {
+        self.store.parent(entity)
+    }
+
+    pub fn children(&self, entity: Entity) -> Children<'w> {
+        self.store.children(entity)
+    }
+
+    pub fn child_count(&self, entity: Entity) -> usize {
+        self.store.child_count(entity)
     }
 
     pub fn has<T: Component>(&self, entity: Entity) -> bool {

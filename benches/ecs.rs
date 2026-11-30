@@ -24,7 +24,7 @@
 use std::ffi::OsString;
 use std::process::{Command, ExitCode};
 
-use flecs_bench::FlecsWorld;
+use flecs_bench::{FlecsHierarchy, FlecsWorld, HierarchyStorage};
 use recs::{Entity, World};
 
 #[recs::component]
@@ -45,6 +45,20 @@ struct Velocity {
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
 struct Health {
     value: i32,
+}
+
+#[recs::component]
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+struct LocalPos {
+    x: f32,
+    y: f32,
+}
+
+#[recs::component]
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+struct WorldPos {
+    x: f32,
+    y: f32,
 }
 
 const COUNTS: [usize; 3] = [1_000, 10_000, 100_000];
@@ -99,6 +113,98 @@ fn recs_world_with_health(count: usize) -> (World, Vec<Entity>) {
         )
     });
     (world, entities)
+}
+
+/// Hierarchy benches: trees with `FANOUT` children per node, `DEPTH` levels
+/// below each root, enough trees to hold about `count` entities.
+const FANOUT: usize = 4;
+const DEPTH: usize = 3;
+const TREE_SIZE: usize = 1 + FANOUT + FANOUT * FANOUT + FANOUT * FANOUT * FANOUT;
+
+fn tree_count(count: usize) -> usize {
+    (count / TREE_SIZE).max(1)
+}
+
+/// The same forest as `fb_hier_build`: tree by tree, level by level.
+fn recs_forest(count: usize) -> (World, Vec<Entity>) {
+    let mut world = World::new();
+    world.register::<LocalPos>();
+    world.register::<WorldPos>();
+    let mut view = world.view(0);
+    let mut out = Vec::with_capacity(tree_count(count) * TREE_SIZE);
+    for r in 0..tree_count(count) {
+        let mut level_start = out.len();
+        out.push(view.spawn((
+            LocalPos {
+                x: r as f32,
+                y: 0.0,
+            },
+            WorldPos::default(),
+        )));
+        let mut level_end = out.len();
+        for d in 0..DEPTH {
+            for p in level_start..level_end {
+                for i in 0..FANOUT {
+                    let local = LocalPos {
+                        x: (d * 10 + i) as f32 + 0.5,
+                        y: 0.0,
+                    };
+                    let child = view.spawn_child(out[p], (local, WorldPos::default()));
+                    out.push(child);
+                }
+            }
+            level_start = level_end;
+            level_end = out.len();
+        }
+    }
+
+    (world, out)
+}
+
+fn recs_propagate(world: &mut World) -> f64 {
+    let mut sum = 0.0;
+    world
+        .view(0)
+        .propagate::<LocalPos, WorldPos, _>(|parent, local, world| {
+            world.x = parent.map_or(0.0, |p| p.x) + local.x;
+            sum += world.x as f64;
+        });
+    sum
+}
+
+/// Subtrees moved per frame by the reparent benches: the first level-1 node
+/// of every 100th tree, toggled between its root (depth 1) and a level-2 node
+/// on another branch of the same tree (depth 3).
+fn reparent_moves<E: Copy>(entities: &[E], count: usize) -> Vec<(E, E, E)> {
+    (0..tree_count(count))
+        .step_by(100)
+        .map(|t| {
+            let base = t * TREE_SIZE;
+            (
+                entities[base + 1],
+                entities[base],
+                entities[base + 1 + 2 * FANOUT],
+            )
+        })
+        .collect()
+}
+
+/// Like `reparent_moves`, but toggling between the subtree's own root and a
+/// level-2 node of the next tree, so every move changes two trees' sizes.
+fn cross_tree_moves<E: Copy>(entities: &[E], count: usize) -> Vec<(E, E, E)> {
+    let trees = tree_count(count);
+    (0..trees)
+        .step_by(100)
+        .map(|t| {
+            let base = t * TREE_SIZE;
+            let other = ((t + 1) % trees) * TREE_SIZE;
+            (
+                entities[base + 1],
+                entities[base],
+                entities[other + 1 + 2 * FANOUT],
+            )
+        })
+        .collect()
 }
 
 fn flecs_world_with_health(count: usize) -> (FlecsWorld, Vec<u64>) {
@@ -343,6 +449,196 @@ mod query_iteration_parallel {
         // The workers must cover every row exactly once.
         assert_eq!(world.run_parallel(), world.query_sum());
         bencher.bench_local(|| divan::black_box(world.run_parallel()));
+    }
+}
+
+/// Parent-first world-position propagation over a forest. Flecs uses its
+/// fragmenting `ChildOf` storage and a `cascade` query.
+#[divan::bench_group]
+mod hierarchy_propagate_childof {
+    use super::*;
+
+    #[divan::bench(name = "recs", args = COUNTS)]
+    fn recs(bencher: divan::Bencher, count: usize) {
+        let (mut world, _) = recs_forest(count);
+        bencher.bench_local(|| divan::black_box(recs_propagate(&mut world)));
+    }
+
+    #[divan::bench(name = "flecs", args = COUNTS)]
+    fn flecs(bencher: divan::Bencher, count: usize) {
+        let (mut world, _) =
+            FlecsHierarchy::build(tree_count(count), FANOUT, DEPTH, HierarchyStorage::ChildOf);
+        let (mut recs, _) = recs_forest(count);
+        assert_eq!(world.propagate(), recs_propagate(&mut recs));
+        bencher.bench_local(|| divan::black_box(world.propagate()));
+    }
+}
+
+/// As above, with Flecs's non-fragmenting `Parent` storage: a query grouped by
+/// `ParentDepth` and a parent lookup per row.
+#[divan::bench_group]
+mod hierarchy_propagate_parent {
+    use super::*;
+
+    #[divan::bench(name = "recs", args = COUNTS)]
+    fn recs(bencher: divan::Bencher, count: usize) {
+        let (mut world, _) = recs_forest(count);
+        bencher.bench_local(|| divan::black_box(recs_propagate(&mut world)));
+    }
+
+    #[divan::bench(name = "flecs", args = COUNTS)]
+    fn flecs(bencher: divan::Bencher, count: usize) {
+        let (mut world, _) =
+            FlecsHierarchy::build(tree_count(count), FANOUT, DEPTH, HierarchyStorage::Parent);
+        let (mut recs, _) = recs_forest(count);
+        assert_eq!(world.propagate(), recs_propagate(&mut recs));
+        bencher.bench_local(|| divan::black_box(world.propagate()));
+    }
+}
+
+/// `propagate_par` over whole trees; no Flecs counterpart.
+#[divan::bench_group]
+mod hierarchy_propagate_parallel {
+    use super::*;
+
+    #[divan::bench(name = "recs_rayon", args = COUNTS)]
+    fn recs_rayon(bencher: divan::Bencher, count: usize) {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(PARALLEL_THREADS - 1)
+            .build()
+            .unwrap();
+        let (mut world, _) = recs_forest(count);
+        bencher.bench_local(|| {
+            world
+                .view(0)
+                .propagate_par::<LocalPos, WorldPos, _>(&pool, |parent, local, world| {
+                    world.x = parent.map_or(0.0, |p| p.x) + local.x;
+                });
+        });
+    }
+}
+
+/// One frame: move 1% of the trees' level-1 subtrees across depths, then
+/// propagate.
+#[divan::bench_group]
+mod hierarchy_reparent_propagate {
+    use super::*;
+
+    #[divan::bench(name = "recs", args = COUNTS)]
+    fn recs(bencher: divan::Bencher, count: usize) {
+        let (mut world, entities) = recs_forest(count);
+        let moves = reparent_moves(&entities, count);
+        let mut away = false;
+        bencher.bench_local(|| {
+            away = !away;
+            let mut view = world.view(0);
+            for &(child, home, there) in &moves {
+                view.set_parent(child, if away { there } else { home });
+            }
+
+            divan::black_box(recs_propagate(&mut world))
+        });
+    }
+
+    #[divan::bench(name = "flecs", args = COUNTS)]
+    fn flecs(bencher: divan::Bencher, count: usize) {
+        let (mut world, entities) =
+            FlecsHierarchy::build(tree_count(count), FANOUT, DEPTH, HierarchyStorage::Parent);
+        let moves = reparent_moves(&entities, count);
+        // Both sides agree after the subtrees move away.
+        let (mut recs, recs_entities) = recs_forest(count);
+        for &(child, _, there) in &reparent_moves(&recs_entities, count) {
+            recs.view(0).set_parent(child, there);
+        }
+        for &(child, _, there) in &moves {
+            world.set_parent(child, there);
+        }
+        assert_eq!(world.propagate(), recs_propagate(&mut recs));
+        let mut away = true;
+        bencher.bench_local(|| {
+            away = !away;
+            for &(child, home, there) in &moves {
+                world.set_parent(child, if away { there } else { home });
+            }
+            divan::black_box(world.propagate())
+        });
+    }
+}
+
+/// As `hierarchy_reparent_propagate`, but each move goes to another tree, so
+/// recs rebuilds its whole flattened order every frame.
+#[divan::bench_group]
+mod hierarchy_cross_tree_propagate {
+    use super::*;
+
+    #[divan::bench(name = "recs", args = COUNTS)]
+    fn recs(bencher: divan::Bencher, count: usize) {
+        let (mut world, entities) = recs_forest(count);
+        let moves = cross_tree_moves(&entities, count);
+        let mut away = false;
+        bencher.bench_local(|| {
+            away = !away;
+            let mut view = world.view(0);
+            for &(child, home, there) in &moves {
+                view.set_parent(child, if away { there } else { home });
+            }
+            divan::black_box(recs_propagate(&mut world))
+        });
+    }
+
+    #[divan::bench(name = "flecs", args = COUNTS)]
+    fn flecs(bencher: divan::Bencher, count: usize) {
+        let (mut world, entities) =
+            FlecsHierarchy::build(tree_count(count), FANOUT, DEPTH, HierarchyStorage::Parent);
+        let moves = cross_tree_moves(&entities, count);
+        let (mut recs, recs_entities) = recs_forest(count);
+        for &(child, _, there) in &cross_tree_moves(&recs_entities, count) {
+            recs.view(0).set_parent(child, there);
+        }
+        for &(child, _, there) in &moves {
+            world.set_parent(child, there);
+        }
+        assert_eq!(world.propagate(), recs_propagate(&mut recs));
+        let mut away = true;
+        bencher.bench_local(|| {
+            away = !away;
+            for &(child, home, there) in &moves {
+                world.set_parent(child, if away { there } else { home });
+            }
+            divan::black_box(world.propagate())
+        });
+    }
+}
+
+/// The forest plus one unrelated entity, which turns on the pass over rows
+/// outside the hierarchy; recs only.
+#[divan::bench_group]
+mod hierarchy_propagate_one_loose {
+    use super::*;
+
+    #[divan::bench(name = "recs", args = COUNTS)]
+    fn recs(bencher: divan::Bencher, count: usize) {
+        let (mut world, _) = recs_forest(count);
+        world.register::<Health>();
+        world.view(0).spawn((Health::default(),));
+        bencher.bench_local(|| divan::black_box(recs_propagate(&mut world)));
+    }
+}
+
+/// Half the entities in the forest, half loose with the same components;
+/// recs only.
+#[divan::bench_group]
+mod hierarchy_propagate_half_loose {
+    use super::*;
+
+    #[divan::bench(name = "recs", args = COUNTS)]
+    fn recs(bencher: divan::Bencher, count: usize) {
+        let (mut world, _) = recs_forest(count / 2);
+        let loose = count - world.view(0).entity_count();
+        world
+            .view(0)
+            .spawn_many(loose, |_| (LocalPos::default(), WorldPos::default()));
+        bencher.bench_local(|| divan::black_box(recs_propagate(&mut world)));
     }
 }
 

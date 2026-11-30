@@ -337,6 +337,32 @@ impl Deferred {
         ));
     }
 
+    /// Schedule making `child` the last child of `parent` (see
+    /// [`Store::set_parent`]). Skipped if either is dead by then; applying
+    /// panics if it would create a cycle.
+    pub fn set_parent(&mut self, child: Entity, parent: Entity) {
+        let key = self.next_key(child.id());
+        self.commands.push((
+            key,
+            Command::Edit(Box::new(move |store, _| {
+                if store.is_alive(child) && store.is_alive(parent) {
+                    store.set_parent(child, parent);
+                }
+            })),
+        ));
+    }
+
+    /// Schedule detaching `child` from its parent.
+    pub fn remove_parent(&mut self, child: Entity) {
+        let key = self.next_key(child.id());
+        self.commands.push((
+            key,
+            Command::Edit(Box::new(move |store, _| {
+                store.remove_parent(child);
+            })),
+        ));
+    }
+
     /// Append the commands from another completed query or manual buffer.
     ///
     /// Commands from this buffer run first. Each query keeps its deterministic

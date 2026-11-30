@@ -25,6 +25,17 @@ extern "C" {
 
     fn fb_enable_parallel(world: *mut BenchWorld, threads: i32) -> bool;
     fn fb_run_parallel(world: *mut BenchWorld) -> f64;
+
+    fn fb_hier_build(
+        world: *mut BenchWorld,
+        roots: i32,
+        fanout: i32,
+        depth: i32,
+        parent_mode: bool,
+        out: *mut u64,
+    );
+    fn fb_hier_set_parent(world: *mut BenchWorld, child: u64, parent: u64, parent_mode: bool);
+    fn fb_hier_propagate(world: *mut BenchWorld, parent_mode: bool) -> f64;
 }
 
 /// Owned Flecs world configured with `Position`, `Velocity`, and `Health`.
@@ -111,6 +122,65 @@ impl FlecsWorld {
     /// velocity.x` across all workers.
     pub fn run_parallel(&mut self) -> f64 {
         unsafe { fb_run_parallel(self.ptr) }
+    }
+}
+
+/// Which Flecs hierarchy storage to use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HierarchyStorage {
+    /// Fragmenting `(ChildOf, parent)` pairs, propagated with a `cascade`
+    /// query.
+    ChildOf,
+    /// The non-fragmenting `Parent` component, propagated with a query
+    /// grouped by `ParentDepth` and a parent lookup per row.
+    Parent,
+}
+
+/// A Flecs world holding a forest of `LocalPos` / `WorldPos` entities.
+pub struct FlecsHierarchy {
+    world: FlecsWorld,
+    storage: HierarchyStorage,
+}
+
+impl FlecsHierarchy {
+    /// `roots` trees, `fanout` children per node, `depth` levels below each
+    /// root. Entities come back tree by tree, level by level.
+    pub fn build(
+        roots: usize,
+        fanout: usize,
+        depth: usize,
+        storage: HierarchyStorage,
+    ) -> (Self, Vec<u64>) {
+        let world = FlecsWorld::new();
+        let per_tree: usize = (0..=depth).map(|d| fanout.pow(d as u32)).sum();
+        let mut entities = vec![0; roots * per_tree];
+        unsafe {
+            fb_hier_build(
+                world.ptr,
+                roots as i32,
+                fanout as i32,
+                depth as i32,
+                storage == HierarchyStorage::Parent,
+                entities.as_mut_ptr(),
+            );
+        }
+        (Self { world, storage }, entities)
+    }
+
+    pub fn set_parent(&mut self, child: u64, parent: u64) {
+        unsafe {
+            fb_hier_set_parent(
+                self.world.ptr,
+                child,
+                parent,
+                self.storage == HierarchyStorage::Parent,
+            )
+        }
+    }
+
+    /// One propagation pass; returns the sum of every world x.
+    pub fn propagate(&mut self) -> f64 {
+        unsafe { fb_hier_propagate(self.world.ptr, self.storage == HierarchyStorage::Parent) }
     }
 }
 
