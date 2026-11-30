@@ -547,19 +547,51 @@ fn comparison_table(output: &str) -> Option<String> {
         return None;
     }
 
-    let headers: &[&[&str]] = &[&["", "recs", "flecs"], &["test", "median", "median"]];
+    let headers: &[&[&str]] = &[
+        &["", "recs", "flecs", "recs"],
+        &["test", "median", "median", "speedup"],
+    ];
     let rows: Vec<Vec<String>> = tests
         .into_iter()
         .map(|row| {
+            let speedup = speedup(row.recs.as_deref(), row.flecs.as_deref());
             vec![
                 row.test,
                 row.recs.unwrap_or_else(|| "-".to_string()),
                 row.flecs.unwrap_or_else(|| "-".to_string()),
+                speedup,
             ]
         })
         .collect();
 
     Some(render_table(headers, &rows))
+}
+
+/// How much faster recs is than flecs, from their medians: `x2.00` means recs
+/// takes half the time, below `x1.00` means recs is slower.
+fn speedup(recs: Option<&str>, flecs: Option<&str>) -> String {
+    match (
+        recs.and_then(parse_duration),
+        flecs.and_then(parse_duration),
+    ) {
+        (Some(recs), Some(flecs)) if recs > 0.0 => format!("x{:.2}", flecs / recs),
+        _ => "-".to_string(),
+    }
+}
+
+/// Parses a Divan duration such as `12.5 µs` into nanoseconds.
+fn parse_duration(text: &str) -> Option<f64> {
+    let mut parts = text.split_whitespace();
+    let value: f64 = parts.next()?.parse().ok()?;
+    let scale = match parts.next()? {
+        "ps" => 1e-3,
+        "ns" => 1.0,
+        "µs" | "us" => 1e3,
+        "ms" => 1e6,
+        "s" => 1e9,
+        _ => return None,
+    };
+    Some(value * scale)
 }
 
 /// `--rows`: detailed per-implementation table with every Divan statistic.

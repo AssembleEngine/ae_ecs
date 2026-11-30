@@ -260,7 +260,9 @@ cargo bench --bench ecs -- --test             # run each benchmark once
 ```
 
 The Divan benchmark wrapper prints a comparison table with one row per
-`scenario/size` and a median column for each implementation. The release
+`scenario/size`, a median column for each implementation, and a recs speedup
+column: `flecs / recs` from the medians, so `x2.00` means recs takes half the
+time and a value below `x1.00` means recs is slower. The release
 build disables Flecs debug checks. Structural benchmarks time operations on
 fresh inputs and exclude world construction and teardown. Both serial query
 benchmarks reuse their query and accumulate the same values in 64-bit floats.
