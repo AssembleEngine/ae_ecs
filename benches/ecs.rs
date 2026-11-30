@@ -518,6 +518,165 @@ mod hierarchy_propagate_parallel {
     }
 }
 
+/// Drifting workloads: each sample is one whole cycle of `DRIFT_PERIOD`
+/// frames of a heavy `(&mut Position, &Velocity)` loop whose work changes
+/// slowly, on `PARALLEL_THREADS` threads. recs runs `each_par_adaptive`,
+/// which learns per loop whether, how and how wide to split; Flecs runs a
+/// `multi_threaded` system with `ecs_progress`, which always splits every
+/// table across all workers. Both do the same math per row.
+const DRIFT_PERIOD: usize = 512;
+
+/// 0 at the start of the cycle, 1 halfway, back to 0.
+fn drift(frame: usize) -> f64 {
+    0.5 - 0.5 * (std::f64::consts::TAU * frame as f64 / DRIFT_PERIOD as f64).cos()
+}
+
+/// Per-row work of `drifting_work_per_row` in a frame: 1 to 128 iterations.
+fn drift_iterations(frame: usize) -> u32 {
+    1 + (127.0 * drift(frame)).round() as u32
+}
+
+/// Row count of `drifting_row_count` in a frame: 256 to 8192.
+fn drift_rows(frame: usize) -> usize {
+    256 + (7936.0 * drift(frame)).round() as usize
+}
+
+/// Iterations per row of `drifting_row_count`.
+const DRIFT_HEAVY: u32 = 32;
+
+#[inline(always)]
+fn spin(position: &mut Position, velocity: &Velocity, iterations: u32) {
+    let mut x = position.x;
+    for _ in 0..iterations {
+        x = x.mul_add(1.000_001, velocity.x).sqrt() + 0.5;
+    }
+    position.x = x;
+}
+
+fn recs_spin_frame(world: &mut World, pool: &rayon::ThreadPool, iterations: u32) {
+    world
+        .view(0)
+        .query::<(&mut Position, &Velocity)>()
+        .for_each_par_adaptive(pool, move |_, (position, velocity)| {
+            spin(position, velocity, iterations)
+        });
+}
+
+fn recs_position_sum(world: &mut World) -> f64 {
+    let mut sum = 0.0;
+    world
+        .view(0)
+        .query::<&Position>()
+        .for_each(|_, position| sum += f64::from(position.x));
+    sum
+}
+
+fn spin_pool() -> rayon::ThreadPool {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(PARALLEL_THREADS - 1)
+        .build()
+        .unwrap()
+}
+
+/// Both sides compute the same values: one frame each, compared by sum.
+fn check_spin(recs: &mut World, pool: &rayon::ThreadPool, flecs: &mut FlecsWorld) {
+    recs_spin_frame(recs, pool, 5);
+    let expected = recs_position_sum(recs);
+    let actual = flecs.run_spin(5);
+    assert!(
+        (expected - actual).abs() <= 1e-9 * expected.abs().max(1.0),
+        "recs {expected} vs flecs {actual}"
+    );
+}
+
+#[divan::bench_group(sample_size = 1, sample_count = 20)]
+mod drifting_work_per_row {
+    use super::*;
+
+    const ROWS: usize = 2048;
+
+    #[divan::bench(name = "recs_adaptive")]
+    fn recs_adaptive(bencher: divan::Bencher) {
+        let pool = spin_pool();
+        let (mut world, _) = recs_world_with_positions_velocities(ROWS);
+        let (mut flecs, _) = FlecsWorld::with_positions_velocities(ROWS);
+        flecs.enable_spin(PARALLEL_THREADS);
+        check_spin(&mut world, &pool, &mut flecs);
+        bencher.bench_local(|| {
+            for frame in 0..DRIFT_PERIOD {
+                recs_spin_frame(&mut world, &pool, drift_iterations(frame));
+            }
+        });
+    }
+
+    #[divan::bench(name = "flecs")]
+    fn flecs(bencher: divan::Bencher) {
+        let (mut world, _) = FlecsWorld::with_positions_velocities(ROWS);
+        world.enable_spin(PARALLEL_THREADS);
+        bencher.bench_local(|| {
+            for frame in 0..DRIFT_PERIOD {
+                divan::black_box(world.run_spin(drift_iterations(frame)));
+            }
+        });
+    }
+}
+
+#[divan::bench_group(sample_size = 1, sample_count = 20)]
+mod drifting_row_count {
+    use super::*;
+
+    #[divan::bench(name = "recs_adaptive")]
+    fn recs_adaptive(bencher: divan::Bencher) {
+        let pool = spin_pool();
+        let (mut world, mut entities) = recs_world_with_positions_velocities(drift_rows(0));
+        bencher.bench_local(|| {
+            for frame in 0..DRIFT_PERIOD {
+                let target = drift_rows(frame);
+                let mut view = world.view(0);
+                if target > entities.len() {
+                    let extra = target - entities.len();
+                    entities.extend(view.spawn_many(extra, |i| {
+                        (
+                            Position {
+                                x: i as f32,
+                                y: 0.0,
+                            },
+                            Velocity { x: 1.0, y: 2.0 },
+                        )
+                    }));
+                }
+                while entities.len() > target {
+                    view.despawn(entities.pop().unwrap());
+                }
+                recs_spin_frame(&mut world, &pool, DRIFT_HEAVY);
+            }
+        });
+    }
+
+    #[divan::bench(name = "flecs")]
+    fn flecs(bencher: divan::Bencher) {
+        let (mut world, mut entities) = FlecsWorld::with_positions_velocities(drift_rows(0));
+        world.enable_spin(PARALLEL_THREADS);
+        let mut spawned = Vec::new();
+        bencher.bench_local(|| {
+            for frame in 0..DRIFT_PERIOD {
+                let target = drift_rows(frame);
+                if target > entities.len() {
+                    spawned.clear();
+                    spawned.resize(target - entities.len(), 0);
+                    world.spawn_bulk_tracked(&mut spawned);
+                    entities.extend_from_slice(&spawned);
+                }
+                if entities.len() > target {
+                    world.delete_entities(&entities[target..]);
+                    entities.truncate(target);
+                }
+                divan::black_box(world.run_spin(DRIFT_HEAVY));
+            }
+        });
+    }
+}
+
 /// One frame: move 1% of the trees' level-1 subtrees across depths, then
 /// propagate.
 #[divan::bench_group]
@@ -811,7 +970,7 @@ fn comparison_table(output: &str) -> Option<String> {
         let components: Vec<&str> = row.path.split('/').collect();
         let Some(implementation_index) = components
             .iter()
-            .position(|part| matches!(*part, "recs" | "flecs" | "recs_rayon"))
+            .position(|part| matches!(*part, "recs" | "flecs" | "recs_rayon" | "recs_adaptive"))
         else {
             continue;
         };

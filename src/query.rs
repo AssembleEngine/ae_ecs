@@ -5,12 +5,15 @@ use std::collections::HashMap;
 use std::fmt;
 use std::marker::PhantomData;
 use std::ptr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
 use crate::column::ColumnView;
 use crate::component::{Component, ComponentId, ComponentRegistry, Signature};
 use crate::deferred::Deferred;
 use crate::entity::Entity;
+use crate::par::{Arm, BanditKey, ParOptions, Schedule, SiteRef};
 use crate::store::{Archetype, ArchetypeId, Store, StoreId};
 
 /// Describes the component access shape of a query.
@@ -768,11 +771,145 @@ impl<'w, Q: QueryData> Query<'w, Q> {
     /// smaller than the total thread count you want.  Threads claim tasks
     /// from a shared counter, so a pool thread that wakes late just does
     /// less.  Tasks never split a page, and an archetype too small to be
-    /// worth splitting runs entirely on the caller.  Existing component
+    /// worth splitting runs entirely on the caller.  For a schedule that
+    /// learns whether, how and how wide to split, see
+    /// [`each_par_adaptive`](Self::each_par_adaptive).  Existing component
     /// mutation is immediate; structural operations are collected into per-task
     /// [`Deferred`] buffers and returned to the caller.  Call
     /// [`crate::World::apply`] after the query borrow ends to merge them.
+    #[track_caller]
     pub fn each_par<F>(self, pool: &rayon::ThreadPool, f: F) -> Deferred
+    where
+        F: for<'a> Fn(Entity, Q::Item<'a>, &mut Deferred) + Sync,
+        for<'a> Q::Item<'a>: Send,
+    {
+        self.each_par_with(pool, ParOptions::default(), f)
+    }
+
+    /// [`each_par`](Self::each_par) with an explicit [`Schedule`], task size
+    /// limit and [`ParTuner`](crate::ParTuner). The adaptive schedule learns per call site:
+    /// the location of the `each_par_with` (or `each_par`) call in your code. The result does not depend on the schedule:
+    /// commands are ordered by entity, not by which thread queued them.
+    #[track_caller]
+    pub fn each_par_with<F>(
+        self,
+        pool: &rayon::ThreadPool,
+        options: ParOptions<'_>,
+        f: F,
+    ) -> Deferred
+    where
+        F: for<'a> Fn(Entity, Q::Item<'a>, &mut Deferred) + Sync,
+        for<'a> Q::Item<'a>: Send,
+    {
+        let max_task_bytes = options.resolved_max_task_bytes();
+        match options.schedule {
+            Schedule::Serial => {
+                let mut query = self;
+                query.each_ref(&f)
+            }
+            Schedule::Static { min_task_bytes } => {
+                let width = Self::par_workers(pool);
+                self.each_par_static(pool, width, min_task_bytes, max_task_bytes, &f)
+            }
+            Schedule::Probe { margin } => {
+                let site = options
+                    .resolved_tuner()
+                    .site(std::panic::Location::caller());
+                let width = Self::par_workers(pool);
+                self.each_par_probe(pool, width, margin, max_task_bytes, site, &f)
+            }
+            Schedule::Bandit { horizon } => {
+                // Nothing to choose when the rows cannot be split: every
+                // archetype fits in one granule and there is only one.
+                let mut rows = 0;
+                let mut tasks = 0;
+                for id in self.archetypes.iter() {
+                    let archetype = self.store.archetype(*id);
+                    let len = archetype.len();
+                    let page = archetype.row_page_size();
+                    rows += len;
+                    tasks += len.div_ceil(if page > 0 { page } else { 64 });
+                }
+                let workers = Self::par_workers(pool);
+                if tasks <= 1 || workers < 2 {
+                    let mut query = self;
+                    return query.each_ref(&f);
+                }
+                let location = std::panic::Location::caller();
+                let tuner = options.resolved_tuner();
+                let key = BanditKey::new(location, rows, workers);
+                // More workers than granules would leave some idle.
+                let limit = workers.min(tasks);
+                let (slot, choice) = tuner.choose_arm(key, horizon, workers, limit);
+                let started = Instant::now();
+                let deferred = match choice.arm {
+                    Arm::Serial => {
+                        let mut query = self;
+                        query.each_ref(&f)
+                    }
+                    Arm::Split => self.each_par_static(pool, choice.width, 0, max_task_bytes, &f),
+                    Arm::Probe => {
+                        let site = tuner.site(location);
+                        self.each_par_probe(pool, choice.width, 0, max_task_bytes, site, &f)
+                    }
+                };
+                let elapsed = started.elapsed().as_nanos() as f64;
+                tuner.record_arm(slot, choice, elapsed / rows as f64);
+                deferred
+            }
+        }
+    }
+
+    /// Like [`each_par`](Self::each_par), but learns how to run this loop.
+    ///
+    /// A bandit ([`Schedule::ADAPTIVE`](crate::Schedule::ADAPTIVE)) keeps
+    /// trying three strategies and keeps choosing the fastest for this call
+    /// site, size of query and pool: run on the caller, split
+    /// up front, or probe on the caller and then share the rest in chunks
+    /// sized by the measured time per row. Splitting strategies also learn
+    /// how many threads to use, trying one more and one fewer than the best
+    /// so far. It pays off for callbacks that do real work per row; for a
+    /// trivial callback on a busy pool, `each_par` is cheaper. What it learns
+    /// lives in [`ParTuner::global`](crate::ParTuner::global); use
+    /// [`each_par_with`](Self::each_par_with) for another tuner.
+    #[track_caller]
+    pub fn each_par_adaptive<F>(self, pool: &rayon::ThreadPool, f: F) -> Deferred
+    where
+        F: for<'a> Fn(Entity, Q::Item<'a>, &mut Deferred) + Sync,
+        for<'a> Q::Item<'a>: Send,
+    {
+        self.each_par_with(pool, ParOptions::adaptive(), f)
+    }
+
+    /// [`for_each_par`](Self::for_each_par) with the learned schedule of
+    /// [`each_par_adaptive`](Self::each_par_adaptive).
+    #[track_caller]
+    pub fn for_each_par_adaptive<F>(self, pool: &rayon::ThreadPool, f: F)
+    where
+        F: for<'a> Fn(Entity, Q::Item<'a>) + Sync,
+        for<'a> Q::Item<'a>: Send,
+    {
+        let deferred = self.each_par_adaptive(pool, |entity, item, _| f(entity, item));
+        debug_assert!(deferred.is_empty());
+    }
+
+    /// Workers taking part: the pool's threads plus the caller. A caller
+    /// already inside this pool is one of its threads and is not counted
+    /// twice.
+    fn par_workers(pool: &rayon::ThreadPool) -> usize {
+        pool.current_num_threads() + usize::from(pool.current_thread_index().is_none())
+    }
+
+    /// Split up front into tasks and run them on `width` workers, the
+    /// caller included.
+    fn each_par_static<F>(
+        self,
+        pool: &rayon::ThreadPool,
+        width: usize,
+        min_task_bytes: usize,
+        max_task_bytes: usize,
+        f: &F,
+    ) -> Deferred
     where
         F: for<'a> Fn(Entity, Q::Item<'a>, &mut Deferred) + Sync,
         for<'a> Q::Item<'a>: Send,
@@ -784,11 +921,7 @@ impl<'w, Q: QueryData> Query<'w, Q> {
             end: usize,
         }
 
-        // Like Flecs stage 0, the calling thread is a worker too, so a pool of
-        // N threads gives N + 1 workers. A caller already inside this pool
-        // is one of its N threads and is not counted twice.
-        let workers =
-            pool.current_num_threads() + usize::from(pool.current_thread_index().is_none());
+        let workers = width.max(1);
         let mut tasks = Vec::new();
         for archetype_id in self.archetypes.iter() {
             let archetype = &self.store.archetypes[archetype_id.0 as usize];
@@ -801,6 +934,8 @@ impl<'w, Q: QueryData> Query<'w, Q> {
                 archetype.row_page_size(),
                 archetype.row_bytes_for(&self.ids),
                 workers,
+                min_task_bytes,
+                max_task_bytes,
             );
             let mut start = 0;
             while start < len {
@@ -815,19 +950,18 @@ impl<'w, Q: QueryData> Query<'w, Q> {
         }
 
         let store: &Store = self.store;
-        let f = &f;
         let tasks = &tasks;
         // Every participant claims the next task from a shared counter until
         // none are left. The calling thread joins in at once, as Flecs stage 0
         // does, and a pool thread that wakes late simply claims fewer tasks
         // instead of holding up a fixed share.
-        let next_task = std::sync::atomic::AtomicUsize::new(0);
+        let next_task = AtomicUsize::new(0);
         let next_task = &next_task;
         let run_worker = move || {
             let mut deferred = Deferred::for_query(store);
             let mut f = f;
             loop {
-                let index = next_task.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let index = next_task.fetch_add(1, Ordering::Relaxed);
                 let Some(task) = tasks.get(index) else {
                     break;
                 };
@@ -868,18 +1002,152 @@ impl<'w, Q: QueryData> Query<'w, Q> {
                 *first = Some(run_worker());
             });
         }
+        merge_workers(store, per_worker)
+    }
 
-        let mut merged = Deferred::for_query(store);
-        for deferred in per_worker.into_iter().flatten() {
-            merged.merge_task(deferred);
+    /// The caller starts alone, claiming chunks that double in size from
+    /// [`PROBE_BYTES`] and timing them. Once it has timed at least
+    /// [`MIN_SAMPLE`], it predicts how long the unclaimed rows would take at
+    /// its own pace and asks the call site's entry in the [`ParTuner`](crate::ParTuner)
+    /// whether spreading them over the pool is worth its learned overhead. If so, it wakes helpers and
+    /// every worker claims guided chunks (a share of what is left, but at
+    /// least [`MIN_CHUNK_TIME`] of work at the measured pace) from the same
+    /// cursor. The parallel part is timed and teaches the tuner.
+    fn each_par_probe<F>(
+        self,
+        pool: &rayon::ThreadPool,
+        width: usize,
+        margin: u32,
+        max_task_bytes: usize,
+        mut site: SiteRef<'_>,
+        f: &F,
+    ) -> Deferred
+    where
+        F: for<'a> Fn(Entity, Q::Item<'a>, &mut Deferred) + Sync,
+        for<'a> Q::Item<'a>: Send,
+    {
+        let mut segments = Vec::with_capacity(self.archetypes.len());
+        let mut total = 0;
+        for archetype_id in self.archetypes.iter() {
+            let archetype = &self.store.archetypes[archetype_id.0 as usize];
+            let len = archetype.len();
+            if len == 0 {
+                continue;
+            }
+            let page = archetype.row_page_size();
+            segments.push(Segment {
+                archetype: archetype_id.0 as usize,
+                base: total,
+                len,
+                granule: if page > 0 { page } else { 64 },
+                row_bytes: archetype.row_bytes_for(&self.ids).max(1),
+            });
+            total += len;
         }
-        merged.finish_query(store);
-        merged
+        let cursor = RowCursor {
+            next: AtomicUsize::new(0),
+            segments: &segments,
+            total,
+        };
+
+        let store: &Store = self.store;
+        let cursor = &cursor;
+        // SAFETY (for every call): claims are disjoint row ranges of one
+        // archetype, each handed to exactly one worker.
+        let run = move |claim: Claim, deferred: &mut Deferred, f: &mut &F| {
+            let archetype = &store.archetypes[cursor.segments[claim.segment].archetype];
+            let fields = Q::resolve(archetype);
+            let entity_fields = archetype.entities().view();
+            unsafe {
+                each_row_in::<Q, _>(&fields, &entity_fields, claim.start, claim.end, deferred, f);
+            }
+        };
+        let max_rows = move |s: &Segment| (max_task_bytes / s.row_bytes).max(1);
+
+        let workers = width.max(1);
+        let mut caller = Deferred::for_query(store);
+        let mut caller_f = f;
+        let started = Instant::now();
+        let mut chunk_bytes = PROBE_BYTES.min(max_task_bytes);
+        let mut rows_done = 0usize;
+        let mut ns_per_row = 0.0;
+        let mut escalate = false;
+        while let Some(claim) = cursor.claim(|s| chunk_bytes / s.row_bytes) {
+            rows_done += claim.end - claim.start;
+            run(claim, &mut caller, &mut caller_f);
+            chunk_bytes = (chunk_bytes * 2).min(max_task_bytes);
+            if workers < 2 {
+                continue;
+            }
+            let remaining = cursor.remaining();
+            if remaining == 0 {
+                break;
+            }
+            let elapsed = started.elapsed();
+            if elapsed >= MIN_SAMPLE {
+                ns_per_row = elapsed.as_nanos() as f64 / rows_done as f64;
+                let predicted = remaining as f64 * ns_per_row;
+                let saving = predicted * (1.0 - 1.0 / workers as f64);
+                if site.should_escalate(saving, margin) {
+                    escalate = true;
+                    break;
+                }
+            }
+        }
+
+        let remaining = cursor.remaining();
+        let min_rows = ((MIN_CHUNK_TIME.as_nanos() as f64 / ns_per_row).ceil() as usize).max(1);
+        let helpers = if escalate {
+            (workers - 1).min(remaining.div_ceil(min_rows).saturating_sub(1))
+        } else {
+            0
+        };
+        if helpers == 0 {
+            // Too little left to share: finish here, untimed.
+            while let Some(claim) = cursor.claim(max_rows) {
+                run(claim, &mut caller, &mut caller_f);
+            }
+            site.record(None);
+            caller.finish_query(store);
+            return caller;
+        }
+        let participants = helpers + 1;
+        let guided = move |s: &Segment| {
+            (cursor.remaining() / (2 * participants))
+                .max(min_rows)
+                .min(max_rows(s))
+        };
+        let parallel_start = Instant::now();
+        let mut per_worker: Vec<Option<Deferred>> = (0..helpers).map(|_| None).collect();
+        pool.in_place_scope(|scope| {
+            for slot in per_worker.iter_mut() {
+                scope.spawn(move |_| {
+                    let mut deferred = Deferred::for_query(store);
+                    let mut f = f;
+                    while let Some(claim) = cursor.claim(guided) {
+                        run(claim, &mut deferred, &mut f);
+                    }
+                    deferred.finish_query(store);
+                    *slot = Some(deferred);
+                });
+            }
+            while let Some(claim) = cursor.claim(guided) {
+                run(claim, &mut caller, &mut caller_f);
+            }
+        });
+        let parallel = parallel_start.elapsed().as_nanos() as f64;
+        let ideal = remaining as f64 * ns_per_row / participants as f64;
+        site.record(Some(parallel - ideal));
+
+        caller.finish_query(store);
+        per_worker.push(Some(caller));
+        merge_workers(store, per_worker)
     }
 
     /// Iterate matching rows on a caller-owned Rayon pool, like
     /// [`each_par`](Self::each_par), modifying existing component values in
     /// place with no deferred buffer.
+    #[track_caller]
     pub fn for_each_par<F>(self, pool: &rayon::ThreadPool, f: F)
     where
         F: for<'a> Fn(Entity, Q::Item<'a>) + Sync,
@@ -938,29 +1206,118 @@ unsafe fn each_row_in<'a, Q, F>(
     }
 }
 
-/// Smallest `each_par` task, in bytes of the columns the query reads. An
-/// archetype smaller than this runs as one task on the calling thread, since
-/// waking pool threads costs more than iterating that much data.
-const MIN_TASK_BYTES: usize = 64 * 1024;
+/// First chunk of the adaptive schedule, in bytes of the columns the query
+/// reads. Small, so a cheap query that turns out to be tiny is never split.
+const PROBE_BYTES: usize = 4 * 1024;
 
-/// Largest `each_par` task, in bytes of the columns the query reads: half of a
-/// 512 KiB L2, so a task's rows stay in the core's L2 while its callback runs,
-/// and huge archetypes still split into enough tasks to balance.
-const MAX_TASK_BYTES: usize = 256 * 1024;
+/// The adaptive schedule decides only after timing at least this much work:
+/// shorter samples are mostly clock and cache-miss noise.
+const MIN_SAMPLE: Duration = Duration::from_micros(1);
 
-/// Rows per `each_par` task for an archetype of `len` rows, each `row_bytes`
-/// wide across the columns the query reads.
+/// Smallest guided chunk once helpers are awake, in time at the caller's
+/// measured pace: enough that claiming a chunk and resolving its columns
+/// stays cheap next to the rows, small enough that heavy callbacks on few
+/// rows still split.
+const MIN_CHUNK_TIME: Duration = Duration::from_micros(2);
+
+struct Segment {
+    archetype: usize,
+    /// First row of this archetype in the cursor's row space.
+    base: usize,
+    len: usize,
+    /// Claims start and end on multiples of this many rows (or at the end),
+    /// so no two threads share a page.
+    granule: usize,
+    row_bytes: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Claim {
+    segment: usize,
+    start: usize,
+    end: usize,
+}
+
+/// Rows of all matched archetypes laid end to end, claimed front to back.
+struct RowCursor<'s> {
+    next: AtomicUsize,
+    segments: &'s [Segment],
+    total: usize,
+}
+
+impl RowCursor<'_> {
+    /// Claim `rows(segment)` rows from the archetype under the cursor,
+    /// rounded up to its granule and cut at its end.
+    fn claim(&self, rows: impl Fn(&Segment) -> usize) -> Option<Claim> {
+        let mut current = self.next.load(Ordering::Relaxed);
+        loop {
+            if current >= self.total {
+                return None;
+            }
+            let segment = self.segments.partition_point(|s| s.base + s.len <= current);
+            let s = &self.segments[segment];
+            let start = current - s.base;
+            let rows = rows(s)
+                .max(1)
+                .next_multiple_of(s.granule)
+                .min(s.len - start);
+            match self.next.compare_exchange_weak(
+                current,
+                current + rows,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    return Some(Claim {
+                        segment,
+                        start,
+                        end: start + rows,
+                    })
+                }
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    fn remaining(&self) -> usize {
+        self.total.saturating_sub(self.next.load(Ordering::Relaxed))
+    }
+}
+
+fn merge_workers(store: &Store, per_worker: Vec<Option<Deferred>>) -> Deferred {
+    let mut merged = Deferred::for_query(store);
+    for deferred in per_worker.into_iter().flatten() {
+        merged.merge_task(deferred);
+    }
+    merged.finish_query(store);
+    merged
+}
+
+/// Rows per static `each_par` task for an archetype of `len` rows, each
+/// `row_bytes` wide across the columns the query reads.
 ///
 /// Task boundaries never split a page: with paged columns a task is a whole
 /// number of the archetype's largest page, so no two threads share a page.
 /// Vector-only archetypes use multiples of 64 rows. Within
-/// [`MIN_TASK_BYTES`]..[`MAX_TASK_BYTES`] the archetype is cut into about four
-/// tasks per worker. A page larger than the maximum is still one task.
-fn parallel_task_rows(len: usize, page_size: usize, row_bytes: usize, workers: usize) -> usize {
+/// `min_bytes..max_bytes` the archetype is cut into about four tasks per
+/// worker; an archetype smaller than `min_bytes` is one task, since waking
+/// pool threads costs more than iterating that much data. A page larger than
+/// the maximum is still one task.
+fn parallel_task_rows(
+    len: usize,
+    page_size: usize,
+    row_bytes: usize,
+    workers: usize,
+    min_bytes: usize,
+    max_bytes: usize,
+) -> usize {
     let granule = if page_size > 0 { page_size } else { 64 };
     let row_bytes = row_bytes.max(1);
-    let min_rows = MIN_TASK_BYTES.div_ceil(row_bytes).next_multiple_of(granule);
-    let max_rows = (MAX_TASK_BYTES / row_bytes / granule * granule).max(min_rows);
+    let min_rows = min_bytes
+        .div_ceil(row_bytes)
+        .max(1)
+        .next_multiple_of(granule);
+    let max_rows = (max_bytes / row_bytes / granule * granule).max(min_rows);
     (len / (workers * 4))
         .clamp(min_rows, max_rows)
         .next_multiple_of(granule)
@@ -968,7 +1325,21 @@ fn parallel_task_rows(len: usize, page_size: usize, row_bytes: usize, workers: u
 
 #[cfg(test)]
 mod tests {
-    use super::{parallel_task_rows, MAX_TASK_BYTES, MIN_TASK_BYTES};
+    use super::parallel_task_rows as rows_for;
+
+    const MIN_TASK_BYTES: usize = 64 * 1024;
+    const MAX_TASK_BYTES: usize = 256 * 1024;
+
+    fn parallel_task_rows(len: usize, page: usize, row_bytes: usize, workers: usize) -> usize {
+        rows_for(
+            len,
+            page,
+            row_bytes,
+            workers,
+            MIN_TASK_BYTES,
+            MAX_TASK_BYTES,
+        )
+    }
 
     #[test]
     fn parallel_tasks_cover_whole_pages() {

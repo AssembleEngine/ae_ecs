@@ -26,6 +26,9 @@ extern "C" {
     fn fb_enable_parallel(world: *mut BenchWorld, threads: i32) -> bool;
     fn fb_run_parallel(world: *mut BenchWorld) -> f64;
 
+    fn fb_enable_spin(world: *mut BenchWorld, threads: i32) -> bool;
+    fn fb_run_spin(world: *mut BenchWorld, iterations: u32) -> f64;
+
     fn fb_hier_build(
         world: *mut BenchWorld,
         roots: i32,
@@ -122,6 +125,22 @@ impl FlecsWorld {
     /// velocity.x` across all workers.
     pub fn run_parallel(&mut self) -> f64 {
         unsafe { fb_run_parallel(self.ptr) }
+    }
+
+    /// Registers a multi-threaded system that runs `iterations` rounds of
+    /// `x = sqrt(fma(x, 1.000001, velocity.x)) + 0.5` on every
+    /// `position.x`, and starts `threads` Flecs worker threads. Call once per
+    /// world, instead of [`Self::enable_parallel`].
+    pub fn enable_spin(&mut self, threads: usize) {
+        let threads = i32::try_from(threads).expect("thread count fits in i32");
+        let ok = unsafe { fb_enable_spin(self.ptr, threads) };
+        assert!(ok, "failed to enable Flecs spin system");
+    }
+
+    /// Runs one `ecs_progress` frame of the spin system at `iterations` per
+    /// row and returns the sum of the new `position.x` values.
+    pub fn run_spin(&mut self, iterations: u32) -> f64 {
+        unsafe { fb_run_spin(self.ptr, iterations) }
     }
 }
 

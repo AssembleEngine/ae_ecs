@@ -27,7 +27,7 @@ The workspace contains the `recs` library and the `recs-macros` proc-macro crate
 | Streaming | Raw page-split `Segment`s of plain-data columns; `ensure_capacity` / `reserve` / `commit` writes rows with external entity ids |
 | Clear / compact | `clear` drops values and keeps archetypes and capacity; `compact` shrinks columns and returns memory to the shared allocator |
 | Deferred mutation | Add/remove/despawn/spawn collected from queries and applied to the originating store after the query section |
-| Parallel queries | `Query::each_par` partitions rows into Rayon tasks on a caller-owned pool |
+| Parallel queries | `Query::each_par` partitions rows into Rayon tasks on a caller-owned pool; `each_par_adaptive` learns per loop whether, how and how wide to split |
 | Deterministic spawns | Deferred commands use `(seed entity, row position, per-row sequence)` ordering |
 | Hierarchies | Per-store parent/child forest beside the archetypes (parenting never moves an entity); cascade despawn; parent-first `propagate` / `propagate_par` |
 
@@ -141,6 +141,43 @@ view
 
 Build the pool once and reuse it; the lifetime and size of the thread pool are
 entirely under the caller's control.
+
+`each_par` splits each archetype up front into page-aligned tasks of 64–256
+KiB of the columns the query reads, and runs an archetype smaller than that on
+the caller. That is cheap and right for light callbacks, but it sizes work in
+bytes, not time: 1000 rows of a callback doing 250 ns of math per row stay on
+one thread.
+
+`each_par_adaptive` (and `for_each_par_adaptive`, on queries and views) learns
+instead. For every loop, meaning the call site, the size of the query (by
+power of two) and the pool size, a discounted-UCB bandit picks
+one of three strategies each call and scores it by nanoseconds per row:
+
+* **serial**: everything on the caller;
+* **split**: tasks cut up front, all helpers woken at once;
+* **probe**: the caller times a first chunk, then shares the rest in chunks
+  sized by the measured time per row.
+
+Split and probe also learn their width: each starts as wide as the pool (and
+the number of page-sized chunks) allows, then tries one thread more and one
+fewer than the best so far, so the width settles where the loop and the
+machine want it. Old results fade over about 512 calls, so it follows load and
+power-state changes. Queries that cannot be split skip the bandit.
+
+It pays off for callbacks that do real work per row (2–3.6× faster than
+`each_par` on 1000–4000 heavy rows in `benches/par.rs`). On a trivial callback
+with a pool that is already awake, its bookkeeping and exploration cost about
+10% against `each_par`. `Query::each_par_with` takes a `ParOptions` with any
+`Schedule` (`STATIC`, `ADAPTIVE`, `Probe`, `Serial`), a `ParTuner` of your
+own, and `max_task_bytes`, the largest task in bytes of the columns read
+(256 KiB by default; results were flat from 32 KiB to 1 MiB, so it is not
+detected per machine).
+
+Learning is per call site, through `#[track_caller]`, not per closure: without
+`F: 'static` there is no `TypeId` to tell closures apart, so a closure is
+identified by where it is passed in. A helper function that wraps
+`each_par_adaptive` should be `#[track_caller]` too, or all its callers share
+one bandit.
 
 ### Applying commands from multiple queries
 
@@ -297,6 +334,7 @@ cargo bench --bench ecs -- spawn_individual   # filter by benchmark name
 cargo bench --bench ecs -- --rows             # detailed per-implementation rows
 cargo bench --bench ecs -- --tree             # Divan's native tree output
 cargo bench --bench ecs -- --test             # run each benchmark once
+cargo bench --bench par                       # recs parallel schedules only
 ```
 
 The Divan benchmark wrapper prints a comparison table with one row per
@@ -325,11 +363,25 @@ Scenarios:
 | `hierarchy_propagate_parent` | Same, Flecs with the non-fragmenting `Parent` component, iterated per `ParentDepth` group with a parent lookup per row |
 | `hierarchy_propagate_parallel` | Same forest, `propagate_par` with 4 threads; recs only |
 | `hierarchy_reparent_propagate` | Per frame, move the first level-1 subtree of every 100th tree between depth 1 and depth 3, then propagate. Flecs `Parent` storage |
+| `drifting_work_per_row` | One 512-frame cycle of a heavy `(&mut Position, &Velocity)` loop on 4 threads over 2048 rows, per-row work drifting from 1 to 128 iterations of float math: `for_each_par_adaptive` vs. a `multi_threaded` Flecs system |
+| `drifting_row_count` | Same loop at 32 iterations per row while the row count drifts from 256 to 8192 and back through spawns and despawns between frames |
 
-Sizes are `1k`, `10k`, and `100k` entities.  In the parallel scenario each
+Sizes are `1k`, `10k`, and `100k` entities, except for the `drifting_*`
+cycles, which set their own.  In the parallel scenario each
 Flecs sample is one pipeline frame on worker threads started with
 `ecs_set_threads`, including the sync point; the recs sample likewise includes
 applying the (empty) deferred buffer.
+
+`benches/par.rs` compares recs' own parallel schedules (serial, static,
+probe and adaptive) from 256 to 262k rows, with a light and a heavy callback,
+on a pool that is still awake (`hot_*`) and on one that has gone to sleep
+after a 1 ms pause before every sample (`cold_*`).
+`drifting` times whole 512-frame cycles of a heavy loop whose work changes
+slowly: per-row cost from about 2 to 300 ns over 2048 rows (`work_per_row`),
+or 256 to 8192 rows with a fixed heavy callback (`row_count`). On a 4-thread
+pool `each_par_adaptive` ran them in 78 ms and 75 ms, against 269 ms and
+131 ms for `each_par` (2048 rows are below its 64 KiB split threshold, so it
+never splits them) and 268 ms and 229 ms serially.
 
 Benchmarks build with `codegen-units = 1` (`[profile.bench]` in `Cargo.toml`).
 With the default 16 units, an unrelated change can stop the per-row callback

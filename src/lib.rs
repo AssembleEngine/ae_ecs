@@ -12,6 +12,8 @@
 //! * World-level queries created and deleted from any thread.
 //! * Immediate component mutation but deferred structural mutation, with
 //!   deterministic, seed-ordered spawning from parallel queries.
+//! * Parallel queries on a caller-owned Rayon pool, statically split or with a
+//!   per-loop bandit that learns whether, how and how wide to split.
 //! * Per-store parent/child hierarchies that never move entities between
 //!   archetypes, with cascade despawn and parent-first propagation.
 //! * Raw segments of plain-data columns for streaming between worlds, and a
@@ -26,6 +28,7 @@ mod deferred;
 mod entity;
 mod hierarchy;
 mod memory;
+mod par;
 mod query;
 mod store;
 mod stream;
@@ -41,6 +44,7 @@ pub use deferred::{Deferred, OrderKey, PreEntity};
 pub use entity::{Entity, Location};
 pub use hierarchy::Children;
 pub use memory::{MemoryBlock, MemoryStats, ReservedBlock};
+pub use par::{Arm, ParOptions, ParTuner, Schedule};
 pub use query::{
     ArchetypeMatch, Query, QueryData, QueryDesc, QueryHandle, QueryId, QueryRepository,
     ReadOnlyQueryData,

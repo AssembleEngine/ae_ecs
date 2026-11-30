@@ -2,6 +2,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -50,6 +51,8 @@ typedef struct BenchWorld {
     ecs_query_t *q_cascade;
     ecs_query_t *q_roots;
     ecs_query_t *q_parent;
+    ecs_entity_t spin_system;
+    uint32_t spin_iterations;
 } BenchWorld;
 
 BenchWorld *fb_world_new(void) {
@@ -268,6 +271,71 @@ bool fb_enable_parallel(BenchWorld *bw, int32_t threads) {
 /* Runs one frame of the pipeline (the parallel system on all workers, then
  * the sync point) and returns the combined sum. */
 double fb_run_parallel(BenchWorld *bw) {
+    for (int32_t i = 0; i < bw->threads; i++) {
+        bw->stage_sums[i].value = 0.0;
+    }
+    ecs_progress(bw->world, 0);
+    double sum = 0.0;
+    for (int32_t i = 0; i < bw->threads; i++) {
+        sum += bw->stage_sums[i].value;
+    }
+    return sum;
+}
+
+/* Per row: `iterations` rounds of dependent float math on position.x, the
+ * same as the recs `drifting` callback (fmaf matches Rust's f32::mul_add). */
+static void fb_spin_system(ecs_iter_t *it) {
+    BenchWorld *bw = (BenchWorld *)it->ctx;
+    Position *positions = ecs_field(it, Position, 0);
+    const Velocity *velocities = ecs_field(it, Velocity, 1);
+    uint32_t iterations = bw->spin_iterations;
+    double sum = 0.0;
+    for (int32_t i = 0; i < it->count; i++) {
+        float x = positions[i].x;
+        for (uint32_t k = 0; k < iterations; k++) {
+            x = sqrtf(fmaf(x, 1.000001f, velocities[i].x)) + 0.5f;
+        }
+        positions[i].x = x;
+        sum += (double)x;
+    }
+    bw->stage_sums[ecs_stage_get_id(it->world)].value += sum;
+}
+
+/* Registers a multi-threaded system running `fb_spin_system` over
+ * (Position, Velocity) and starts `threads` Flecs worker threads. */
+bool fb_enable_spin(BenchWorld *bw, int32_t threads) {
+    if (bw->spin_system || bw->parallel_system || threads <= 0) {
+        return false;
+    }
+    bw->stage_sums = (PaddedSum *)calloc((size_t)threads, sizeof(PaddedSum));
+    if (!bw->stage_sums) {
+        return false;
+    }
+    ecs_system_desc_t desc = {0};
+    desc.entity = ecs_entity(bw->world, { .name = "Spin" });
+    desc.phase = EcsOnUpdate;
+    desc.query.terms[0].id = bw->position;
+    desc.query.terms[1].id = bw->velocity;
+    desc.query.terms[0].inout = EcsInOut;
+    desc.query.terms[1].inout = EcsIn;
+    desc.callback = fb_spin_system;
+    desc.ctx = bw;
+    desc.multi_threaded = true;
+    bw->spin_system = ecs_system_init(bw->world, &desc);
+    if (!bw->spin_system) {
+        free(bw->stage_sums);
+        bw->stage_sums = NULL;
+        return false;
+    }
+    bw->threads = threads;
+    ecs_set_threads(bw->world, threads);
+    return true;
+}
+
+/* One frame of the spin system at `iterations` per row; returns the sum of
+ * the new position.x values. */
+double fb_run_spin(BenchWorld *bw, uint32_t iterations) {
+    bw->spin_iterations = iterations;
     for (int32_t i = 0; i < bw->threads; i++) {
         bw->stage_sums[i].value = 0.0;
     }

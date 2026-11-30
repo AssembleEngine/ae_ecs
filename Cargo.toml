@@ -20,5 +20,10 @@ flecs-bench = { path = "bench-support/flecs" }
 name = "ecs"
 harness = false
 
+[[bench]]
+name = "par"
+harness = false
+
 [profile.bench]
 codegen-units = 1
+

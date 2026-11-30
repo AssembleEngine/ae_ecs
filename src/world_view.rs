@@ -475,6 +475,25 @@ impl<'w> WorldView<'w> {
         }
     }
 
+    /// [`each_par`](Self::each_par) with the learned schedule of
+    /// [`Query::each_par_adaptive`].
+    #[track_caller]
+    pub fn each_par_adaptive<Q, F>(
+        &mut self,
+        query: &QueryHandle<Q>,
+        pool: &rayon::ThreadPool,
+        f: F,
+    ) where
+        Q: QueryData,
+        F: for<'a> Fn(Entity, Q::Item<'a>, &mut Deferred) + Sync,
+        for<'a> Q::Item<'a>: Send,
+    {
+        let deferred = self.query_with(query).each_par_adaptive(pool, f);
+        if !deferred.is_empty() {
+            self.apply(deferred);
+        }
+    }
+
     /// Run a world-level query on this thread, modifying existing component
     /// values in place. Use [`each`](Self::each) to also queue structural
     /// changes.
@@ -496,6 +515,22 @@ impl<'w> WorldView<'w> {
         for<'a> Q::Item<'a>: Send,
     {
         self.query_with(query).for_each_par(pool, f);
+    }
+
+    /// [`for_each_par`](Self::for_each_par) with the learned schedule of
+    /// [`Query::each_par_adaptive`].
+    #[track_caller]
+    pub fn for_each_par_adaptive<Q, F>(
+        &mut self,
+        query: &QueryHandle<Q>,
+        pool: &rayon::ThreadPool,
+        f: F,
+    ) where
+        Q: QueryData,
+        F: for<'a> Fn(Entity, Q::Item<'a>) + Sync,
+        for<'a> Q::Item<'a>: Send,
+    {
+        self.query_with(query).for_each_par_adaptive(pool, f);
     }
 
     /// Archetypes a world-level query matches in this store, with the subset
