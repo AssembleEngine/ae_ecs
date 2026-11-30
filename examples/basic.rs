@@ -18,6 +18,14 @@ struct Velocity {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct SpawnedBy(u32);
 
+/// `Position` relative to the parent, accumulated down the hierarchy.
+#[recs::component]
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+struct WorldPosition {
+    x: f32,
+    y: f32,
+}
+
 fn main() {
     // Entity and component columns of both stores live in one growable block,
     // shared through one allocator. `World::new_custom::<2, 2048>()` uses the
@@ -28,6 +36,7 @@ fn main() {
     world.register::<Position>();
     world.register::<Velocity>();
     world.register::<SpawnedBy>();
+    world.register::<WorldPosition>();
 
     // The caller owns the thread pool; recs never creates threads.
     let pool = rayon::ThreadPoolBuilder::new()
@@ -85,6 +94,48 @@ fn main() {
         println!("sample: {:?}", reader.get::<Position>(entities[1]));
     });
     println!("store 1 has {} entity", world.read(1).entity_count());
+
+    // Hierarchies sit beside the archetypes: parenting never moves an entity
+    // to another archetype.
+    {
+        let mut view = world.view(0);
+        let ship = view.spawn((Position { x: 10.0, y: 0.0 }, WorldPosition::default()));
+        let turret = view.spawn_child(
+            ship,
+            (Position { x: 1.0, y: 2.0 }, WorldPosition::default()),
+        );
+        let barrel = view.spawn_child(
+            turret,
+            (Position { x: 0.0, y: 0.5 }, WorldPosition::default()),
+        );
+        let cargo = view.spawn((Position { x: 50.0, y: 0.0 }, WorldPosition::default()));
+        assert_eq!(view.parent(barrel), Some(turret));
+        assert_eq!(view.children(ship).collect::<Vec<_>>(), vec![turret]);
+
+        // Parents are visited before their children: world = parent + local.
+        // The 1000 entities above have no WorldPosition, so they are skipped.
+        let propagate =
+            |parent: Option<&WorldPosition>, local: &Position, world: &mut WorldPosition| {
+                let (px, py) = parent.map_or((0.0, 0.0), |p| (p.x, p.y));
+                world.x = px + local.x;
+                world.y = py + local.y;
+            };
+        view.propagate::<Position, WorldPosition, _>(propagate);
+        println!(
+            "barrel world position: {:?}",
+            view.get::<WorldPosition>(barrel)
+        );
+
+        // Move the turret, and with it the barrel, onto the cargo; propagate
+        // whole trees in parallel.
+        view.set_parent(turret, cargo);
+        view.propagate_par::<Position, WorldPosition, _>(&pool, propagate);
+        println!("after the move: {:?}", view.get::<WorldPosition>(barrel));
+
+        // Despawning a parent despawns its descendants.
+        view.despawn(turret);
+        assert!(!view.is_alive(barrel));
+    }
 
     // Fast clear keeps capacity; compact gives it back to the shared pool.
     let before = world.memory_stats();
