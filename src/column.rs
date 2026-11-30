@@ -328,7 +328,7 @@ impl Column {
                 if self.drop_fn.is_some() {
                     ptr::swap_nonoverlapping(self.ptr_unchecked(a), self.ptr_unchecked(b), size);
                 } else {
-                    ptr::copy_nonoverlapping(self.ptr_unchecked(b), self.ptr_unchecked(a), size);
+                    copy_element(self.ptr_unchecked(b), self.ptr_unchecked(a), size);
                 }
             }
         }
@@ -547,3 +547,26 @@ unsafe impl Send for Column {}
 // metadata; row mutation is partitioned by the query scheduler and goes
 // through raw pointers. The owning Store is not mutated concurrently.
 unsafe impl Sync for Column {}
+
+/// Copy one element of `size` bytes. Common small sizes become plain loads and
+/// stores; a `copy_nonoverlapping` with a run-time size is a `memcpy` call.
+///
+/// # Safety
+///
+/// As [`ptr::copy_nonoverlapping`] for `size` bytes.
+#[inline(always)]
+pub(crate) unsafe fn copy_element(src: *const u8, dst: *mut u8, size: usize) {
+    unsafe {
+        match size {
+            0 => {}
+            4 => ptr::write_unaligned(dst.cast::<u32>(), ptr::read_unaligned(src.cast::<u32>())),
+            8 => ptr::write_unaligned(dst.cast::<u64>(), ptr::read_unaligned(src.cast::<u64>())),
+            12 => ptr::write_unaligned(
+                dst.cast::<[u32; 3]>(),
+                ptr::read_unaligned(src.cast::<[u32; 3]>()),
+            ),
+            16 => ptr::write_unaligned(dst.cast::<u128>(), ptr::read_unaligned(src.cast::<u128>())),
+            _ => ptr::copy_nonoverlapping(src, dst, size),
+        }
+    }
+}

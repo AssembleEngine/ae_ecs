@@ -10,6 +10,7 @@ use std::alloc::Layout;
 use std::any::TypeId;
 use std::collections::HashMap;
 use std::fmt;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::mem;
 
 use crate::entity::Entity;
@@ -238,13 +239,43 @@ impl Signature {
     }
 }
 
+/// Fx-style hasher for maps keyed by component ids or `TypeId`s: both are
+/// already well-mixed hashes from trusted code, so SipHash's flooding
+/// resistance only costs time on hot paths such as archetype transitions.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct IdHasher(u64);
+
+impl Hasher for IdHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0u8; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.write_u64(u64::from_le_bytes(word));
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, value: u64) {
+        self.0 = (self.0.rotate_left(5) ^ value).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+}
+
+/// A `HashMap` keyed by component ids or `TypeId`s, hashed with [`IdHasher`].
+pub(crate) type IdMap<K, V> = HashMap<K, V, BuildHasherDefault<IdHasher>>;
+
 /// The components of a world: registered up front, looked up by type, id or
 /// name.
 #[derive(Default)]
 pub struct ComponentRegistry {
     infos: Vec<ComponentInfo>,
-    by_id: HashMap<ComponentId, usize>,
-    by_type: HashMap<TypeId, ComponentId>,
+    by_id: IdMap<ComponentId, usize>,
+    by_type: IdMap<TypeId, ComponentId>,
     by_name: HashMap<Box<str>, ComponentId>,
 }
 

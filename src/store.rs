@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use crate::column::Column;
 use crate::component::{
-    Bundle, Component, ComponentId, ComponentRegistry, ComponentValue, Signature,
+    Bundle, Component, ComponentId, ComponentRegistry, ComponentValue, IdMap, Signature,
 };
 use crate::entity::{Entity, EntityMeta, Location};
 use crate::memory::ColumnAllocator;
@@ -44,7 +44,7 @@ pub struct Archetype {
     signature: Signature,
     component_ids: Vec<ComponentId>,
     type_ids: Vec<Option<TypeId>>,
-    transitions: HashMap<ComponentId, ArchetypeId>,
+    transitions: IdMap<ComponentId, ArchetypeId>,
     entities: Column,
     columns: Vec<Column>,
     len: usize,
@@ -85,7 +85,7 @@ impl Archetype {
             signature,
             component_ids,
             type_ids,
-            transitions: HashMap::new(),
+            transitions: IdMap::default(),
             entities,
             columns,
             len: 0,
@@ -997,10 +997,19 @@ impl Store {
         registry: &ComponentRegistry,
         entity: Entity,
     ) {
-        let Some(component_id) = registry.id_of::<T>() else {
+        // A registered `T` always has `T::ID`, and `position_of` checks the
+        // column's type too, so no registry lookup is needed: an unregistered
+        // `T` is simply in no archetype.
+        let Some(location) = self.location(entity) else {
             return;
         };
-        self.remove_component_by_id(registry, entity, component_id);
+        let Some(position) = self.archetypes[location.archetype.0 as usize].position_of::<T>()
+        else {
+            return;
+        };
+        let change = ColumnChange::Remove(position);
+        let target = self.transition_target(location.archetype, T::ID, change, registry);
+        self.transition(entity, location, target, change, |_| {});
     }
 
     pub(crate) fn remove_component_by_id(
@@ -1166,15 +1175,12 @@ impl Store {
             [(source_before, target_before), (source_after, target_after)]
         {
             for (source, target) in source_columns.iter().zip(target_columns) {
-                let size = source.element_size();
-                if size != 0 {
-                    unsafe {
-                        ptr::copy_nonoverlapping(
-                            source.ptr(source_row),
-                            target.ptr(target_row),
-                            size,
-                        );
-                    }
+                unsafe {
+                    crate::column::copy_element(
+                        source.ptr(source_row),
+                        target.ptr(target_row),
+                        source.element_size(),
+                    );
                 }
             }
         }
