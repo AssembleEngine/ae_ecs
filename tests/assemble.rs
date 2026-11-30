@@ -447,6 +447,7 @@ mod queries {
         let all = world.create_query_desc(QueryDesc {
             all: vec![Health::ID],
             any: vec![Velocity::ID],
+            ..QueryDesc::default()
         });
         assert_eq!(world.view(0).matches(all).len(), 1);
     }
@@ -785,5 +786,133 @@ mod streaming {
                 }
             });
         });
+    }
+}
+
+mod raw {
+    use super::*;
+
+    /// A world whose components exist only as name and layout, like a schema
+    /// loaded at run time.
+    fn runtime_world() -> (World, ComponentId, ComponentId) {
+        let mut world = World::new();
+        let pos = world.register_dynamic(ComponentDesc::new("RawPos", Layout::new::<[f32; 2]>()));
+        let hp = world.register_dynamic(ComponentDesc::new("RawHp", Layout::new::<u32>()));
+        (world, pos, hp)
+    }
+
+    fn read<T: Copy>(ptr: *const u8) -> T {
+        unsafe { ptr.cast::<T>().read_unaligned() }
+    }
+
+    fn bytes<T: Copy>(value: &T) -> &[u8] {
+        unsafe { std::slice::from_raw_parts((value as *const T).cast(), size_of::<T>()) }
+    }
+
+    #[test]
+    fn spawn_set_get_and_has_by_bytes() {
+        let (mut world, pos, hp) = runtime_world();
+        let mut view = world.view(0);
+        let e = view.spawn_bytes(&[(pos, bytes(&[1.0f32, 2.0]))]);
+        let archetype = view.location(e).unwrap().archetype;
+        assert_eq!(view.archetype(archetype).component_ids(), &[pos]);
+        assert!(view.has_by_id(e, pos));
+        assert!(!view.has_by_id(e, hp));
+        assert_eq!(
+            read::<[f32; 2]>(view.get_ptr_by_id(e, pos).unwrap()),
+            [1.0, 2.0]
+        );
+        assert!(view.get_ptr_by_id(e, hp).is_none());
+
+        // Present: overwritten in place.
+        view.set_bytes(e, pos, bytes(&[3.0f32, 4.0]));
+        assert_eq!(view.location(e).unwrap().archetype, archetype);
+        // Absent: added, moving the entity and keeping its other values.
+        view.set_bytes(e, hp, bytes(&7u32));
+        assert_ne!(view.location(e).unwrap().archetype, archetype);
+        assert_eq!(
+            read::<[f32; 2]>(view.get_ptr_by_id(e, pos).unwrap()),
+            [3.0, 4.0]
+        );
+        assert_eq!(read::<u32>(view.get_ptr_by_id(e, hp).unwrap()), 7);
+
+        view.remove_by_id(e, hp);
+        assert!(!view.has_by_id(e, hp));
+        let other = view.spawn_bytes(&[(hp, bytes(&9u32)), (pos, bytes(&[5.0f32, 6.0]))]);
+
+        let reader = world.read(0);
+        assert!(reader.has_by_id(other, hp));
+        assert_eq!(read::<u32>(reader.get_ptr_by_id(other, hp).unwrap()), 9);
+        let stale = Entity::from_raw(other.id() | 1 << 40);
+        assert!(!reader.has_by_id(stale, hp));
+        assert!(reader.get_ptr_by_id(stale, hp).is_none());
+        assert!(reader
+            .get_ptr_by_id(Entity::from_raw(0xFFFF_FFFF), hp)
+            .is_none());
+    }
+
+    #[test]
+    fn bytes_work_on_typed_components() {
+        let mut world = World::new();
+        register(&mut world);
+        let mut view = world.view(0);
+        let e = view.spawn_bytes(&[(Health::ID, bytes(&Health(5)))]);
+        assert_eq!(view.get::<Health>(e), Some(&Health(5)));
+        view.set_bytes(e, Position::ID, bytes(&Position { x: 1.0, y: 2.0 }));
+        assert_eq!(view.get::<Position>(e), Some(&Position { x: 1.0, y: 2.0 }));
+    }
+
+    #[test]
+    #[should_panic(expected = "is 2 bytes, the component is 4")]
+    fn wrong_size_crashes() {
+        let (mut world, _, hp) = runtime_world();
+        world.view(0).spawn_bytes(&[(hp, &[0u8; 2])]);
+    }
+
+    #[test]
+    #[should_panic(expected = "needs plain data")]
+    fn components_with_drop_are_refused() {
+        #[recs::component]
+        struct Owned(#[allow(dead_code)] Vec<u8>);
+        let mut world = World::new();
+        world.register::<Owned>();
+        world.register::<Health>();
+        let mut view = world.view(0);
+        let e = view.spawn((Health(1),));
+        view.set_bytes(e, Owned::ID, &[0u8; size_of::<Owned>()]);
+    }
+
+    #[test]
+    #[should_panic(expected = "dead entity")]
+    fn setting_on_a_dead_entity_crashes() {
+        let (mut world, _, hp) = runtime_world();
+        let mut view = world.view(0);
+        let e = view.spawn_bytes(&[(hp, bytes(&1u32))]);
+        view.despawn(e);
+        view.set_bytes(e, hp, bytes(&2u32));
+    }
+
+    #[test]
+    fn none_terms_exclude_archetypes() {
+        let (mut world, pos, hp) = runtime_world();
+        let mut view = world.view(0);
+        let plain = view.spawn_bytes(&[(pos, bytes(&[0.0f32; 2]))]);
+        view.spawn_bytes(&[(pos, bytes(&[0.0f32; 2])), (hp, bytes(&1u32))]);
+        let query = world.create_query_desc(QueryDesc::all(&[pos]).without(&[hp]));
+        let matches = world.view(0).matches(query);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].components, vec![pos]);
+        let archetype = world.view(0).location(plain).unwrap().archetype;
+        assert_eq!(matches[0].archetype, archetype);
+        // Archetypes created later are filtered too.
+        world.view(0).spawn_bytes(&[(hp, bytes(&2u32))]);
+        assert_eq!(world.read(0).matches(query).len(), 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "both required and excluded")]
+    fn required_and_excluded_crashes() {
+        let (world, pos, _) = runtime_world();
+        world.create_query_desc(QueryDesc::all(&[pos]).without(&[pos]));
     }
 }

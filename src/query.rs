@@ -260,11 +260,15 @@ pub(crate) fn query_ids<Q: QueryData>(registry: &ComponentRegistry) -> Vec<Compo
 // ----------------------------------------------------------------------
 
 /// Which archetypes a world-level query matches: those holding every
-/// component in `all` and, when `any` is non-empty, at least one in `any`.
+/// component in `all`, when `any` is non-empty at least one in `any`, and
+/// none of the components in `none`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct QueryDesc {
     pub all: Vec<ComponentId>,
     pub any: Vec<ComponentId>,
+    /// Components the archetype must not hold (NOT terms). They yield no
+    /// column.
+    pub none: Vec<ComponentId>,
 }
 
 impl QueryDesc {
@@ -272,22 +276,29 @@ impl QueryDesc {
     pub fn all(ids: &[ComponentId]) -> Self {
         Self {
             all: ids.to_vec(),
-            any: Vec::new(),
+            ..Self::default()
         }
     }
 
     /// Archetypes holding at least one component in `ids`.
     pub fn any(ids: &[ComponentId]) -> Self {
         Self {
-            all: Vec::new(),
             any: ids.to_vec(),
+            ..Self::default()
         }
+    }
+
+    /// Also exclude archetypes holding any of `ids`.
+    pub fn without(mut self, ids: &[ComponentId]) -> Self {
+        self.none.extend_from_slice(ids);
+        self
     }
 }
 
 pub(crate) struct QueryDef {
     all: Vec<ComponentId>,
     any: Vec<ComponentId>,
+    none: Vec<ComponentId>,
 }
 
 impl QueryDef {
@@ -299,6 +310,7 @@ impl QueryDef {
         let signature = archetype.signature();
         self.all.iter().all(|id| signature.contains(*id))
             && (self.any.is_empty() || self.any.iter().any(|id| signature.contains(*id)))
+            && !self.none.iter().any(|id| signature.contains(*id))
     }
 
     /// The requested components the archetype holds, sorted.
@@ -381,14 +393,24 @@ pub(crate) struct QueryRegistry {
 
 impl QueryRegistry {
     pub(crate) fn create(&self, desc: QueryDesc, registry: &ComponentRegistry) -> QueryId {
-        for id in desc.all.iter().chain(&desc.any) {
+        for id in desc.all.iter().chain(&desc.any).chain(&desc.none) {
             registry.info(*id);
         }
         let all = Signature::from_ids(desc.all).0;
         let mut any = desc.any;
         any.sort_unstable();
         any.dedup();
-        let def = Arc::new(QueryDef { all, any });
+        let mut none = desc.none;
+        none.sort_unstable();
+        none.dedup();
+        for id in &none {
+            assert!(
+                all.binary_search(id).is_err() && any.binary_search(id).is_err(),
+                "`{}` is both required and excluded",
+                registry.info(*id).name
+            );
+        }
+        let def = Arc::new(QueryDef { all, any, none });
         let mut guard = self
             .slots
             .write()

@@ -419,6 +419,35 @@ impl Drop for SpawnGuard<'_> {
     }
 }
 
+/// Raw byte writes need a known, destructor-free component and a value of
+/// exactly its size.
+fn check_plain_bytes(registry: &ComponentRegistry, id: ComponentId, bytes: &[u8]) {
+    let info = registry.info(id);
+    assert!(
+        info.is_plain_data(),
+        "component `{}` has a destructor; raw byte access needs plain data",
+        info.name
+    );
+    assert_eq!(
+        bytes.len(),
+        info.layout.size(),
+        "value for `{}` is {} bytes, the component is {}",
+        info.name,
+        bytes.len(),
+        info.layout.size()
+    );
+}
+
+/// # Safety
+///
+/// `dst` must be valid for `bytes.len()` writes.
+#[inline]
+unsafe fn copy_bytes(dst: *mut u8, bytes: &[u8]) {
+    if !bytes.is_empty() {
+        unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len()) };
+    }
+}
+
 fn recycle_index(meta: &mut EntityMeta, index: u32, free: &mut Vec<u32>) {
     meta.alive = false;
     meta.location = None;
@@ -862,6 +891,90 @@ impl Store {
         let archetype = &mut self.archetypes[location.archetype.0 as usize];
         let position = archetype.position_of::<T>()?;
         unsafe { Some(&mut *(archetype.column_at(position).ptr(location.row) as *mut T)) }
+    }
+
+    pub fn has_by_id(&self, entity: Entity, id: ComponentId) -> bool {
+        self.location(entity).is_some_and(|location| {
+            self.archetypes[location.archetype.0 as usize]
+                .position_of_id(id)
+                .is_some()
+        })
+    }
+
+    /// A pointer to `entity`'s value of component `id`, or `None` if the
+    /// entity is not alive or lacks the component. It stays valid until the
+    /// next structural change in this store.
+    pub fn get_ptr_by_id(&self, entity: Entity, id: ComponentId) -> Option<*const u8> {
+        let location = self.location(entity)?;
+        let archetype = &self.archetypes[location.archetype.0 as usize];
+        let position = archetype.position_of_id(id)?;
+        Some(unsafe { archetype.column_at(position).ptr(location.row) as *const u8 })
+    }
+
+    /// Set component `id` on `entity` from raw bytes: overwritten in place
+    /// when present, otherwise added (a structural change).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the entity is dead, the component is unknown or has a
+    /// destructor, or `bytes` is not exactly the component's size.
+    pub(crate) fn set_bytes(
+        &mut self,
+        registry: &ComponentRegistry,
+        entity: Entity,
+        id: ComponentId,
+        bytes: &[u8],
+    ) {
+        check_plain_bytes(registry, id, bytes);
+        let Some(location) = self.location(entity) else {
+            panic!("cannot set a component on a dead entity {entity:?}");
+        };
+        let archetype = &mut self.archetypes[location.archetype.0 as usize];
+        let position = match archetype.component_ids.binary_search(&id) {
+            Ok(position) => {
+                // SAFETY: plain data, size checked; the row is live.
+                unsafe { copy_bytes(archetype.column_at(position).ptr(location.row), bytes) };
+                return;
+            }
+            Err(position) => position,
+        };
+        let change = ColumnChange::Add(position);
+        let target = self.transition_target(location.archetype, id, change, registry);
+        self.transition(entity, location, target, change, |ptr| unsafe {
+            copy_bytes(ptr, bytes);
+        });
+    }
+
+    /// Spawn an entity holding exactly `components`, each written from raw
+    /// bytes straight into its row.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a component is unknown, has a destructor or is listed twice,
+    /// if a value is not exactly its component's size, or if the store holds
+    /// streamed ids.
+    pub(crate) fn spawn_bytes(
+        &mut self,
+        registry: &ComponentRegistry,
+        components: &[(ComponentId, &[u8])],
+    ) -> Entity {
+        for (id, bytes) in components {
+            check_plain_bytes(registry, *id, bytes);
+        }
+        let signature = Signature::from_ids(components.iter().map(|(id, _)| *id).collect());
+        let archetype_id = self.get_or_create_archetype(signature, registry);
+        // SAFETY: the signature is exactly `components`, so each column of the
+        // row is written once; validation above means nothing here panics.
+        unsafe {
+            self.spawn_at(archetype_id, |archetype, row| {
+                for (id, bytes) in components {
+                    let position = archetype
+                        .position_of_id(*id)
+                        .expect("component in signature");
+                    copy_bytes(archetype.column_at(position).ptr(row), bytes);
+                }
+            })
+        }
     }
 
     fn transition(

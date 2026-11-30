@@ -135,6 +135,13 @@ same in every world.
   - `components_with_views(mask)` lists the components whose mask overlaps.
 - **Runtime registration** by name and layout also exists, and the typed API is
   a thin layer over it.
+- **Raw values** for components without `Drop`, typed or registered at run
+  time:
+  - `spawn_bytes(&[(id, bytes)])` spawns straight into the final archetype.
+  - `set_bytes(entity, id, bytes)` overwrites in place, or adds the component
+    when it is missing.
+  - `get_ptr_by_id` and `has_by_id` work on both view kinds.
+  - A value of the wrong size, or a component with `Drop`, crashes.
 
 ## Stores and views
 
@@ -185,6 +192,9 @@ Queries form one thread-safe interface at the world level and work on any store.
   when no thread is running it any more.
 - **Crash on misuse.** Running a deleted query, or a stale handle whose slot has
   been reused, crashes.
+- **NOT terms.** `QueryDesc::all(ids).without(excluded)` skips archetypes
+  holding any excluded component. A component both required and excluded
+  crashes.
 - **Untyped "any of" query.** Given a list of component ids, it yields every
   archetype that holds at least one of them, together with the subset it holds.
   The sim side uses it with `components_with_views(mask)`.
@@ -287,3 +297,5 @@ sequenceDiagram
   - Custom `Bundle` and `QueryData` impls implement `component_ids` in place of
     `register` and `collect_types`.
   - `ComponentInfo::name` is a `Box<str>` and `type_id` an `Option<TypeId>`.
+  - `QueryDesc` has a `none` field; struct literals need
+    `..QueryDesc::default()`.

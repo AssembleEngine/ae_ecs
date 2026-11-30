@@ -315,7 +315,8 @@ impl World {
     ///
     /// # Panics
     ///
-    /// Panics if a component is unknown or listed twice in `all`.
+    /// Panics if a component is unknown, listed twice in `all`, or both
+    /// required (`all` or `any`) and excluded (`none`).
     pub fn create_query_desc(&self, desc: QueryDesc) -> QueryId {
         self.queries.create(desc, &self.components)
     }

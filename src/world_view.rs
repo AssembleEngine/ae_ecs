@@ -259,6 +259,19 @@ impl<'w> WorldView<'w> {
         store.spawn_many(registry, count, make)
     }
 
+    /// Spawn an entity holding exactly `components`, each written from raw
+    /// bytes. For components registered at runtime, which have no Rust type.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a component is unknown, has a destructor or is listed
+    /// twice, if a value is not exactly its component's size, or if the store
+    /// holds streamed ids.
+    pub fn spawn_bytes(&mut self, components: &[(ComponentId, &[u8])]) -> Entity {
+        let (store, registry) = self.parts();
+        store.spawn_bytes(registry, components)
+    }
+
     pub fn despawn(&mut self, entity: Entity) -> bool {
         self.store_mut().despawn(entity)
     }
@@ -323,8 +336,31 @@ impl<'w> WorldView<'w> {
         store.remove_component_by_id(registry, entity, id);
     }
 
+    /// Set component `id` from raw bytes: overwritten in place when present,
+    /// otherwise added (a structural change).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the entity is dead, the component is unknown or has a
+    /// destructor, or `bytes` is not exactly the component's size.
+    pub fn set_bytes(&mut self, entity: Entity, id: ComponentId, bytes: &[u8]) {
+        let (store, registry) = self.parts();
+        store.set_bytes(registry, entity, id, bytes);
+    }
+
     pub fn has<T: Component>(&self, entity: Entity) -> bool {
         self.store().has::<T>(entity)
+    }
+
+    pub fn has_by_id(&self, entity: Entity, id: ComponentId) -> bool {
+        self.store().has_by_id(entity, id)
+    }
+
+    /// A pointer to the entity's value of component `id`, valid until the
+    /// next structural change in this store. `None` if the entity is dead or
+    /// lacks the component.
+    pub fn get_ptr_by_id(&self, entity: Entity, id: ComponentId) -> Option<*const u8> {
+        self.store().get_ptr_by_id(entity, id)
     }
 
     pub fn get<T: Component>(&self, entity: Entity) -> Option<&T> {
@@ -568,6 +604,16 @@ impl<'w> ReadView<'w> {
 
     pub fn has<T: Component>(&self, entity: Entity) -> bool {
         self.store.has::<T>(entity)
+    }
+
+    pub fn has_by_id(&self, entity: Entity, id: ComponentId) -> bool {
+        self.store.has_by_id(entity, id)
+    }
+
+    /// A pointer to the entity's value of component `id`, valid while this
+    /// view lives. `None` if the entity is dead or lacks the component.
+    pub fn get_ptr_by_id(&self, entity: Entity, id: ComponentId) -> Option<*const u8> {
+        self.store.get_ptr_by_id(entity, id)
     }
 
     pub fn get<T: Component>(&self, entity: Entity) -> Option<&T> {
