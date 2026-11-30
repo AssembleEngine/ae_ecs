@@ -472,13 +472,55 @@ pub unsafe trait Bundle: Send + 'static {
     /// The archetype must match this bundle's signature and the row must be
     /// reserved for initialization.
     unsafe fn write(self, archetype: &mut Archetype, row: usize);
+
+    /// Column positions of the bundle's components in `archetype`, in
+    /// declaration order, so that bulk spawns look them up once rather than
+    /// once per row. `None` (the default) makes bulk spawns call
+    /// [`Bundle::write`] row by row.
+    #[doc(hidden)]
+    fn positions(_archetype: &Archetype) -> Option<BundlePositions> {
+        None
+    }
+
+    /// Write the bundle into `row`, which is past the archetype's length but
+    /// within its capacity, using `positions` from [`Bundle::positions`].
+    /// Only called when `positions` returned `Some`, and must not panic.
+    ///
+    /// # Safety
+    ///
+    /// `positions` must come from [`Bundle::positions`] on this archetype, and
+    /// `row` must be below its capacity.
+    #[doc(hidden)]
+    unsafe fn write_at(self, _archetype: &mut Archetype, _positions: &BundlePositions, _row: usize)
+    where
+        Self: Sized,
+    {
+        unreachable!("write_at without positions")
+    }
 }
+
+/// Column positions resolved by [`Bundle::positions`]: one per component, in
+/// declaration order. Tuples hold at most eight.
+#[doc(hidden)]
+pub type BundlePositions = [usize; 8];
 
 // SAFETY: The empty bundle declares and writes no components.
 unsafe impl Bundle for () {
     fn component_ids(_registry: &ComponentRegistry, _out: &mut Vec<ComponentId>) {}
 
     unsafe fn write(self, _archetype: &mut Archetype, _row: usize) {}
+
+    fn positions(_archetype: &Archetype) -> Option<BundlePositions> {
+        Some([0; 8])
+    }
+
+    unsafe fn write_at(
+        self,
+        _archetype: &mut Archetype,
+        _positions: &BundlePositions,
+        _row: usize,
+    ) {
+    }
 }
 
 macro_rules! impl_bundle_tuple {
@@ -494,6 +536,33 @@ macro_rules! impl_bundle_tuple {
             unsafe fn write(self, archetype: &mut Archetype, row: usize) {
                 let ($($name,)+) = self;
                 $(archetype.write_component::<$name>(row, $name);)+
+            }
+
+            fn positions(archetype: &Archetype) -> Option<BundlePositions> {
+                let mut positions = [0; 8];
+                let mut slot = 0;
+                $(
+                    positions[slot] = archetype.position_of::<$name>().unwrap_or_else(|| {
+                        panic!("archetype does not contain `{}`", $name::NAME)
+                    });
+                    slot += 1;
+                )+
+                let _ = slot;
+                Some(positions)
+            }
+
+            #[allow(non_snake_case)]
+            #[inline(always)]
+            unsafe fn write_at(self, archetype: &mut Archetype, positions: &BundlePositions, row: usize) {
+                let ($($name,)+) = self;
+                let mut slot = 0;
+                $(
+                    unsafe {
+                        archetype.write_component_unchecked::<$name>(positions[slot], row, $name);
+                    }
+                    slot += 1;
+                )+
+                let _ = slot;
             }
         }
     };

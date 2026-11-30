@@ -965,6 +965,26 @@ fn parallel_spawn_order_is_independent_of_pool_size() {
 }
 
 #[test]
+fn spawn_many_reuses_freed_indices_then_fresh_ones() {
+    let mut world = registered(World::new());
+    let mut view = world.view(0);
+    let first = view.spawn_many(4, |i| (Health(i as i32),));
+    assert!(view.despawn(first[1]));
+    assert!(view.despawn(first[3]));
+
+    let spawned = view.spawn_many(5, |i| (Health(10 + i as i32),));
+    let mut indices: Vec<u32> = spawned.iter().map(|e| e.index()).collect();
+    indices[..2].sort_unstable();
+    assert_eq!(indices, [first[1].index(), first[3].index(), 5, 6, 7]);
+    assert!(!view.is_alive(first[1]));
+    assert_eq!(view.entity_count(), 7);
+    for (i, entity) in spawned.iter().enumerate() {
+        assert_eq!(view.get::<Health>(*entity), Some(&Health(10 + i as i32)));
+    }
+    assert_eq!(view.get::<Health>(first[2]), Some(&Health(2)));
+}
+
+#[test]
 fn spawn_many_factory_panic_leaves_no_partial_row() {
     let mut world = registered(World::new());
     let mut view = world.view(0);

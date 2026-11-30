@@ -267,6 +267,26 @@ impl Archetype {
         }
     }
 
+    /// Write `value` into column `position` at `row` without checking the
+    /// type or the length.
+    ///
+    /// # Safety
+    ///
+    /// Column `position` must hold `T` and `row` must be below the capacity.
+    #[inline(always)]
+    pub(crate) unsafe fn write_component_unchecked<T: Component>(
+        &mut self,
+        position: usize,
+        row: usize,
+        value: T,
+    ) {
+        debug_assert!(row < self.capacity);
+        unsafe {
+            let column = self.columns.get_unchecked(position);
+            ptr::write(column.ptr_unchecked(row) as *mut T, value);
+        }
+    }
+
     fn replace_component<T: Component>(&mut self, position: usize, row: usize, value: T) {
         debug_assert!(row < self.len);
         unsafe {
@@ -646,7 +666,13 @@ impl Store {
         self.archetypes.len()
     }
 
-    fn alloc_entity(&mut self) -> Entity {
+    /// Mark this store as handing out its own ids.
+    ///
+    /// # Panics
+    ///
+    /// Panics if it holds streamed ids.
+    #[inline]
+    fn claim_fresh_ids(&mut self) {
         match self.id_source {
             IdSource::Fresh => {}
             IdSource::Unset => self.id_source = IdSource::Fresh,
@@ -655,6 +681,11 @@ impl Store {
                 self.id.0
             ),
         }
+    }
+
+    #[inline]
+    fn alloc_entity(&mut self) -> Entity {
+        self.claim_fresh_ids();
         let index = match self.free.pop() {
             Some(index) => index,
             None => {
@@ -767,8 +798,48 @@ impl Store {
         if count == 0 {
             return out;
         }
-        self.archetypes[archetype_id.0 as usize].reserve_rows(count);
+        let index = archetype_id.0 as usize;
+        self.archetypes[index].reserve_rows(count);
         self.entities.reserve(count.saturating_sub(self.free.len()));
+        if let Some(positions) = B::positions(&self.archetypes[index]) {
+            // Recycled indices one at a time, then the rest as one run of
+            // fresh, consecutive indices.
+            let recycled = count.min(self.free.len());
+            for i in 0..recycled {
+                // A panicking factory leaves nothing behind: the row is
+                // written past the length and only then committed.
+                let bundle = make(i);
+                let archetype = &mut self.archetypes[index];
+                let row = archetype.len;
+                // SAFETY: capacity was reserved for every row; positions come
+                // from this archetype; `write_at` does not panic.
+                unsafe { bundle.write_at(archetype, &positions, row) };
+                let entity = self.alloc_entity();
+                let archetype = &mut self.archetypes[index];
+                unsafe {
+                    ptr::write(archetype.entities.ptr_unchecked(row) as *mut Entity, entity);
+                }
+                archetype.push_reserved_row();
+                let meta = &mut self.entities[entity.index() as usize];
+                meta.location = Some(Location {
+                    archetype: archetype_id,
+                    row,
+                });
+                meta.alive = true;
+                self.alive += 1;
+                out.push(entity);
+            }
+            if recycled < count {
+                self.spawn_fresh_run(
+                    archetype_id,
+                    &positions,
+                    recycled..count,
+                    &mut make,
+                    &mut out,
+                );
+            }
+            return out;
+        }
         for i in 0..count {
             // Build the bundle before touching the store. If the caller's
             // factory panics, no entity is allocated and no uninitialized row
@@ -781,6 +852,85 @@ impl Store {
             });
         }
         out
+    }
+
+    /// Spawn `range.len()` entities with fresh, consecutive indices into
+    /// reserved rows of `archetype_id`, calling `make` for each. Lengths are
+    /// committed once at the end, or up to the last finished row if `make`
+    /// panics.
+    fn spawn_fresh_run<B, F>(
+        &mut self,
+        archetype_id: ArchetypeId,
+        positions: &crate::component::BundlePositions,
+        range: std::ops::Range<usize>,
+        make: &mut F,
+        out: &mut Vec<Entity>,
+    ) where
+        B: Bundle,
+        F: FnMut(usize) -> B,
+    {
+        struct Commit<'s> {
+            archetype: &'s mut Archetype,
+            alive: &'s mut usize,
+            written: usize,
+        }
+        impl Drop for Commit<'_> {
+            fn drop(&mut self) {
+                let n = self.written;
+                self.archetype.entities.push_reserved_n(n);
+                for column in &mut self.archetype.columns {
+                    column.push_reserved_n(n);
+                }
+                self.archetype.len += n;
+                *self.alive += n;
+            }
+        }
+
+        let count = range.len();
+        self.claim_fresh_ids();
+        let first = self.entities.len();
+        u32::try_from(first + count).expect("entity index exhausted");
+        let generation = self.fresh_generation;
+        self.max_generation = self.max_generation.max(generation);
+
+        let Store {
+            archetypes,
+            entities: metas,
+            alive,
+            ..
+        } = self;
+        let archetype = &mut archetypes[archetype_id.0 as usize];
+        let start_row = archetype.len;
+        debug_assert!(start_row + count <= archetype.capacity);
+        let mut commit = Commit {
+            archetype,
+            alive,
+            written: 0,
+        };
+        for (offset, i) in range.enumerate() {
+            let bundle = make(i);
+            let row = start_row + offset;
+            let entity = Entity::new((first + offset) as u32, generation);
+            // SAFETY: the row is reserved; positions come from this
+            // archetype; `write_at` does not panic.
+            unsafe {
+                bundle.write_at(commit.archetype, positions, row);
+                ptr::write(
+                    commit.archetype.entities.ptr_unchecked(row) as *mut Entity,
+                    entity,
+                );
+            }
+            metas.push(EntityMeta {
+                generation,
+                alive: true,
+                location: Some(Location {
+                    archetype: archetype_id,
+                    row,
+                }),
+            });
+            out.push(entity);
+            commit.written += 1;
+        }
     }
 
     pub fn despawn(&mut self, entity: Entity) -> bool {
