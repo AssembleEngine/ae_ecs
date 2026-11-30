@@ -1,49 +1,49 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use recs::{
+use ae_ecs::{
     Archetype, Bundle, Component, ComponentId, ComponentRegistry, ComponentValue, Deferred, Entity,
     EntityStorage, World,
 };
 
-#[recs::component]
+#[ae_ecs::component]
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
 struct Position {
     x: f32,
     y: f32,
 }
 
-#[recs::component]
+#[ae_ecs::component]
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
 struct Velocity {
     x: f32,
     y: f32,
 }
 
-#[recs::component]
+#[ae_ecs::component]
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
 struct Health(i32);
 
-#[recs::component(page_size = 256)]
+#[ae_ecs::component(page_size = 256)]
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
 struct Counter(u32);
 
-#[recs::component]
+#[ae_ecs::component]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Seed(u32);
 
-#[recs::component]
+#[ae_ecs::component]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Spawned {
     seed: u32,
     ordinal: u32,
 }
 
-#[recs::component]
+#[ae_ecs::component]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Id(u32);
 
-#[recs::entity_storage(page_size = 128)]
+#[ae_ecs::entity_storage(page_size = 128)]
 struct Entities;
 
 /// Register every shared test component; components are registered up front.
@@ -541,7 +541,7 @@ fn multiple_stores_are_independent() {
 
 #[test]
 fn clear_drops_values_and_compact_reclaims_memory() {
-    #[recs::component]
+    #[ae_ecs::component]
     struct DropCounter(Arc<AtomicUsize>);
     impl Drop for DropCounter {
         fn drop(&mut self) {
@@ -582,7 +582,7 @@ fn clear_drops_values_and_compact_reclaims_memory() {
 
 #[test]
 fn replacing_a_component_drops_the_old_value() {
-    #[recs::component]
+    #[ae_ecs::component]
     struct DropCounter(Arc<AtomicUsize>);
     impl Drop for DropCounter {
         fn drop(&mut self) {
@@ -603,7 +603,7 @@ fn replacing_a_component_drops_the_old_value() {
 
 #[test]
 fn dropping_a_world_drops_live_components() {
-    #[recs::component]
+    #[ae_ecs::component]
     struct Bound(Arc<AtomicUsize>);
     impl Drop for Bound {
         fn drop(&mut self) {
@@ -637,7 +637,7 @@ fn deferred_can_be_applied_later() {
 
 #[test]
 fn moving_a_component_does_not_drop_it() {
-    #[recs::component]
+    #[ae_ecs::component]
     struct DropCounter(Arc<AtomicUsize>);
     impl Drop for DropCounter {
         fn drop(&mut self) {
@@ -798,16 +798,16 @@ fn per_component_and_entity_page_sizes() {
 
 #[test]
 fn serial_queries_cross_mixed_page_boundaries() {
-    #[recs::component(page_size = 64)]
+    #[ae_ecs::component(page_size = 64)]
     struct SmallPage(u32);
 
-    #[recs::component]
+    #[ae_ecs::component]
     struct Tag;
 
     struct CustomEntity;
 
     // SAFETY: This shape only copies the entity handle for the requested row.
-    unsafe impl recs::QueryData for CustomEntity {
+    unsafe impl ae_ecs::QueryData for CustomEntity {
         type Item<'a> = Entity;
         type Fields<'a> = &'a Archetype;
 
@@ -1079,7 +1079,7 @@ fn deferred_query_commands_are_bound_to_the_original_world() {
 
 #[test]
 fn clear_and_archetype_despawn_finish_cleanup_after_a_drop_panic() {
-    #[recs::component]
+    #[ae_ecs::component]
     struct PanicOnce(bool);
 
     impl Drop for PanicOnce {
@@ -1088,7 +1088,7 @@ fn clear_and_archetype_despawn_finish_cleanup_after_a_drop_panic() {
         }
     }
 
-    #[recs::component(page_size = 2)]
+    #[ae_ecs::component(page_size = 2)]
     struct DropCounter(Arc<AtomicUsize>);
 
     impl Drop for DropCounter {
@@ -1139,7 +1139,7 @@ fn clear_and_archetype_despawn_finish_cleanup_after_a_drop_panic() {
 
 #[test]
 fn failed_column_reservation_leaves_entity_metadata_unchanged() {
-    #[recs::component(page_size = 1usize << (usize::BITS - 1))]
+    #[ae_ecs::component(page_size = 1usize << (usize::BITS - 1))]
     struct UnallocatablePage(u16);
 
     let mut world = registered(World::new());

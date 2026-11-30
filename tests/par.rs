@@ -1,16 +1,16 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use recs::{ParOptions, ParTuner, Schedule, World};
+use ae_ecs::{ParOptions, ParTuner, Schedule, World};
 
-#[recs::component]
+#[ae_ecs::component]
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
 struct Value(u64);
 
-#[recs::component(page_size = 256)]
+#[ae_ecs::component(page_size = 256)]
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
 struct Paged(u32);
 
-#[recs::component]
+#[ae_ecs::component]
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Child(u32);
 

@@ -479,7 +479,7 @@ fn recycle_index(meta: &mut EntityMeta, index: u32, free: &mut Vec<u32>) {
 }
 
 /// Where a store's entity ids come from. It is fixed by the first spawn or
-/// commit and reset by `clear`, so recs-allocated ids and streamed ids never
+/// commit and reset by `clear`, so ae_ecs-allocated ids and streamed ids never
 /// collide.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum IdSource {

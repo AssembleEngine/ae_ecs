@@ -1,8 +1,8 @@
-# recs for AssembleEngine: memory, views and streaming
+# ae_ecs for AssembleEngine: memory, views and streaming
 
-Status: implemented in recs · 2026-11-30
+Status: implemented in ae_ecs · 2026-11-30
 
-recs replaces Flecs in AssembleEngine. It runs on the host, the same way Flecs
+ae_ecs replaces Flecs in AssembleEngine. It runs on the host, the same way Flecs
 does today. Its entity and component columns live inside a WASM guest's linear
 memory. This document covers how memory is provided, how the render world's
 three stores are used, and how sim data is streamed into them.
@@ -21,7 +21,7 @@ three stores are used, and how sim data is streamed into them.
 ## Context
 
 - **Two worlds.** Sim and render are separate WASM modules, each with its own
-  linear memory and its own recs `World` on the host. Both register components
+  linear memory and its own ae_ecs `World` on the host. Both register components
   from one shared crate of component types.
 - **The sim world** is updated each `tick()` and runs parallel queries.
 - **The render world** holds three stores used as a triple buffer:
@@ -33,14 +33,14 @@ three stores are used, and how sim data is streamed into them.
   sim and a slow sim never stalls rendering.
 - **Streaming.** At the end of a tick, a WASM program copies selected sim
   components into the render world's W store, conditionally and range by range.
-- **Offsets.** recs gives out host pointers; AssembleEngine turns them into
+- **Offsets.** ae_ecs gives out host pointers; AssembleEngine turns them into
   guest offsets.
 
 ```mermaid
 flowchart LR
     subgraph Host
-        SW["recs World (sim)<br/>1 store"]
-        RW["recs World (render)<br/>stores W, R, M"]
+        SW["ae_ecs World (sim)<br/>1 store"]
+        RW["ae_ecs World (render)<br/>stores W, R, M"]
         AE["AssembleEngine<br/>rotation + copy"]
     end
     subgraph SimModule["Sim WASM module"]
@@ -71,14 +71,14 @@ unsafe trait MemoryBlock: Send + 'static {
 let world = World::with_memory::<3, 0>(block);   // 3 stores, vector entities
 ```
 
-The trait is `unsafe` because recs relies on the implementation's promises:
+The trait is `unsafe` because ae_ecs relies on the implementation's promises:
 the range is valid, used by nothing else, and keeps its contents when it
-grows. recs ships `ReservedBlock`, a heap buffer that grows up to a fixed
+grows. ae_ecs ships `ReservedBlock`, a heap buffer that grows up to a fixed
 capacity, for tests and tools.
 
 - **Growth.** The block is one range that grows at its end; its base never
-  moves. When recs' own allocation fails, it calls `resize` to ask for more. If
-  `resize` returns `false`, recs crashes.
+  moves. When ae_ecs' own allocation fails, it calls `resize` to ask for more. If
+  `resize` returns `false`, ae_ecs crashes.
 - **AssembleEngine's implementation** maps the whole range up front and maps
   pages in as needed.
 - **One shared allocator.** It is owned by the world and serves all N stores
@@ -114,10 +114,10 @@ same in every world.
 
 - **Up front only.** Using a component that was never registered crashes.
 - **Name:** the bare struct name, for example `Position`, overridable with
-  `#[recs::component(name = "...")]`.
+  `#[ae_ecs::component(name = "...")]`.
 - **Stable id:** `ComponentId(u64)` is the FNV-1a 64 hash of the name, the
   same function as AssembleEngine's `ae_abi::name_id`, overridable with
-  `#[recs::component(id = N)]`.
+  `#[ae_ecs::component(id = N)]`.
   - Render never needs to look up components by name, because the sim's ids are
     valid there too.
   - Internally each id maps to a dense index for fast column lookup.
@@ -128,10 +128,10 @@ same in every world.
 - **Typed access** finds a column by the type's id and then checks its
   `TypeId`, so a second type that happens to share an id is never mistaken for
   the registered one.
-- **Views bitmask:** `#[recs::component(views = A | B)]` stores a `u32` per
+- **Views bitmask:** `#[ae_ecs::component(views = A | B)]` stores a `u32` per
   component, like AssembleEngine's `#[field(view = ...)]` but for the whole
   component.
-  - The bit names come from the shared crate, and recs gives them no meaning.
+  - The bit names come from the shared crate, and ae_ecs gives them no meaning.
   - `components_with_views(mask)` lists the components whose mask overlaps.
 - **Runtime registration** by name and layout also exists, and the typed API is
   a thin layer over it.
@@ -158,7 +158,7 @@ different threads at the same time.
 - **Across stores:** views on different stores may run on different threads at
   the same time; for example, W is written while R is read. This is required
   behaviour.
-- **Rotation is outside recs.** AssembleEngine decides which index is W, R or M
+- **Rotation is outside ae_ecs.** AssembleEngine decides which index is W, R or M
   and passes it in.
 - **Checked views.** `world.write(i)` and `world.read(i)` take views through
   `&World`. Each store has an atomic flag, checked once when a view is created:
@@ -174,7 +174,7 @@ different threads at the same time.
  sim thread:   writes A     writes C       writes B
  render:       reads  B     reads  A       reads  C
  idle (M):     C            B              A
-               ▲ indices come from AssembleEngine; recs only sees view(i)
+               ▲ indices come from AssembleEngine; ae_ecs only sees view(i)
 ```
 
 ## Queries
@@ -201,7 +201,7 @@ Queries form one thread-safe interface at the world level and work on any store.
 
 ## Streaming
 
-recs only provides the spans. AssembleEngine plans the copies and does them,
+ae_ecs only provides the spans. AssembleEngine plans the copies and does them,
 and the data is copied exactly once, from sim memory to render memory.
 
 ### Sim side: reading segments
@@ -257,14 +257,14 @@ sequenceDiagram
   collide.
 - **`commit` is `unsafe`.** The caller promises every byte was written with a
   valid value. Dropping a reservation without committing discards its rows.
-- **W is rebuilt by AssembleEngine.** recs provides a fast `clear()`, but
+- **W is rebuilt by AssembleEngine.** ae_ecs provides a fast `clear()`, but
   whether W is fully rebuilt each frame is up to AssembleEngine.
 
 ## Left to AssembleEngine
 
 - **Triple-buffer rotation** and which store index is W, R or M.
 - **Turning pointers into offsets** for the guests.
-- **The copy itself** and planning the copies: recs gives out segments and
+- **The copy itself** and planning the copies: ae_ecs gives out segments and
   doesn't build copy lists.
 - **Choosing what to stream:** which components, which rows, and any
   per-observer visibility filtering.

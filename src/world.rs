@@ -83,13 +83,13 @@ impl World {
     ///
     /// The stores share the block with no fixed part each: one allocator
     /// serves all of them and reuses what any of them frees. When the block
-    /// is full, recs calls [`MemoryBlock::resize`] to grow it and panics if
+    /// is full, ae_ecs calls [`MemoryBlock::resize`] to grow it and panics if
     /// that fails. Only column data lives in the block; the entity index,
     /// archetype tables and query caches stay on the host heap.
     ///
     /// ```
-    /// # use recs::{ReservedBlock, World};
-    /// #[recs::component]
+    /// # use ae_ecs::{ReservedBlock, World};
+    /// #[ae_ecs::component]
     /// struct Health(u32);
     ///
     /// let mut world = World::with_memory::<3, 0>(ReservedBlock::new(1 << 20));
@@ -175,7 +175,7 @@ impl World {
     /// Borrow store `index` as a writable [`WorldView`].
     ///
     /// ```
-    /// # use recs::World;
+    /// # use ae_ecs::World;
     /// let mut world = World::new_custom::<2, 0>();
     /// let mut view = world.view(1);
     /// view.spawn(());
@@ -255,7 +255,7 @@ impl World {
     /// # Panics
     ///
     /// Panics if another component already uses `T`'s name or id. The message
-    /// names both; fix it with `#[recs::component(id = ...)]`.
+    /// names both; fix it with `#[ae_ecs::component(id = ...)]`.
     pub fn register<T: Component>(&mut self) -> ComponentId {
         let (id, registered) = self.components.register_typed::<T>();
         if let Registered::AttachedType = registered {

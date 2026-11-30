@@ -15,16 +15,16 @@
 
 use std::time::Duration;
 
-use recs::{ParOptions, ParTuner, Schedule, World};
+use ae_ecs::{ParOptions, ParTuner, Schedule, World};
 
-#[recs::component]
+#[ae_ecs::component]
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
 struct Position {
     x: f32,
     y: f32,
 }
 
-#[recs::component(page_size = 256)]
+#[ae_ecs::component(page_size = 256)]
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
 struct Velocity {
     x: f32,

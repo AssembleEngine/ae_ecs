@@ -1,4 +1,4 @@
-//! Attribute macros for `recs`.
+//! Attribute macros for `ae_ecs`.
 //!
 //! `#[component]` implements the component trait: name, stable id, views mask
 //! and page size.
@@ -146,23 +146,23 @@ impl Parse for ComponentArgs {
     }
 }
 
-/// Implements [`recs::Component`] for a struct, enum, or union.
+/// Implements [`ae_ecs::Component`] for a struct, enum, or union.
 ///
 /// ```ignore
-/// #[recs::component]
+/// #[ae_ecs::component]
 /// struct Position { x: f32, y: f32 }
 ///
-/// #[recs::component(page_size = 1024, views = RENDER | NET)]
+/// #[ae_ecs::component(page_size = 1024, views = RENDER | NET)]
 /// struct Velocity { x: f32, y: f32 }
 ///
-/// #[recs::component(name = "Hp", id = 0x1234)]
+/// #[ae_ecs::component(name = "Hp", id = 0x1234)]
 /// struct Health(u32);
 /// ```
 ///
 /// * `name` defaults to the bare type name (`Position`).
 /// * `id` defaults to the FNV-1a 64 hash of the name, so the same component
 ///   has the same id in every world. Give one explicitly to fix a collision.
-/// * `views` is an opaque `u32` bitmask; recs gives the bits no meaning.
+/// * `views` is an opaque `u32` bitmask; ae_ecs gives the bits no meaning.
 /// * `page_size` (also accepted bare, `#[component(256)]`) selects paged
 ///   columns; `0`, the default, means a contiguous vector. Non-zero values
 ///   must be powers of two.
@@ -196,7 +196,7 @@ pub fn component(attr: TokenStream, item: TokenStream) -> TokenStream {
         .name
         .unwrap_or_else(|| syn::LitStr::new(&ident.to_string(), ident.span()));
     let id = args.id.map(|id| {
-        quote! { const ID: ::recs::ComponentId = ::recs::ComponentId::from_raw(#id); }
+        quote! { const ID: ::ae_ecs::ComponentId = ::ae_ecs::ComponentId::from_raw(#id); }
     });
     let views = args
         .views
@@ -205,7 +205,7 @@ pub fn component(attr: TokenStream, item: TokenStream) -> TokenStream {
     quote! {
         #item
 
-        impl #impl_generics ::recs::Component for #ident #ty_generics #where_clause {
+        impl #impl_generics ::ae_ecs::Component for #ident #ty_generics #where_clause {
             const NAME: &'static str = #name;
             #id
             #views
@@ -226,12 +226,12 @@ pub fn component(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// Marks a type as the entity-column storage configuration for a world.
 ///
 /// ```ignore
-/// use recs::EntityStorage;
+/// use ae_ecs::EntityStorage;
 ///
-/// #[recs::entity_storage(page_size = 512)]
+/// #[ae_ecs::entity_storage(page_size = 512)]
 /// struct Entities;
 ///
-/// let mut world = recs::World::new_custom::<1, { Entities::PAGE_SIZE }>();
+/// let mut world = ae_ecs::World::new_custom::<1, { Entities::PAGE_SIZE }>();
 /// ```
 ///
 /// A page size of `0` means a contiguous vector.  Non-zero values must be a
@@ -257,7 +257,7 @@ pub fn entity_storage(attr: TokenStream, item: TokenStream) -> TokenStream {
     quote! {
         #item
 
-        impl #impl_generics ::recs::EntityStorage for #ident #ty_generics #where_clause {
+        impl #impl_generics ::ae_ecs::EntityStorage for #ident #ty_generics #where_clause {
             const PAGE_SIZE: usize = #page_size;
         }
 

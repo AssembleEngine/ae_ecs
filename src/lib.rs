@@ -1,4 +1,4 @@
-//! `recs` — a small archetype ECS modeled after Flecs, built to run on a host
+//! `ae_ecs` — a small archetype ECS modeled after Flecs, built to run on a host
 //! with its columns inside a WASM guest's linear memory.
 //!
 //! * Archetype columns for entities and components, as vectors or pages, with
@@ -54,4 +54,4 @@ pub use stream::{ColumnSpan, RawSpan, Reservation, Segment};
 pub use world::World;
 pub use world_view::{ReadGuard, ReadView, WorldView, WriteGuard};
 
-pub use recs_macros::{component, entity_storage};
+pub use ae_ecs_macros::{component, entity_storage};

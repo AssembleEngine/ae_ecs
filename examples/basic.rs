@@ -1,25 +1,25 @@
-use recs::{ReservedBlock, World};
+use ae_ecs::{ReservedBlock, World};
 
-#[recs::component]
+#[ae_ecs::component]
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
 struct Position {
     x: f32,
     y: f32,
 }
 
-#[recs::component(page_size = 256)]
+#[ae_ecs::component(page_size = 256)]
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
 struct Velocity {
     x: f32,
     y: f32,
 }
 
-#[recs::component]
+#[ae_ecs::component]
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct SpawnedBy(u32);
 
 /// `Position` relative to the parent, accumulated down the hierarchy.
-#[recs::component]
+#[ae_ecs::component]
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
 struct WorldPosition {
     x: f32,
@@ -38,7 +38,7 @@ fn main() {
     world.register::<SpawnedBy>();
     world.register::<WorldPosition>();
 
-    // The caller owns the thread pool; recs never creates threads.
+    // The caller owns the thread pool; ae_ecs never creates threads.
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(4)
         .build()

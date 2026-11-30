@@ -1,22 +1,22 @@
-//! Recs vs. vendored Flecs 4.2.0 benchmarks.
+//! ae_ecs vs. vendored Flecs 4.2.0 benchmarks.
 //!
 //! Run with:
 //!
 //! ```bash
-//! cargo bench --bench ecs              # recs vs flecs median comparison
+//! cargo bench --bench ecs              # ae_ecs vs flecs median comparison
 //! cargo bench --bench ecs -- --rows    # detailed per-implementation rows
 //! cargo bench --bench ecs -- --tree    # Divan's native tree output
 //! cargo bench --bench ecs -- --test    # run each benchmark once
 //! ```
 //!
-//! Each scenario is a Divan bench group with one branch for recs and one for
+//! Each scenario is a Divan bench group with one branch for ae_ecs and one for
 //! Flecs.  Divan itself only renders a tree; the default comparison table is
 //! produced by flattening and regrouping that output (see `comparison_table`).
 //!
 //! The Flecs side calls a small C shim around `vendor/flecs`.  Both sides use
 //! the same workload sizes and the same high-level operations.
 //!
-//! Multithreaded query iteration uses Rayon via `recs::Query::each_par` on a
+//! Multithreaded query iteration uses Rayon via `ae_ecs::Query::each_par` on a
 //! caller-owned pool, and a `multi_threaded` Flecs system run by
 //! `ecs_progress` on Flecs worker threads. Both use `PARALLEL_THREADS`
 //! threads in total, counting the calling thread, which works on both sides.
@@ -24,37 +24,37 @@
 use std::ffi::OsString;
 use std::process::{Command, ExitCode};
 
+use ae_ecs::{Entity, World};
 use flecs_bench::{FlecsHierarchy, FlecsWorld, HierarchyStorage};
-use recs::{Entity, World};
 
-#[recs::component]
+#[ae_ecs::component]
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
 struct Position {
     x: f32,
     y: f32,
 }
 
-#[recs::component(page_size = 256)]
+#[ae_ecs::component(page_size = 256)]
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
 struct Velocity {
     x: f32,
     y: f32,
 }
 
-#[recs::component]
+#[ae_ecs::component]
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
 struct Health {
     value: i32,
 }
 
-#[recs::component]
+#[ae_ecs::component]
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
 struct LocalPos {
     x: f32,
     y: f32,
 }
 
-#[recs::component]
+#[ae_ecs::component]
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
 struct WorldPos {
     x: f32,
@@ -64,10 +64,10 @@ struct WorldPos {
 const COUNTS: [usize; 3] = [1_000, 10_000, 100_000];
 
 /// Threads working on `query_iteration_parallel`, including the calling
-/// thread, for both sides (Flecs `ecs_set_threads`, recs pool + caller).
+/// thread, for both sides (Flecs `ecs_set_threads`, ae_ecs pool + caller).
 const PARALLEL_THREADS: usize = 4;
 
-fn recs_world() -> World {
+fn ae_ecs_world() -> World {
     let mut world = World::new();
     world.register::<Position>();
     world.register::<Velocity>();
@@ -75,8 +75,8 @@ fn recs_world() -> World {
     world
 }
 
-fn recs_world_with_positions(count: usize) -> (World, Vec<Entity>) {
-    let mut world = recs_world();
+fn ae_ecs_world_with_positions(count: usize) -> (World, Vec<Entity>) {
+    let mut world = ae_ecs_world();
     let entities = world.view(0).spawn_many(count, |i| {
         (Position {
             x: i as f32,
@@ -86,8 +86,8 @@ fn recs_world_with_positions(count: usize) -> (World, Vec<Entity>) {
     (world, entities)
 }
 
-fn recs_world_with_positions_velocities(count: usize) -> (World, Vec<Entity>) {
-    let mut world = recs_world();
+fn ae_ecs_world_with_positions_velocities(count: usize) -> (World, Vec<Entity>) {
+    let mut world = ae_ecs_world();
     let entities = world.view(0).spawn_many(count, |i| {
         (
             Position {
@@ -100,8 +100,8 @@ fn recs_world_with_positions_velocities(count: usize) -> (World, Vec<Entity>) {
     (world, entities)
 }
 
-fn recs_world_with_health(count: usize) -> (World, Vec<Entity>) {
-    let mut world = recs_world();
+fn ae_ecs_world_with_health(count: usize) -> (World, Vec<Entity>) {
+    let mut world = ae_ecs_world();
     let entities = world.view(0).spawn_many(count, |i| {
         (
             Position {
@@ -126,7 +126,7 @@ fn tree_count(count: usize) -> usize {
 }
 
 /// The same forest as `fb_hier_build`: tree by tree, level by level.
-fn recs_forest(count: usize) -> (World, Vec<Entity>) {
+fn ae_ecs_forest(count: usize) -> (World, Vec<Entity>) {
     let mut world = World::new();
     world.register::<LocalPos>();
     world.register::<WorldPos>();
@@ -161,7 +161,7 @@ fn recs_forest(count: usize) -> (World, Vec<Entity>) {
     (world, out)
 }
 
-fn recs_propagate(world: &mut World) -> f64 {
+fn ae_ecs_propagate(world: &mut World) -> f64 {
     let mut sum = 0.0;
     world
         .view(0)
@@ -215,7 +215,7 @@ fn flecs_world_with_health(count: usize) -> (FlecsWorld, Vec<u64>) {
 
 const WRAPPER_FLAGS: [&str; 3] = ["--table", "--rows", "--tree"];
 const PASSTHROUGH_FLAGS: [&str; 4] = ["--test", "--list", "--help", "-h"];
-const INNER_ENV: &str = "RECS_DIVAN_BENCH_INNER";
+const INNER_ENV: &str = "AE_ECS_DIVAN_BENCH_INNER";
 
 #[derive(Clone, Copy)]
 enum TableMode {
@@ -255,9 +255,9 @@ fn main() -> ExitCode {
 mod spawn_individual {
     use super::*;
 
-    #[divan::bench(name = "recs", args = COUNTS)]
-    fn recs(bencher: divan::Bencher, count: usize) {
-        bencher.with_inputs(recs_world).bench_refs(|world| {
+    #[divan::bench(name = "ae_ecs", args = COUNTS)]
+    fn ae_ecs(bencher: divan::Bencher, count: usize) {
+        bencher.with_inputs(ae_ecs_world).bench_refs(|world| {
             let mut view = world.view(0);
             for i in 0..count {
                 view.spawn((
@@ -283,9 +283,9 @@ mod spawn_individual {
 mod spawn_bulk {
     use super::*;
 
-    #[divan::bench(name = "recs", args = COUNTS)]
-    fn recs(bencher: divan::Bencher, count: usize) {
-        bencher.with_inputs(recs_world).bench_refs(|world| {
+    #[divan::bench(name = "ae_ecs", args = COUNTS)]
+    fn ae_ecs(bencher: divan::Bencher, count: usize) {
+        bencher.with_inputs(ae_ecs_world).bench_refs(|world| {
             world.view(0).spawn_many(count, |i| {
                 (
                     Position {
@@ -312,10 +312,10 @@ mod spawn_bulk {
 mod add_component {
     use super::*;
 
-    #[divan::bench(name = "recs", args = COUNTS)]
-    fn recs(bencher: divan::Bencher, count: usize) {
+    #[divan::bench(name = "ae_ecs", args = COUNTS)]
+    fn ae_ecs(bencher: divan::Bencher, count: usize) {
         bencher
-            .with_inputs(|| recs_world_with_positions(count))
+            .with_inputs(|| ae_ecs_world_with_positions(count))
             .bench_refs(|(world, entities)| {
                 let mut view = world.view(0);
                 for entity in entities.iter() {
@@ -338,10 +338,10 @@ mod add_component {
 mod remove_component {
     use super::*;
 
-    #[divan::bench(name = "recs", args = COUNTS)]
-    fn recs(bencher: divan::Bencher, count: usize) {
+    #[divan::bench(name = "ae_ecs", args = COUNTS)]
+    fn ae_ecs(bencher: divan::Bencher, count: usize) {
         bencher
-            .with_inputs(|| recs_world_with_health(count))
+            .with_inputs(|| ae_ecs_world_with_health(count))
             .bench_refs(|(world, entities)| {
                 let mut view = world.view(0);
                 for entity in entities.iter() {
@@ -364,10 +364,10 @@ mod remove_component {
 mod delete_entities {
     use super::*;
 
-    #[divan::bench(name = "recs", args = COUNTS)]
-    fn recs(bencher: divan::Bencher, count: usize) {
+    #[divan::bench(name = "ae_ecs", args = COUNTS)]
+    fn ae_ecs(bencher: divan::Bencher, count: usize) {
         bencher
-            .with_inputs(|| recs_world_with_positions_velocities(count))
+            .with_inputs(|| ae_ecs_world_with_positions_velocities(count))
             .bench_refs(|(world, entities)| {
                 let mut view = world.view(0);
                 for entity in entities.iter() {
@@ -390,9 +390,9 @@ mod delete_entities {
 mod query_iteration {
     use super::*;
 
-    #[divan::bench(name = "recs", args = COUNTS)]
-    fn recs(bencher: divan::Bencher, count: usize) {
-        let (mut world, _) = recs_world_with_positions_velocities(count);
+    #[divan::bench(name = "ae_ecs", args = COUNTS)]
+    fn ae_ecs(bencher: divan::Bencher, count: usize) {
+        let (mut world, _) = ae_ecs_world_with_positions_velocities(count);
         let mut view = world.view(0);
         let mut query = view.query::<(&Position, &Velocity)>();
         bencher.bench_local(|| {
@@ -418,13 +418,13 @@ mod query_iteration_parallel {
     // The caller owns the Rayon pool; `each_par` only schedules work onto it.
     // The calling thread works too, as Flecs stage 0 does, so the pool gets
     // one thread fewer than the total.
-    #[divan::bench(name = "recs_rayon", args = COUNTS)]
-    fn recs_rayon(bencher: divan::Bencher, count: usize) {
+    #[divan::bench(name = "ae_ecs_rayon", args = COUNTS)]
+    fn ae_ecs_rayon(bencher: divan::Bencher, count: usize) {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(PARALLEL_THREADS - 1)
             .build()
             .unwrap();
-        let (mut world, _) = recs_world_with_positions_velocities(count);
+        let (mut world, _) = ae_ecs_world_with_positions_velocities(count);
 
         bencher.bench_local(|| {
             let mut view = world.view(0);
@@ -441,7 +441,7 @@ mod query_iteration_parallel {
     // Flecs owns its worker threads (`ecs_set_threads`) and splits the
     // multi-threaded system's matched tables across them. Each sample is one
     // `ecs_progress` frame, which includes the pipeline's sync point, just as
-    // the recs side includes `apply`.
+    // the ae_ecs side includes `apply`.
     #[divan::bench(name = "flecs", args = COUNTS)]
     fn flecs(bencher: divan::Bencher, count: usize) {
         let (mut world, _) = FlecsWorld::with_positions_velocities(count);
@@ -458,18 +458,18 @@ mod query_iteration_parallel {
 mod hierarchy_propagate_childof {
     use super::*;
 
-    #[divan::bench(name = "recs", args = COUNTS)]
-    fn recs(bencher: divan::Bencher, count: usize) {
-        let (mut world, _) = recs_forest(count);
-        bencher.bench_local(|| divan::black_box(recs_propagate(&mut world)));
+    #[divan::bench(name = "ae_ecs", args = COUNTS)]
+    fn ae_ecs(bencher: divan::Bencher, count: usize) {
+        let (mut world, _) = ae_ecs_forest(count);
+        bencher.bench_local(|| divan::black_box(ae_ecs_propagate(&mut world)));
     }
 
     #[divan::bench(name = "flecs", args = COUNTS)]
     fn flecs(bencher: divan::Bencher, count: usize) {
         let (mut world, _) =
             FlecsHierarchy::build(tree_count(count), FANOUT, DEPTH, HierarchyStorage::ChildOf);
-        let (mut recs, _) = recs_forest(count);
-        assert_eq!(world.propagate(), recs_propagate(&mut recs));
+        let (mut ae_ecs, _) = ae_ecs_forest(count);
+        assert_eq!(world.propagate(), ae_ecs_propagate(&mut ae_ecs));
         bencher.bench_local(|| divan::black_box(world.propagate()));
     }
 }
@@ -480,18 +480,18 @@ mod hierarchy_propagate_childof {
 mod hierarchy_propagate_parent {
     use super::*;
 
-    #[divan::bench(name = "recs", args = COUNTS)]
-    fn recs(bencher: divan::Bencher, count: usize) {
-        let (mut world, _) = recs_forest(count);
-        bencher.bench_local(|| divan::black_box(recs_propagate(&mut world)));
+    #[divan::bench(name = "ae_ecs", args = COUNTS)]
+    fn ae_ecs(bencher: divan::Bencher, count: usize) {
+        let (mut world, _) = ae_ecs_forest(count);
+        bencher.bench_local(|| divan::black_box(ae_ecs_propagate(&mut world)));
     }
 
     #[divan::bench(name = "flecs", args = COUNTS)]
     fn flecs(bencher: divan::Bencher, count: usize) {
         let (mut world, _) =
             FlecsHierarchy::build(tree_count(count), FANOUT, DEPTH, HierarchyStorage::Parent);
-        let (mut recs, _) = recs_forest(count);
-        assert_eq!(world.propagate(), recs_propagate(&mut recs));
+        let (mut ae_ecs, _) = ae_ecs_forest(count);
+        assert_eq!(world.propagate(), ae_ecs_propagate(&mut ae_ecs));
         bencher.bench_local(|| divan::black_box(world.propagate()));
     }
 }
@@ -501,13 +501,13 @@ mod hierarchy_propagate_parent {
 mod hierarchy_propagate_parallel {
     use super::*;
 
-    #[divan::bench(name = "recs_rayon", args = COUNTS)]
-    fn recs_rayon(bencher: divan::Bencher, count: usize) {
+    #[divan::bench(name = "ae_ecs_rayon", args = COUNTS)]
+    fn ae_ecs_rayon(bencher: divan::Bencher, count: usize) {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(PARALLEL_THREADS - 1)
             .build()
             .unwrap();
-        let (mut world, _) = recs_forest(count);
+        let (mut world, _) = ae_ecs_forest(count);
         bencher.bench_local(|| {
             world
                 .view(0)
@@ -520,7 +520,7 @@ mod hierarchy_propagate_parallel {
 
 /// Drifting workloads: each sample is one whole cycle of `DRIFT_PERIOD`
 /// frames of a heavy `(&mut Position, &Velocity)` loop whose work changes
-/// slowly, on `PARALLEL_THREADS` threads. recs runs `each_par_adaptive`,
+/// slowly, on `PARALLEL_THREADS` threads. ae_ecs runs `each_par_adaptive`,
 /// which learns per loop whether, how and how wide to split; Flecs runs a
 /// `multi_threaded` system with `ecs_progress`, which always splits every
 /// table across all workers. Both do the same math per row.
@@ -553,7 +553,7 @@ fn spin(position: &mut Position, velocity: &Velocity, iterations: u32) {
     position.x = x;
 }
 
-fn recs_spin_frame(world: &mut World, pool: &rayon::ThreadPool, iterations: u32) {
+fn ae_ecs_spin_frame(world: &mut World, pool: &rayon::ThreadPool, iterations: u32) {
     world
         .view(0)
         .query::<(&mut Position, &Velocity)>()
@@ -562,7 +562,7 @@ fn recs_spin_frame(world: &mut World, pool: &rayon::ThreadPool, iterations: u32)
         });
 }
 
-fn recs_position_sum(world: &mut World) -> f64 {
+fn ae_ecs_position_sum(world: &mut World) -> f64 {
     let mut sum = 0.0;
     world
         .view(0)
@@ -579,13 +579,13 @@ fn spin_pool() -> rayon::ThreadPool {
 }
 
 /// Both sides compute the same values: one frame each, compared by sum.
-fn check_spin(recs: &mut World, pool: &rayon::ThreadPool, flecs: &mut FlecsWorld) {
-    recs_spin_frame(recs, pool, 5);
-    let expected = recs_position_sum(recs);
+fn check_spin(ae_ecs: &mut World, pool: &rayon::ThreadPool, flecs: &mut FlecsWorld) {
+    ae_ecs_spin_frame(ae_ecs, pool, 5);
+    let expected = ae_ecs_position_sum(ae_ecs);
     let actual = flecs.run_spin(5);
     assert!(
         (expected - actual).abs() <= 1e-9 * expected.abs().max(1.0),
-        "recs {expected} vs flecs {actual}"
+        "ae_ecs {expected} vs flecs {actual}"
     );
 }
 
@@ -595,16 +595,16 @@ mod drifting_work_per_row {
 
     const ROWS: usize = 2048;
 
-    #[divan::bench(name = "recs_adaptive")]
-    fn recs_adaptive(bencher: divan::Bencher) {
+    #[divan::bench(name = "ae_ecs_adaptive")]
+    fn ae_ecs_adaptive(bencher: divan::Bencher) {
         let pool = spin_pool();
-        let (mut world, _) = recs_world_with_positions_velocities(ROWS);
+        let (mut world, _) = ae_ecs_world_with_positions_velocities(ROWS);
         let (mut flecs, _) = FlecsWorld::with_positions_velocities(ROWS);
         flecs.enable_spin(PARALLEL_THREADS);
         check_spin(&mut world, &pool, &mut flecs);
         bencher.bench_local(|| {
             for frame in 0..DRIFT_PERIOD {
-                recs_spin_frame(&mut world, &pool, drift_iterations(frame));
+                ae_ecs_spin_frame(&mut world, &pool, drift_iterations(frame));
             }
         });
     }
@@ -625,10 +625,10 @@ mod drifting_work_per_row {
 mod drifting_row_count {
     use super::*;
 
-    #[divan::bench(name = "recs_adaptive")]
-    fn recs_adaptive(bencher: divan::Bencher) {
+    #[divan::bench(name = "ae_ecs_adaptive")]
+    fn ae_ecs_adaptive(bencher: divan::Bencher) {
         let pool = spin_pool();
-        let (mut world, mut entities) = recs_world_with_positions_velocities(drift_rows(0));
+        let (mut world, mut entities) = ae_ecs_world_with_positions_velocities(drift_rows(0));
         bencher.bench_local(|| {
             for frame in 0..DRIFT_PERIOD {
                 let target = drift_rows(frame);
@@ -648,7 +648,7 @@ mod drifting_row_count {
                 while entities.len() > target {
                     view.despawn(entities.pop().unwrap());
                 }
-                recs_spin_frame(&mut world, &pool, DRIFT_HEAVY);
+                ae_ecs_spin_frame(&mut world, &pool, DRIFT_HEAVY);
             }
         });
     }
@@ -683,9 +683,9 @@ mod drifting_row_count {
 mod hierarchy_reparent_propagate {
     use super::*;
 
-    #[divan::bench(name = "recs", args = COUNTS)]
-    fn recs(bencher: divan::Bencher, count: usize) {
-        let (mut world, entities) = recs_forest(count);
+    #[divan::bench(name = "ae_ecs", args = COUNTS)]
+    fn ae_ecs(bencher: divan::Bencher, count: usize) {
+        let (mut world, entities) = ae_ecs_forest(count);
         let moves = reparent_moves(&entities, count);
         let mut away = false;
         bencher.bench_local(|| {
@@ -695,7 +695,7 @@ mod hierarchy_reparent_propagate {
                 view.set_parent(child, if away { there } else { home });
             }
 
-            divan::black_box(recs_propagate(&mut world))
+            divan::black_box(ae_ecs_propagate(&mut world))
         });
     }
 
@@ -705,14 +705,14 @@ mod hierarchy_reparent_propagate {
             FlecsHierarchy::build(tree_count(count), FANOUT, DEPTH, HierarchyStorage::Parent);
         let moves = reparent_moves(&entities, count);
         // Both sides agree after the subtrees move away.
-        let (mut recs, recs_entities) = recs_forest(count);
-        for &(child, _, there) in &reparent_moves(&recs_entities, count) {
-            recs.view(0).set_parent(child, there);
+        let (mut ae_ecs, ae_ecs_entities) = ae_ecs_forest(count);
+        for &(child, _, there) in &reparent_moves(&ae_ecs_entities, count) {
+            ae_ecs.view(0).set_parent(child, there);
         }
         for &(child, _, there) in &moves {
             world.set_parent(child, there);
         }
-        assert_eq!(world.propagate(), recs_propagate(&mut recs));
+        assert_eq!(world.propagate(), ae_ecs_propagate(&mut ae_ecs));
         let mut away = true;
         bencher.bench_local(|| {
             away = !away;
@@ -725,14 +725,14 @@ mod hierarchy_reparent_propagate {
 }
 
 /// As `hierarchy_reparent_propagate`, but each move goes to another tree, so
-/// recs rebuilds its whole flattened order every frame.
+/// ae_ecs rebuilds its whole flattened order every frame.
 #[divan::bench_group]
 mod hierarchy_cross_tree_propagate {
     use super::*;
 
-    #[divan::bench(name = "recs", args = COUNTS)]
-    fn recs(bencher: divan::Bencher, count: usize) {
-        let (mut world, entities) = recs_forest(count);
+    #[divan::bench(name = "ae_ecs", args = COUNTS)]
+    fn ae_ecs(bencher: divan::Bencher, count: usize) {
+        let (mut world, entities) = ae_ecs_forest(count);
         let moves = cross_tree_moves(&entities, count);
         let mut away = false;
         bencher.bench_local(|| {
@@ -741,7 +741,7 @@ mod hierarchy_cross_tree_propagate {
             for &(child, home, there) in &moves {
                 view.set_parent(child, if away { there } else { home });
             }
-            divan::black_box(recs_propagate(&mut world))
+            divan::black_box(ae_ecs_propagate(&mut world))
         });
     }
 
@@ -750,14 +750,14 @@ mod hierarchy_cross_tree_propagate {
         let (mut world, entities) =
             FlecsHierarchy::build(tree_count(count), FANOUT, DEPTH, HierarchyStorage::Parent);
         let moves = cross_tree_moves(&entities, count);
-        let (mut recs, recs_entities) = recs_forest(count);
-        for &(child, _, there) in &cross_tree_moves(&recs_entities, count) {
-            recs.view(0).set_parent(child, there);
+        let (mut ae_ecs, ae_ecs_entities) = ae_ecs_forest(count);
+        for &(child, _, there) in &cross_tree_moves(&ae_ecs_entities, count) {
+            ae_ecs.view(0).set_parent(child, there);
         }
         for &(child, _, there) in &moves {
             world.set_parent(child, there);
         }
-        assert_eq!(world.propagate(), recs_propagate(&mut recs));
+        assert_eq!(world.propagate(), ae_ecs_propagate(&mut ae_ecs));
         let mut away = true;
         bencher.bench_local(|| {
             away = !away;
@@ -770,34 +770,34 @@ mod hierarchy_cross_tree_propagate {
 }
 
 /// The forest plus one unrelated entity, which turns on the pass over rows
-/// outside the hierarchy; recs only.
+/// outside the hierarchy; ae_ecs only.
 #[divan::bench_group]
 mod hierarchy_propagate_one_loose {
     use super::*;
 
-    #[divan::bench(name = "recs", args = COUNTS)]
-    fn recs(bencher: divan::Bencher, count: usize) {
-        let (mut world, _) = recs_forest(count);
+    #[divan::bench(name = "ae_ecs", args = COUNTS)]
+    fn ae_ecs(bencher: divan::Bencher, count: usize) {
+        let (mut world, _) = ae_ecs_forest(count);
         world.register::<Health>();
         world.view(0).spawn((Health::default(),));
-        bencher.bench_local(|| divan::black_box(recs_propagate(&mut world)));
+        bencher.bench_local(|| divan::black_box(ae_ecs_propagate(&mut world)));
     }
 }
 
 /// Half the entities in the forest, half loose with the same components;
-/// recs only.
+/// ae_ecs only.
 #[divan::bench_group]
 mod hierarchy_propagate_half_loose {
     use super::*;
 
-    #[divan::bench(name = "recs", args = COUNTS)]
-    fn recs(bencher: divan::Bencher, count: usize) {
-        let (mut world, _) = recs_forest(count / 2);
+    #[divan::bench(name = "ae_ecs", args = COUNTS)]
+    fn ae_ecs(bencher: divan::Bencher, count: usize) {
+        let (mut world, _) = ae_ecs_forest(count / 2);
         let loose = count - world.view(0).entity_count();
         world
             .view(0)
             .spawn_many(loose, |_| (LocalPos::default(), WorldPos::default()));
-        bencher.bench_local(|| divan::black_box(recs_propagate(&mut world)));
+        bencher.bench_local(|| divan::black_box(ae_ecs_propagate(&mut world)));
     }
 }
 
@@ -961,17 +961,19 @@ fn parse_rows(output: &str) -> Vec<BenchRow> {
     rows
 }
 
-/// Default output: one row per scenario/size, with recs and flecs medians
+/// Default output: one row per scenario/size, with ae_ecs and flecs medians
 /// side by side.
 fn comparison_table(output: &str) -> Option<String> {
     let mut tests: Vec<ComparisonRow> = Vec::new();
 
     for row in parse_rows(output) {
         let components: Vec<&str> = row.path.split('/').collect();
-        let Some(implementation_index) = components
-            .iter()
-            .position(|part| matches!(*part, "recs" | "flecs" | "recs_rayon" | "recs_adaptive"))
-        else {
+        let Some(implementation_index) = components.iter().position(|part| {
+            matches!(
+                *part,
+                "ae_ecs" | "flecs" | "ae_ecs_rayon" | "ae_ecs_adaptive"
+            )
+        }) else {
             continue;
         };
         let implementation = components[implementation_index];
@@ -984,7 +986,7 @@ fn comparison_table(output: &str) -> Option<String> {
         } else {
             tests.push(ComparisonRow {
                 test,
-                recs: None,
+                ae_ecs: None,
                 flecs: None,
             });
             tests.len() - 1
@@ -994,7 +996,7 @@ fn comparison_table(output: &str) -> Option<String> {
         if implementation == "flecs" {
             slot.flecs = Some(row.median);
         } else {
-            slot.recs = Some(row.median);
+            slot.ae_ecs = Some(row.median);
         }
     }
 
@@ -1003,16 +1005,16 @@ fn comparison_table(output: &str) -> Option<String> {
     }
 
     let headers: &[&[&str]] = &[
-        &["", "recs", "flecs", "recs"],
+        &["", "ae_ecs", "flecs", "ae_ecs"],
         &["test", "median", "median", "speedup"],
     ];
     let rows: Vec<Vec<String>> = tests
         .into_iter()
         .map(|row| {
-            let speedup = speedup(row.recs.as_deref(), row.flecs.as_deref());
+            let speedup = speedup(row.ae_ecs.as_deref(), row.flecs.as_deref());
             vec![
                 row.test,
-                row.recs.unwrap_or_else(|| "-".to_string()),
+                row.ae_ecs.unwrap_or_else(|| "-".to_string()),
                 row.flecs.unwrap_or_else(|| "-".to_string()),
                 speedup,
             ]
@@ -1022,14 +1024,14 @@ fn comparison_table(output: &str) -> Option<String> {
     Some(render_table(headers, &rows))
 }
 
-/// How much faster recs is than flecs, from their medians: `x2.00` means recs
-/// takes half the time, below `x1.00` means recs is slower.
-fn speedup(recs: Option<&str>, flecs: Option<&str>) -> String {
+/// How much faster ae_ecs is than flecs, from their medians: `x2.00` means ae_ecs
+/// takes half the time, below `x1.00` means ae_ecs is slower.
+fn speedup(ae_ecs: Option<&str>, flecs: Option<&str>) -> String {
     match (
-        recs.and_then(parse_duration),
+        ae_ecs.and_then(parse_duration),
         flecs.and_then(parse_duration),
     ) {
-        (Some(recs), Some(flecs)) if recs > 0.0 => format!("x{:.2}", flecs / recs),
+        (Some(ae_ecs), Some(flecs)) if ae_ecs > 0.0 => format!("x{:.2}", flecs / ae_ecs),
         _ => "-".to_string(),
     }
 }
@@ -1073,7 +1075,7 @@ fn detailed_table(output: &str) -> Option<String> {
 
 struct ComparisonRow {
     test: String,
-    recs: Option<String>,
+    ae_ecs: Option<String>,
     flecs: Option<String>,
 }
 

@@ -1,7 +1,7 @@
 //! Raw column spans for streaming: segments on the read side, and
 //! `reserve` / `commit` on the write side.
 //!
-//! recs never copies streamed bytes itself. It hands out `(pointer, bytes)`
+//! ae_ecs never copies streamed bytes itself. It hands out `(pointer, bytes)`
 //! spans for the entity column and each component column, split at page
 //! boundaries, and the caller copies between them. Only plain-data components
 //! (no `Drop`) may be accessed this way.

@@ -1,4 +1,4 @@
-# recs
+# ae_ecs
 
 A minimal Rust archetype ECS scaffold modeled after Flecs 4.2.  The goal of this
 first version is to establish the storage and mutation architecture, not to
@@ -9,7 +9,7 @@ cargo test
 cargo run --example basic
 ```
 
-The workspace contains the `recs` library and the `recs-macros` proc-macro crate.
+The workspace contains the `ae_ecs` library and the `ae_ecs_macros` proc-macro crate.
 
 ## What exists
 
@@ -34,13 +34,13 @@ The workspace contains the `recs` library and the `recs-macros` proc-macro crate
 ## Quick example
 
 ```rust
-use recs::World;
+use ae_ecs::World;
 
-#[recs::component]
+#[ae_ecs::component]
 #[derive(Clone, Copy, Default)]
 struct Position { x: f32, y: f32 }
 
-#[recs::component(page_size = 256)]
+#[ae_ecs::component(page_size = 256)]
 #[derive(Clone, Copy, Default)]
 struct Velocity { x: f32, y: f32 }
 
@@ -79,7 +79,7 @@ without `*_in` variants, so a store id never has to be threaded through
 `spawn`, `query`, or `apply`:
 
 ```rust
-let mut world = recs::World::new_custom::<2, 0>();
+let mut world = ae_ecs::World::new_custom::<2, 0>();
 
 {
     let mut read = world.view(0);
@@ -256,18 +256,18 @@ Column page size is selected per component definition, and separately for the
 entity column:
 
 ```rust
-use recs::EntityStorage;
+use ae_ecs::EntityStorage;
 
-#[recs::component]                 // 0 = contiguous vector
+#[ae_ecs::component]                 // 0 = contiguous vector
 struct Position { x: f32, y: f32 }
 
-#[recs::component(page_size = 256)] // paged, 256 elements per page
+#[ae_ecs::component(page_size = 256)] // paged, 256 elements per page
 struct Velocity { x: f32, y: f32 }
 
-#[recs::entity_storage(page_size = 512)]
+#[ae_ecs::entity_storage(page_size = 512)]
 struct Entities;
 
-let mut world = recs::World::new_custom::<1, { Entities::PAGE_SIZE }>();
+let mut world = ae_ecs::World::new_custom::<1, { Entities::PAGE_SIZE }>();
 ```
 
 Macro arguments are compile-time constants.  A page size of `0` means vector
@@ -287,7 +287,7 @@ of all `N` stores in one `MemoryBlock`, such as a reserved range of WASM linear
 memory:
 
 ```rust
-use recs::{ReservedBlock, World};
+use ae_ecs::{ReservedBlock, World};
 
 let mut world = World::with_memory::<3, 0>(ReservedBlock::new(64 << 20));
 ```
@@ -298,7 +298,7 @@ let mut world = World::with_memory::<3, 0>(ReservedBlock::new(64 << 20));
 - One deterministic buddy allocator serves all stores, with no fixed share
   each. Freed blocks merge and are reused by any store. Its bookkeeping stays
   on the host heap; only column bytes are written into the block.
-- When the block is full, recs calls `resize`; if that fails, it panics with
+- When the block is full, ae_ecs calls `resize`; if that fails, it panics with
   the requested, used and block sizes.
 - The entity index, archetype tables and query caches stay on the Rust heap.
 - `clear` keeps capacity; `compact` (per store or world) gives it back.
@@ -334,13 +334,13 @@ cargo bench --bench ecs -- spawn_individual   # filter by benchmark name
 cargo bench --bench ecs -- --rows             # detailed per-implementation rows
 cargo bench --bench ecs -- --tree             # Divan's native tree output
 cargo bench --bench ecs -- --test             # run each benchmark once
-cargo bench --bench par                       # recs parallel schedules only
+cargo bench --bench par                       # ae_ecs parallel schedules only
 ```
 
 The Divan benchmark wrapper prints a comparison table with one row per
-`scenario/size`, a median column for each implementation, and a recs speedup
-column: `flecs / recs` from the medians, so `x2.00` means recs takes half the
-time and a value below `x1.00` means recs is slower. The release
+`scenario/size`, a median column for each implementation, and an ae_ecs speedup
+column: `flecs / ae_ecs` from the medians, so `x2.00` means ae_ecs takes half the
+time and a value below `x1.00` means ae_ecs is slower. The release
 build disables Flecs debug checks. Structural benchmarks time operations on
 fresh inputs and exclude world construction and teardown. Both serial query
 benchmarks reuse their query and accumulate the same values in 64-bit floats.
@@ -361,7 +361,7 @@ Scenarios:
 | `query_iteration_parallel` | 4 threads (caller + 3 workers): `Query::each_par` on a 3-thread Rayon pool vs. a `multi_threaded` Flecs system run with `ecs_progress` after `ecs_set_threads(4)` |
 | `hierarchy_propagate_childof` | Forest of trees (fanout 4, 3 levels below each root): `world = parent world + local` parents first. Flecs: `(ChildOf, parent)` pairs and a `cascade` query |
 | `hierarchy_propagate_parent` | Same, Flecs with the non-fragmenting `Parent` component, iterated per `ParentDepth` group with a parent lookup per row |
-| `hierarchy_propagate_parallel` | Same forest, `propagate_par` with 4 threads; recs only |
+| `hierarchy_propagate_parallel` | Same forest, `propagate_par` with 4 threads; ae_ecs only |
 | `hierarchy_reparent_propagate` | Per frame, move the first level-1 subtree of every 100th tree between depth 1 and depth 3, then propagate. Flecs `Parent` storage |
 | `drifting_work_per_row` | One 512-frame cycle of a heavy `(&mut Position, &Velocity)` loop on 4 threads over 2048 rows, per-row work drifting from 1 to 128 iterations of float math: `for_each_par_adaptive` vs. a `multi_threaded` Flecs system |
 | `drifting_row_count` | Same loop at 32 iterations per row while the row count drifts from 256 to 8192 and back through spawns and despawns between frames |
@@ -369,10 +369,10 @@ Scenarios:
 Sizes are `1k`, `10k`, and `100k` entities, except for the `drifting_*`
 cycles, which set their own.  In the parallel scenario each
 Flecs sample is one pipeline frame on worker threads started with
-`ecs_set_threads`, including the sync point; the recs sample likewise includes
+`ecs_set_threads`, including the sync point; the ae_ecs sample likewise includes
 applying the (empty) deferred buffer.
 
-`benches/par.rs` compares recs' own parallel schedules (serial, static,
+`benches/par.rs` compares ae_ecs' own parallel schedules (serial, static,
 probe and adaptive) from 256 to 262k rows, with a light and a heavy callback,
 on a pool that is still awake (`hot_*`) and on one that has gone to sleep
 after a 1 ms pause before every sample (`cold_*`).
@@ -386,12 +386,12 @@ never splits them) and 268 ms and 229 ms serially.
 Benchmarks build with `codegen-units = 1` (`[profile.bench]` in `Cargo.toml`).
 With the default 16 units, an unrelated change can stop the per-row callback
 from being inlined into the iteration loop and double `each_par`'s cost, so
-results would swing between builds. Release builds of applications using recs
+results would swing between builds. Release builds of applications using ae_ecs
 may want the same setting, or LTO.
 
 ## Architecture
 
-The design for embedding recs in AssembleEngine, covering caller-provided
+The design for embedding ae_ecs in AssembleEngine, covering caller-provided
 memory, render stores and streaming, is in
 [`docs/assemble-engine-design.md`](docs/assemble-engine-design.md).
 
@@ -428,7 +428,7 @@ World
 
 ## Flecs mapping
 
-| Flecs | recs prototype |
+| Flecs | ae_ecs prototype |
 |---|---|
 | `ecs_entity_t` with generation | `Entity(u64)` |
 | `ecs_entity_index_t` dense/page records | `Store::entities` + free list |

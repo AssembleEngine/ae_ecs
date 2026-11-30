@@ -1,14 +1,14 @@
-use recs::{Entity, World};
+use ae_ecs::{Entity, World};
 
-#[recs::component]
+#[ae_ecs::component]
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
 struct Local(f32);
 
-#[recs::component]
+#[ae_ecs::component]
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
 struct Global(f32);
 
-#[recs::component]
+#[ae_ecs::component]
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
 struct Tag;
 
@@ -24,7 +24,7 @@ fn sum(parent: Option<&Global>, local: &Local, global: &mut Global) {
     global.0 = parent.map_or(0.0, |p| p.0) + local.0;
 }
 
-fn children(view: &recs::WorldView<'_>, e: Entity) -> Vec<Entity> {
+fn children(view: &ae_ecs::WorldView<'_>, e: Entity) -> Vec<Entity> {
     view.children(e).collect()
 }
 
@@ -146,7 +146,7 @@ fn clear_resets_hierarchy() {
 }
 
 /// Reference result: walk up the parent chain for every entity.
-fn expected(view: &recs::WorldView<'_>, e: Entity) -> f32 {
+fn expected(view: &ae_ecs::WorldView<'_>, e: Entity) -> f32 {
     let mut total = 0.0;
     let mut cur = Some(e);
     while let Some(entity) = cur {
@@ -159,7 +159,7 @@ fn expected(view: &recs::WorldView<'_>, e: Entity) -> f32 {
 /// `roots` trees, each with `fanout` children per node down to `depth`
 /// levels below the root. Returns every entity.
 fn forest(
-    view: &mut recs::WorldView<'_>,
+    view: &mut ae_ecs::WorldView<'_>,
     roots: usize,
     fanout: usize,
     depth: usize,

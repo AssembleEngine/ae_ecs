@@ -24,7 +24,7 @@ use std::sync::Mutex;
 
 /// One contiguous range of memory that grows at its end.
 ///
-/// recs places every entity and component column of a world in it. Indices,
+/// ae_ecs places every entity and component column of a world in it. Indices,
 /// archetype tables and other metadata stay on the host heap.
 ///
 /// # Safety
@@ -33,7 +33,7 @@ use std::sync::Mutex;
 ///
 /// * [`base`](Self::base) never changes;
 /// * the bytes `base .. base + len()` are valid for reads and writes, from any
-///   thread, and nothing but recs uses them while the world is alive;
+///   thread, and nothing but ae_ecs uses them while the world is alive;
 /// * after [`resize`](Self::resize) returns `true`, `len()` is the new length
 ///   and the whole new range is valid on the same terms. Bytes that were
 ///   already inside the range keep their contents.
@@ -83,7 +83,7 @@ impl ReservedBlock {
     }
 }
 
-// SAFETY: the buffer is owned, never reallocated, and only handed to recs.
+// SAFETY: the buffer is owned, never reallocated, and only handed to ae_ecs.
 unsafe impl MemoryBlock for ReservedBlock {
     fn base(&self) -> NonNull<u8> {
         NonNull::new(self.buffer.as_ptr() as *mut u8).expect("boxed slice pointer is non-null")
@@ -328,7 +328,7 @@ impl BlockAllocator {
         let grown = self.block.resize(wanted) || (exact < wanted && self.block.resize(exact));
         if !grown {
             panic!(
-                "recs memory block exhausted: {} bytes (align {}) requested, {} bytes in use, \
+                "ae_ecs memory block exhausted: {} bytes (align {}) requested, {} bytes in use, \
                  block is {} bytes and could not grow to {}",
                 layout.size(),
                 layout.align(),
@@ -442,7 +442,10 @@ mod tests {
         }));
         let message = result.unwrap_err();
         let message = message.downcast_ref::<String>().unwrap();
-        assert!(message.contains("recs memory block exhausted"), "{message}");
+        assert!(
+            message.contains("ae_ecs memory block exhausted"),
+            "{message}"
+        );
         // The failed request left the allocator usable.
         let _c = allocator.alloc(layout);
     }

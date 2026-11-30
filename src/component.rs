@@ -31,7 +31,7 @@ pub const fn name_id(name: &str) -> u64 {
 
 /// Marker trait for values that can be stored in an archetype column.
 ///
-/// Implement it with `#[recs::component]`, which sets the name to the bare
+/// Implement it with `#[ae_ecs::component]`, which sets the name to the bare
 /// type name and takes optional `name = "..."`, `id = N`, `views = MASK` and
 /// `page_size = N` arguments.
 pub trait Component: Send + Sync + 'static {
@@ -39,7 +39,7 @@ pub trait Component: Send + Sync + 'static {
     const NAME: &'static str;
     /// Stable id; by default the FNV-1a 64 hash of [`Self::NAME`].
     const ID: ComponentId = ComponentId::of_name(Self::NAME);
-    /// Opaque views bitmask. recs gives the bits no meaning.
+    /// Opaque views bitmask. ae_ecs gives the bits no meaning.
     const VIEWS: u32 = 0;
     /// Elements per component column page. `0` means contiguous vector storage.
     const PAGE_SIZE: usize = 0;
@@ -193,7 +193,7 @@ impl<T: Component> ErasedComponent for T {
 
 /// Marker trait for a world's entity-column storage configuration.
 ///
-/// Implement it with `#[recs::entity_storage]`.  The attribute selects the
+/// Implement it with `#[ae_ecs::entity_storage]`.  The attribute selects the
 /// page size for the entity column; `0` means a contiguous vector.
 pub trait EntityStorage {
     /// Entities per page. `0` means contiguous vector storage.

@@ -283,7 +283,7 @@ double fb_run_parallel(BenchWorld *bw) {
 }
 
 /* Per row: `iterations` rounds of dependent float math on position.x, the
- * same as the recs `drifting` callback (fmaf matches Rust's f32::mul_add). */
+ * same as the ae_ecs `drifting` callback (fmaf matches Rust's f32::mul_add). */
 static void fb_spin_system(ecs_iter_t *it) {
     BenchWorld *bw = (BenchWorld *)it->ctx;
     Position *positions = ecs_field(it, Position, 0);
@@ -376,7 +376,7 @@ static ecs_entity_t fb_hier_node(
 }
 
 /* `roots` trees with `fanout` children per node, `depth` levels below each
- * root, written to `out` tree by tree, level by level. Locals match the recs
+ * root, written to `out` tree by tree, level by level. Locals match the ae_ecs
  * bench: root r has r, a child at level d, index i has d * 10 + i + 0.5. */
 void fb_hier_build(
     BenchWorld *bw, int32_t roots, int32_t fanout, int32_t depth,

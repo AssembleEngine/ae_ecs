@@ -1,8 +1,8 @@
 //! Type-erased, row-aligned column storage.
 //!
 //! A column is either a contiguous vector (page size 0) or a paged array.  The
-//! page size is selected per component by `#[recs::component]`, and separately
-//! for the entity column by `#[recs::entity_storage]`.
+//! page size is selected per component by `#[ae_ecs::component]`, and separately
+//! for the entity column by `#[ae_ecs::entity_storage]`.
 //!
 //! Columns only store raw bytes.  Typed access is provided by `Archetype` and
 //! the query layer.  Element drop functions are stored with the column so a

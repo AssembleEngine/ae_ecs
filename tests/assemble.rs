@@ -6,7 +6,7 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use recs::{
+use ae_ecs::{
     name_id, Component, ComponentDesc, ComponentId, Entity, MemoryBlock, QueryDesc, RawSpan,
     ReservedBlock, Segment, World,
 };
@@ -14,25 +14,25 @@ use recs::{
 const RENDER: u32 = 1 << 0;
 const NET: u32 = 1 << 1;
 
-#[recs::component(views = RENDER)]
+#[ae_ecs::component(views = RENDER)]
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
 struct Position {
     x: f32,
     y: f32,
 }
 
-#[recs::component(page_size = 64, views = RENDER | NET)]
+#[ae_ecs::component(page_size = 64, views = RENDER | NET)]
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
 struct Velocity {
     x: f32,
     y: f32,
 }
 
-#[recs::component]
+#[ae_ecs::component]
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
 struct Health(u32);
 
-#[recs::component(name = "Hp", id = 0x1234)]
+#[ae_ecs::component(name = "Hp", id = 0x1234)]
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
 struct HitPoints(u32);
 
@@ -111,7 +111,7 @@ mod memory {
 
     #[test]
     fn clear_keeps_capacity_and_compact_returns_it() {
-        #[recs::component]
+        #[ae_ecs::component]
         struct Tracked(Arc<AtomicUsize>);
         impl Drop for Tracked {
             fn drop(&mut self) {
@@ -164,7 +164,7 @@ mod memory {
 
     #[test]
     fn misaligned_block_still_aligns_columns() {
-        #[recs::component]
+        #[ae_ecs::component]
         #[repr(align(64))]
         struct Wide(u8);
 
@@ -184,7 +184,7 @@ mod memory {
     }
 
     #[test]
-    #[should_panic(expected = "recs memory block exhausted")]
+    #[should_panic(expected = "ae_ecs memory block exhausted")]
     fn running_out_of_block_panics() {
         let mut world = World::with_memory::<1, 0>(ReservedBlock::new(64 * 1024));
         register(&mut world);
@@ -240,9 +240,9 @@ mod components {
     #[test]
     #[should_panic(expected = "components `Health` and `Other` both have id")]
     fn id_collisions_crash_naming_both() {
-        #[recs::component(id = 0xcafe)]
+        #[ae_ecs::component(id = 0xcafe)]
         struct Other;
-        #[recs::component(id = 0xcafe)]
+        #[ae_ecs::component(id = 0xcafe)]
         struct Health;
 
         let mut world = World::new();
@@ -664,7 +664,7 @@ mod streaming {
         assert_eq!(first.column(Velocity::ID).unwrap().len(), first.rows * 8);
     }
 
-    fn write_ids(view: &mut recs::WorldView<'_>, ids: &[Entity]) {
+    fn write_ids(view: &mut ae_ecs::WorldView<'_>, ids: &[Entity]) {
         let archetype = view.find_or_create_archetype(&[Health::ID]);
         let reservation = view.reserve(archetype, ids.len());
         let segment = &reservation.segments()[0];
@@ -738,7 +738,7 @@ mod streaming {
     #[test]
     #[should_panic(expected = "has a destructor")]
     fn components_with_drop_are_refused() {
-        #[recs::component]
+        #[ae_ecs::component]
         struct Owned(#[allow(dead_code)] String);
         let mut world = World::new();
         world.register::<Owned>();
@@ -872,7 +872,7 @@ mod raw {
     #[test]
     #[should_panic(expected = "needs plain data")]
     fn components_with_drop_are_refused() {
-        #[recs::component]
+        #[ae_ecs::component]
         struct Owned(#[allow(dead_code)] Vec<u8>);
         let mut world = World::new();
         world.register::<Owned>();
