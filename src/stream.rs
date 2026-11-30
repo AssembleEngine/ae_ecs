@@ -84,13 +84,9 @@ fn plain_columns(
         .iter()
         .map(|id| {
             let info = registry.info(*id);
-            let position = archetype.position_of_id(*id).unwrap_or_else(|| {
-                panic!(
-                    "archetype {:?} does not contain `{}`",
-                    archetype.id(),
-                    info.name
-                )
-            });
+            let position = archetype
+                .position_of_id(*id)
+                .unwrap_or_else(|| panic!("archetype {:?} does not contain `{}`", archetype.id(), info.name));
             assert!(
                 info.is_plain_data(),
                 "component `{}` has a destructor; raw segment access needs plain data",
@@ -203,9 +199,7 @@ impl Store {
         let start = archetype.len();
         debug_assert!(start + rows <= archetype.capacity());
         // SAFETY: the rows are within capacity and were written by the caller.
-        let read = |row: usize| unsafe {
-            std::ptr::read(archetype.entities().ptr_unchecked(row) as *const Entity)
-        };
+        let read = |row: usize| unsafe { std::ptr::read(archetype.entities().ptr_unchecked(row) as *const Entity) };
         let metas = &mut self.entities;
         let mut max_generation = 0;
         for row in start..start + rows {

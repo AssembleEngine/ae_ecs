@@ -6,8 +6,7 @@ use std::cell::UnsafeCell;
 use std::sync::Arc;
 
 use crate::component::{
-    Bundle, Component, ComponentDesc, ComponentId, ComponentInfo, ComponentRegistry,
-    ComponentValue, Registered,
+    Bundle, Component, ComponentDesc, ComponentId, ComponentInfo, ComponentRegistry, ComponentValue, Registered,
 };
 use crate::deferred::Deferred;
 use crate::entity::{Entity, Location};
@@ -103,16 +102,8 @@ impl World {
 
     /// Create a world with `store_count` stores in `memory`. See
     /// [`World::with_memory`].
-    pub fn with_memory_block(
-        entity_page_size: usize,
-        store_count: usize,
-        memory: Box<dyn MemoryBlock>,
-    ) -> Self {
-        Self::build(
-            entity_page_size,
-            store_count,
-            ColumnAllocator::block(memory),
-        )
+    pub fn with_memory_block(entity_page_size: usize, store_count: usize, memory: Box<dyn MemoryBlock>) -> Self {
+        Self::build(entity_page_size, store_count, ColumnAllocator::block(memory))
     }
 
     /// Create a world with `store_count` heap-backed stores.
@@ -143,11 +134,7 @@ impl World {
     pub fn add_store(&mut self) -> StoreId {
         let id = StoreId(self.stores.len());
         self.stores.push(StoreCell {
-            store: UnsafeCell::new(Store::new(
-                id,
-                self.entity_page_size,
-                self.allocator.clone(),
-            )),
+            store: UnsafeCell::new(Store::new(id, self.entity_page_size, self.allocator.clone())),
             flag: StoreFlag::default(),
         });
         id
@@ -432,13 +419,7 @@ impl World {
     ///
     /// Panics if the ID is unknown, the value's type differs from the
     /// registered type, or the entity is dead in the selected store.
-    pub fn insert_by_id_in(
-        &mut self,
-        store: StoreId,
-        entity: Entity,
-        id: ComponentId,
-        value: ComponentValue,
-    ) {
+    pub fn insert_by_id_in(&mut self, store: StoreId, entity: Entity, id: ComponentId, value: ComponentValue) {
         let (store, registry) = self.parts_mut(store);
         value.assert_type(id, registry);
         value.insert(store, registry, entity);
@@ -503,20 +484,12 @@ impl World {
         self.store(store).archetype(archetype)
     }
 
-    pub fn add_archetype_default<T: Component + Default>(
-        &mut self,
-        store: StoreId,
-        archetype: ArchetypeId,
-    ) -> usize {
+    pub fn add_archetype_default<T: Component + Default>(&mut self, store: StoreId, archetype: ArchetypeId) -> usize {
         let (store, registry) = self.parts_mut(store);
         store.archetype_add_default::<T>(registry, archetype)
     }
 
-    pub fn remove_archetype_component<T: Component>(
-        &mut self,
-        store: StoreId,
-        archetype: ArchetypeId,
-    ) -> usize {
+    pub fn remove_archetype_component<T: Component>(&mut self, store: StoreId, archetype: ArchetypeId) -> usize {
         let (store, registry) = self.parts_mut(store);
         store.archetype_remove::<T>(registry, archetype)
     }

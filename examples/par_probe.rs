@@ -32,13 +32,7 @@ fn main() {
     world.register::<Position>();
     world.register::<Velocity>();
     world.view(0).spawn_many(rows, |i| {
-        (
-            Position {
-                x: i as f32,
-                y: 0.0,
-            },
-            Velocity { x: 1.0, y: 2.0 },
-        )
+        (Position { x: i as f32, y: 0.0 }, Velocity { x: 1.0, y: 2.0 })
     });
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(threads - 1)
@@ -66,22 +60,20 @@ fn main() {
                 }
                 let start = Instant::now();
                 let mut view = world.view(0);
-                let deferred = view.query::<(&mut Position, &Velocity)>().each_par_with(
-                    &pool,
-                    options,
-                    |_, (p, v), _| {
-                        if heavy {
-                            let mut x = p.x;
-                            for _ in 0..64 {
-                                x = x.mul_add(1.000_001, v.x).sqrt() + 0.5;
+                let deferred =
+                    view.query::<(&mut Position, &Velocity)>()
+                        .each_par_with(&pool, options, |_, (p, v), _| {
+                            if heavy {
+                                let mut x = p.x;
+                                for _ in 0..64 {
+                                    x = x.mul_add(1.000_001, v.x).sqrt() + 0.5;
+                                }
+                                p.x = std::hint::black_box(x);
+                            } else {
+                                p.x += v.x;
+                                p.y += v.y;
                             }
-                            p.x = std::hint::black_box(x);
-                        } else {
-                            p.x += v.x;
-                            p.y += v.y;
-                        }
-                    },
-                );
+                        });
                 view.apply(deferred);
                 times.push(start.elapsed());
             }

@@ -301,11 +301,7 @@ impl Column {
             }
         }
         self.len = last;
-        if row != last {
-            Some(last)
-        } else {
-            None
-        }
+        if row != last { Some(last) } else { None }
     }
 
     /// Move row `b` into `a`, then decrement the length. If the removed value
@@ -407,9 +403,7 @@ impl Column {
             }
             let mut new_cap = old_cap.max(INITIAL_VECTOR_CAPACITY);
             while new_cap < needed {
-                new_cap = new_cap
-                    .checked_mul(2)
-                    .expect("column vector capacity overflow");
+                new_cap = new_cap.checked_mul(2).expect("column vector capacity overflow");
             }
             self.move_vector(old_ptr.map(|ptr| (ptr, old_cap)), new_cap);
             new_cap
@@ -452,19 +446,11 @@ impl Column {
         let data = if new_cap == 0 {
             ColumnData::Empty
         } else {
-            let bytes = new_cap
-                .checked_mul(size)
-                .expect("column vector allocation overflow");
+            let bytes = new_cap.checked_mul(size).expect("column vector allocation overflow");
             let new_ptr = self.alloc_bytes(bytes);
             if let Some((old_ptr, _)) = old {
                 if self.len > 0 {
-                    unsafe {
-                        ptr::copy_nonoverlapping(
-                            old_ptr.as_ptr(),
-                            new_ptr.as_ptr(),
-                            self.len * size,
-                        )
-                    };
+                    unsafe { ptr::copy_nonoverlapping(old_ptr.as_ptr(), new_ptr.as_ptr(), self.len * size) };
                 }
             }
             ColumnData::Vector {
@@ -511,8 +497,7 @@ impl Column {
     }
 
     fn alloc_bytes(&self, size: usize) -> NonNull<u8> {
-        let layout =
-            Layout::from_size_align(size, self.layout.align()).expect("valid column allocation");
+        let layout = Layout::from_size_align(size, self.layout.align()).expect("valid column allocation");
         self.allocator.alloc(layout)
     }
 
@@ -520,8 +505,7 @@ impl Column {
     ///
     /// `ptr` must come from `alloc_bytes(size)` and not be used again.
     unsafe fn free_bytes(&self, ptr: NonNull<u8>, size: usize) {
-        let layout =
-            Layout::from_size_align(size, self.layout.align()).expect("valid column layout");
+        let layout = Layout::from_size_align(size, self.layout.align()).expect("valid column layout");
         unsafe { self.allocator.free(ptr, layout) };
     }
 }
@@ -561,10 +545,7 @@ pub(crate) unsafe fn copy_element(src: *const u8, dst: *mut u8, size: usize) {
             0 => {}
             4 => ptr::write_unaligned(dst.cast::<u32>(), ptr::read_unaligned(src.cast::<u32>())),
             8 => ptr::write_unaligned(dst.cast::<u64>(), ptr::read_unaligned(src.cast::<u64>())),
-            12 => ptr::write_unaligned(
-                dst.cast::<[u32; 3]>(),
-                ptr::read_unaligned(src.cast::<[u32; 3]>()),
-            ),
+            12 => ptr::write_unaligned(dst.cast::<[u32; 3]>(), ptr::read_unaligned(src.cast::<[u32; 3]>())),
             16 => ptr::write_unaligned(dst.cast::<u128>(), ptr::read_unaligned(src.cast::<u128>())),
             _ => ptr::copy_nonoverlapping(src, dst, size),
         }

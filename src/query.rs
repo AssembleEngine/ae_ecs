@@ -58,11 +58,7 @@ pub unsafe trait QueryData {
     /// the shape must retain a positive length no greater than the input and
     /// return fields valid for relative offsets in that range.
     #[doc(hidden)]
-    unsafe fn resolve_chunk<'a>(
-        _fields: &Self::Fields<'a>,
-        _row: usize,
-        _len: &mut usize,
-    ) -> Option<Self::Fields<'a>> {
+    unsafe fn resolve_chunk<'a>(_fields: &Self::Fields<'a>, _row: usize, _len: &mut usize) -> Option<Self::Fields<'a>> {
         None
     }
 
@@ -92,11 +88,7 @@ unsafe impl QueryData for Entity {
     }
 
     #[inline]
-    unsafe fn resolve_chunk<'a>(
-        fields: &Self::Fields<'a>,
-        row: usize,
-        len: &mut usize,
-    ) -> Option<Self::Fields<'a>> {
+    unsafe fn resolve_chunk<'a>(fields: &Self::Fields<'a>, row: usize, len: &mut usize) -> Option<Self::Fields<'a>> {
         Some(unsafe { fields.chunk(row, len) })
     }
 
@@ -124,11 +116,7 @@ unsafe impl<T: Component> QueryData for &T {
     }
 
     #[inline]
-    unsafe fn resolve_chunk<'a>(
-        fields: &Self::Fields<'a>,
-        row: usize,
-        len: &mut usize,
-    ) -> Option<Self::Fields<'a>> {
+    unsafe fn resolve_chunk<'a>(fields: &Self::Fields<'a>, row: usize, len: &mut usize) -> Option<Self::Fields<'a>> {
         Some(unsafe { fields.chunk(row, len) })
     }
 
@@ -156,11 +144,7 @@ unsafe impl<T: Component> QueryData for &mut T {
     }
 
     #[inline]
-    unsafe fn resolve_chunk<'a>(
-        fields: &Self::Fields<'a>,
-        row: usize,
-        len: &mut usize,
-    ) -> Option<Self::Fields<'a>> {
+    unsafe fn resolve_chunk<'a>(fields: &Self::Fields<'a>, row: usize, len: &mut usize) -> Option<Self::Fields<'a>> {
         Some(unsafe { fields.chunk(row, len) })
     }
 
@@ -414,10 +398,7 @@ impl QueryRegistry {
             );
         }
         let def = Arc::new(QueryDef { all, any, none });
-        let mut guard = self
-            .slots
-            .write()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut guard = self.slots.write().unwrap_or_else(|poison| poison.into_inner());
         let (slots, free) = &mut *guard;
         let slot = match free.pop() {
             Some(slot) => slot,
@@ -451,10 +432,7 @@ impl QueryRegistry {
     ///
     /// Panics if the query was already deleted.
     pub(crate) fn delete(&self, id: QueryId) {
-        let mut guard = self
-            .slots
-            .write()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut guard = self.slots.write().unwrap_or_else(|poison| poison.into_inner());
         let (slots, free) = &mut *guard;
         let entry = slots
             .get_mut(id.slot as usize)
@@ -469,10 +447,7 @@ impl QueryRegistry {
     }
 
     pub(crate) fn get(&self, id: QueryId) -> Arc<QueryDef> {
-        let guard = self
-            .slots
-            .read()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let guard = self.slots.read().unwrap_or_else(|poison| poison.into_inner());
         guard
             .0
             .get(id.slot as usize)
@@ -482,10 +457,7 @@ impl QueryRegistry {
     }
 
     pub(crate) fn len(&self) -> usize {
-        let guard = self
-            .slots
-            .read()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let guard = self.slots.read().unwrap_or_else(|poison| poison.into_inner());
         guard.0.iter().filter(|entry| entry.def.is_some()).count()
     }
 }
@@ -536,17 +508,12 @@ impl QueryMatchCache {
     /// The cached list, if it is current for `archetypes`.
     pub(crate) fn get(&self, id: QueryId, archetype_count: usize) -> Option<&[ArchetypeId]> {
         let entry = self.slots.get(id.slot as usize)?.as_ref()?;
-        (entry.generation == id.generation && entry.scanned == archetype_count)
-            .then_some(&entry.archetypes[..])
+        (entry.generation == id.generation && entry.scanned == archetype_count).then_some(&entry.archetypes[..])
     }
 }
 
 /// Archetypes of `store` that `def` matches, from the cache or a scan.
-pub(crate) fn matches_shared<'s>(
-    store: &'s Store,
-    id: QueryId,
-    def: &QueryDef,
-) -> Cow<'s, [ArchetypeId]> {
+pub(crate) fn matches_shared<'s>(store: &'s Store, id: QueryId, def: &QueryDef) -> Cow<'s, [ArchetypeId]> {
     match store.query_matches.get(id, store.archetypes.len()) {
         Some(cached) => Cow::Borrowed(cached),
         None => Cow::Owned(
@@ -561,11 +528,7 @@ pub(crate) fn matches_shared<'s>(
 }
 
 /// Archetypes of `store` that `def` matches, updating the cache.
-pub(crate) fn matches_mut<'s>(
-    store: &'s mut Store,
-    id: QueryId,
-    def: &QueryDef,
-) -> (&'s Store, &'s [ArchetypeId]) {
+pub(crate) fn matches_mut<'s>(store: &'s mut Store, id: QueryId, def: &QueryDef) -> (&'s Store, &'s [ArchetypeId]) {
     store.query_matches.update(id, def, &store.archetypes);
     let store: &'s Store = store;
     let matched = store
@@ -585,11 +548,7 @@ pub struct ArchetypeMatch {
     pub components: Vec<ComponentId>,
 }
 
-pub(crate) fn describe_matches(
-    store: &Store,
-    def: &QueryDef,
-    archetypes: &[ArchetypeId],
-) -> Vec<ArchetypeMatch> {
+pub(crate) fn describe_matches(store: &Store, def: &QueryDef, archetypes: &[ArchetypeId]) -> Vec<ArchetypeMatch> {
     archetypes
         .iter()
         .map(|id| {
@@ -648,10 +607,7 @@ fn scan_all(archetypes: &[Archetype], ids: &[ComponentId]) -> Vec<ArchetypeId> {
 }
 
 /// Archetypes matching `ids` from the repository, or a scan on a miss.
-pub(crate) fn repository_matches_shared<'s>(
-    store: &'s Store,
-    ids: &[ComponentId],
-) -> Cow<'s, [ArchetypeId]> {
+pub(crate) fn repository_matches_shared<'s>(store: &'s Store, ids: &[ComponentId]) -> Cow<'s, [ArchetypeId]> {
     match store.queries.get(ids) {
         Some(cached) => Cow::Borrowed(cached),
         None => Cow::Owned(scan_all(&store.archetypes, ids)),
@@ -659,10 +615,7 @@ pub(crate) fn repository_matches_shared<'s>(
 }
 
 /// Archetypes matching `ids`, cached in the repository.
-pub(crate) fn repository_matches_mut<'s>(
-    store: &'s mut Store,
-    ids: &[ComponentId],
-) -> (&'s Store, &'s [ArchetypeId]) {
+pub(crate) fn repository_matches_mut<'s>(store: &'s mut Store, ids: &[ComponentId]) -> (&'s Store, &'s [ArchetypeId]) {
     store.queries.update(&store.archetypes, ids);
     let store: &'s Store = store;
     let matched = store.queries.get(ids).expect("repository was just updated");
@@ -686,11 +639,7 @@ impl<'w, Q: QueryData> Query<'w, Q> {
     ///
     /// Unless `Q` is read-only, nothing else may access the store's rows
     /// for `'w`.
-    pub(crate) unsafe fn new(
-        store: &'w Store,
-        archetypes: Cow<'w, [ArchetypeId]>,
-        ids: Vec<ComponentId>,
-    ) -> Self {
+    pub(crate) unsafe fn new(store: &'w Store, archetypes: Cow<'w, [ArchetypeId]>, ids: Vec<ComponentId>) -> Self {
         Self {
             store,
             archetypes,
@@ -711,9 +660,7 @@ impl<'w, Q: QueryData> Query<'w, Q> {
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.archetypes
-            .iter()
-            .all(|id| self.store.archetype(*id).is_empty())
+        self.archetypes.iter().all(|id| self.store.archetype(*id).is_empty())
     }
 
     /// Iterate matching rows in the current thread.  Deferred mutations are
@@ -791,12 +738,7 @@ impl<'w, Q: QueryData> Query<'w, Q> {
     /// the location of the `each_par_with` (or `each_par`) call in your code. The result does not depend on the schedule:
     /// commands are ordered by entity, not by which thread queued them.
     #[track_caller]
-    pub fn each_par_with<F>(
-        self,
-        pool: &rayon::ThreadPool,
-        options: ParOptions<'_>,
-        f: F,
-    ) -> Deferred
+    pub fn each_par_with<F>(self, pool: &rayon::ThreadPool, options: ParOptions<'_>, f: F) -> Deferred
     where
         F: for<'a> Fn(Entity, Q::Item<'a>, &mut Deferred) + Sync,
         for<'a> Q::Item<'a>: Send,
@@ -812,9 +754,7 @@ impl<'w, Q: QueryData> Query<'w, Q> {
                 self.each_par_static(pool, width, min_task_bytes, max_task_bytes, &f)
             }
             Schedule::Probe { margin } => {
-                let site = options
-                    .resolved_tuner()
-                    .site(std::panic::Location::caller());
+                let site = options.resolved_tuner().site(std::panic::Location::caller());
                 let width = Self::par_workers(pool);
                 self.each_par_probe(pool, width, margin, max_task_bytes, site, &f)
             }
@@ -972,14 +912,7 @@ impl<'w, Q: QueryData> Query<'w, Q> {
                 // length, tasks are disjoint, and the counter hands each task
                 // to exactly one worker.
                 unsafe {
-                    each_row_in::<Q, _>(
-                        &fields,
-                        &entity_fields,
-                        task.start,
-                        task.end,
-                        &mut deferred,
-                        &mut f,
-                    );
+                    each_row_in::<Q, _>(&fields, &entity_fields, task.start, task.end, &mut deferred, &mut f);
                 }
             }
             deferred.finish_query(store);
@@ -989,9 +922,7 @@ impl<'w, Q: QueryData> Query<'w, Q> {
         // point waking more threads than there are tasks left over.
         let helpers = (workers - 1).min(tasks.len().saturating_sub(1));
         let mut per_worker: Vec<Option<Deferred>> = (0..=helpers).map(|_| None).collect();
-        let (first, rest) = per_worker
-            .split_first_mut()
-            .expect("the caller is a worker");
+        let (first, rest) = per_worker.split_first_mut().expect("the caller is a worker");
         if rest.is_empty() {
             *first = Some(run_worker());
         } else {
@@ -1112,11 +1043,7 @@ impl<'w, Q: QueryData> Query<'w, Q> {
             return caller;
         }
         let participants = helpers + 1;
-        let guided = move |s: &Segment| {
-            (cursor.remaining() / (2 * participants))
-                .max(min_rows)
-                .min(max_rows(s))
-        };
+        let guided = move |s: &Segment| (cursor.remaining() / (2 * participants)).max(min_rows).min(max_rows(s));
         let parallel_start = Instant::now();
         let mut per_worker: Vec<Option<Deferred>> = (0..helpers).map(|_| None).collect();
         pool.in_place_scope(|scope| {
@@ -1257,22 +1184,17 @@ impl RowCursor<'_> {
             let segment = self.segments.partition_point(|s| s.base + s.len <= current);
             let s = &self.segments[segment];
             let start = current - s.base;
-            let rows = rows(s)
-                .max(1)
-                .next_multiple_of(s.granule)
-                .min(s.len - start);
-            match self.next.compare_exchange_weak(
-                current,
-                current + rows,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
+            let rows = rows(s).max(1).next_multiple_of(s.granule).min(s.len - start);
+            match self
+                .next
+                .compare_exchange_weak(current, current + rows, Ordering::Relaxed, Ordering::Relaxed)
+            {
                 Ok(_) => {
                     return Some(Claim {
                         segment,
                         start,
                         end: start + rows,
-                    })
+                    });
                 }
                 Err(actual) => current = actual,
             }
@@ -1313,10 +1235,7 @@ fn parallel_task_rows(
 ) -> usize {
     let granule = if page_size > 0 { page_size } else { 64 };
     let row_bytes = row_bytes.max(1);
-    let min_rows = min_bytes
-        .div_ceil(row_bytes)
-        .max(1)
-        .next_multiple_of(granule);
+    let min_rows = min_bytes.div_ceil(row_bytes).max(1).next_multiple_of(granule);
     let max_rows = (max_bytes / row_bytes / granule * granule).max(min_rows);
     (len / (workers * 4))
         .clamp(min_rows, max_rows)
@@ -1331,14 +1250,7 @@ mod tests {
     const MAX_TASK_BYTES: usize = 256 * 1024;
 
     fn parallel_task_rows(len: usize, page: usize, row_bytes: usize, workers: usize) -> usize {
-        rows_for(
-            len,
-            page,
-            row_bytes,
-            workers,
-            MIN_TASK_BYTES,
-            MAX_TASK_BYTES,
-        )
+        rows_for(len, page, row_bytes, workers, MIN_TASK_BYTES, MAX_TASK_BYTES)
     }
 
     #[test]

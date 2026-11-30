@@ -1,1 +1,5 @@
-# rustfmt defaults; stops the search before a parent repository's config.
+# AssembleEngine's format: 120 columns and the 2024 style (the engine's
+# edition), every other option at its default. The language edition stays
+# in each crate's manifest.
+max_width = 120
+style_edition = "2024"

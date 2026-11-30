@@ -8,8 +8,9 @@
 use proc_macro::TokenStream;
 use quote::quote;
 use syn::{
+    Expr, Ident, Item, Result, Token,
     parse::{Parse, ParseStream},
-    parse_macro_input, Expr, Ident, Item, Result, Token,
+    parse_macro_input,
 };
 
 struct PageSizeArgs {
@@ -41,10 +42,7 @@ impl Parse for PageSizeArgs {
 
         let key: Ident = input.parse()?;
         if key != "page_size" {
-            return Err(syn::Error::new(
-                key.span(),
-                "expected `page_size = <usize>`",
-            ));
+            return Err(syn::Error::new(key.span(), "expected `page_size = <usize>`"));
         }
         input.parse::<Token![=]>()?;
         let page_size = input.parse()?;
@@ -134,7 +132,7 @@ impl Parse for ComponentArgs {
                     return Err(syn::Error::new(
                         key.span(),
                         "expected `page_size`, `name`, `id` or `views`",
-                    ))
+                    ));
                 }
             }
             if input.is_empty() {
@@ -183,12 +181,9 @@ pub fn component(attr: TokenStream, item: TokenStream) -> TokenStream {
     };
     let item = parse_macro_input!(item as Item);
     let Some((ident, generics)) = item_ident(&item) else {
-        return syn::Error::new_spanned(
-            &item,
-            "#[component] can only be applied to a struct, enum, or union",
-        )
-        .to_compile_error()
-        .into();
+        return syn::Error::new_spanned(&item, "#[component] can only be applied to a struct, enum, or union")
+            .to_compile_error()
+            .into();
     };
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
     let page_size = args.page_size.unwrap_or_else(|| syn::parse_quote!(0usize));
@@ -198,9 +193,7 @@ pub fn component(attr: TokenStream, item: TokenStream) -> TokenStream {
     let id = args.id.map(|id| {
         quote! { const ID: ::ae_ecs::ComponentId = ::ae_ecs::ComponentId::from_raw(#id); }
     });
-    let views = args
-        .views
-        .map(|views| quote! { const VIEWS: u32 = #views; });
+    let views = args.views.map(|views| quote! { const VIEWS: u32 = #views; });
 
     quote! {
         #item

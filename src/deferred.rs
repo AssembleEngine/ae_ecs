@@ -72,8 +72,7 @@ impl PreEntity<'_> {
     /// Applying the buffer panics if the ID is unknown or the value has a
     /// different type. Use an ID from the world that will apply the buffer.
     pub fn assign_by_id(&mut self, id: ComponentId, value: ComponentValue) -> &mut Self {
-        self.pending
-            .push_runtime(PendingEdit::Assign(Some(id), value));
+        self.pending.push_runtime(PendingEdit::Assign(Some(id), value));
         self
     }
 

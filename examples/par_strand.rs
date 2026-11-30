@@ -26,13 +26,7 @@ fn world(rows: usize) -> World {
     world.register::<Position>();
     world.register::<Velocity>();
     world.view(0).spawn_many(rows, |i| {
-        (
-            Position {
-                x: i as f32,
-                y: 0.0,
-            },
-            Velocity { x: 1.0, y: 2.0 },
-        )
+        (Position { x: i as f32, y: 0.0 }, Velocity { x: 1.0, y: 2.0 })
     });
     world
 }
@@ -41,12 +35,12 @@ fn world(rows: usize) -> World {
 fn pass(world: &mut World, pool: &rayon::ThreadPool, options: ParOptions<'_>) -> Duration {
     let start = Instant::now();
     let mut view = world.view(0);
-    let deferred =
-        view.query::<(&mut Position, &Velocity)>()
-            .each_par_with(pool, options, |_, (p, v), _| {
-                p.x += v.x;
-                p.y += v.y;
-            });
+    let deferred = view
+        .query::<(&mut Position, &Velocity)>()
+        .each_par_with(pool, options, |_, (p, v), _| {
+            p.x += v.x;
+            p.y += v.y;
+        });
     view.apply(deferred);
     start.elapsed()
 }
@@ -62,10 +56,7 @@ fn probe(tuner: &ParTuner) -> ParOptions<'_> {
 fn main() {
     let mut big = world(4 << 20);
     let mut small = world(16_384);
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(3)
-        .build()
-        .unwrap();
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap();
 
     for shared in [true, false] {
         let shared_tuner = ParTuner::new();

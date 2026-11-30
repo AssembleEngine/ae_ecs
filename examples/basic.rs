@@ -39,10 +39,7 @@ fn main() {
     world.register::<WorldPosition>();
 
     // The caller owns the thread pool; ae_ecs never creates threads.
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(4)
-        .build()
-        .unwrap();
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
 
     // A world-level query runs on any store.
     let movement = world.create_query::<(&mut Position, &Velocity)>();
@@ -52,13 +49,7 @@ fn main() {
 
         // Bulk allocate 1000 entities in one archetype.
         let entities = view.spawn_many(1_000, |i| {
-            (
-                Position {
-                    x: i as f32,
-                    y: 0.0,
-                },
-                Velocity { x: 1.0, y: 2.0 },
-            )
+            (Position { x: i as f32, y: 0.0 }, Velocity { x: 1.0, y: 2.0 })
         });
 
         // Existing components are modified immediately, in parallel.
@@ -100,31 +91,21 @@ fn main() {
     {
         let mut view = world.view(0);
         let ship = view.spawn((Position { x: 10.0, y: 0.0 }, WorldPosition::default()));
-        let turret = view.spawn_child(
-            ship,
-            (Position { x: 1.0, y: 2.0 }, WorldPosition::default()),
-        );
-        let barrel = view.spawn_child(
-            turret,
-            (Position { x: 0.0, y: 0.5 }, WorldPosition::default()),
-        );
+        let turret = view.spawn_child(ship, (Position { x: 1.0, y: 2.0 }, WorldPosition::default()));
+        let barrel = view.spawn_child(turret, (Position { x: 0.0, y: 0.5 }, WorldPosition::default()));
         let cargo = view.spawn((Position { x: 50.0, y: 0.0 }, WorldPosition::default()));
         assert_eq!(view.parent(barrel), Some(turret));
         assert_eq!(view.children(ship).collect::<Vec<_>>(), vec![turret]);
 
         // Parents are visited before their children: world = parent + local.
         // The 1000 entities above have no WorldPosition, so they are skipped.
-        let propagate =
-            |parent: Option<&WorldPosition>, local: &Position, world: &mut WorldPosition| {
-                let (px, py) = parent.map_or((0.0, 0.0), |p| (p.x, p.y));
-                world.x = px + local.x;
-                world.y = py + local.y;
-            };
+        let propagate = |parent: Option<&WorldPosition>, local: &Position, world: &mut WorldPosition| {
+            let (px, py) = parent.map_or((0.0, 0.0), |p| (p.x, p.y));
+            world.x = px + local.x;
+            world.y = py + local.y;
+        };
         view.propagate::<Position, WorldPosition, _>(propagate);
-        println!(
-            "barrel world position: {:?}",
-            view.get::<WorldPosition>(barrel)
-        );
+        println!("barrel world position: {:?}", view.get::<WorldPosition>(barrel));
 
         // Move the turret, and with it the barrel, onto the cargo; propagate
         // whole trees in parallel.

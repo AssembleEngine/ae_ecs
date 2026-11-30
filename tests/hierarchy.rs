@@ -158,12 +158,7 @@ fn expected(view: &ae_ecs::WorldView<'_>, e: Entity) -> f32 {
 
 /// `roots` trees, each with `fanout` children per node down to `depth`
 /// levels below the root. Returns every entity.
-fn forest(
-    view: &mut ae_ecs::WorldView<'_>,
-    roots: usize,
-    fanout: usize,
-    depth: usize,
-) -> Vec<Entity> {
+fn forest(view: &mut ae_ecs::WorldView<'_>, roots: usize, fanout: usize, depth: usize) -> Vec<Entity> {
     let mut all = Vec::new();
     for r in 0..roots {
         let root = view.spawn((Local(r as f32), Global::default()));
@@ -197,11 +192,7 @@ fn propagate_matches_parent_chain() {
     let all = forest(&mut view, 5, 3, 3);
     view.propagate::<Local, Global, _>(sum);
     for &e in &all {
-        assert_eq!(
-            view.get::<Global>(e).unwrap().0,
-            expected(&view, e),
-            "{e:?}"
-        );
+        assert_eq!(view.get::<Global>(e).unwrap().0, expected(&view, e), "{e:?}");
     }
 
     // Move a subtree across depths and propagate again.
@@ -217,11 +208,7 @@ fn propagate_matches_parent_chain() {
     view.remove_parent(view.parent(deep).unwrap());
     view.propagate::<Local, Global, _>(sum);
     for &e in &all {
-        assert_eq!(
-            view.get::<Global>(e).unwrap().0,
-            expected(&view, e),
-            "{e:?}"
-        );
+        assert_eq!(view.get::<Global>(e).unwrap().0, expected(&view, e), "{e:?}");
     }
 }
 
@@ -240,20 +227,13 @@ fn propagate_skips_members_without_both_components() {
 
 #[test]
 fn propagate_par_matches_serial() {
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(3)
-        .build()
-        .unwrap();
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap();
     let mut world = world();
     let mut view = world.view(0);
     let all = forest(&mut view, 400, 3, 3);
     view.propagate_par::<Local, Global, _>(&pool, sum);
     for &e in &all {
-        assert_eq!(
-            view.get::<Global>(e).unwrap().0,
-            expected(&view, e),
-            "{e:?}"
-        );
+        assert_eq!(view.get::<Global>(e).unwrap().0, expected(&view, e), "{e:?}");
     }
 }
 
@@ -327,18 +307,11 @@ fn random_edits_keep_propagation_correct() {
         if round % 2 == 0 {
             view.propagate::<Local, Global, _>(sum);
         } else {
-            let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(2)
-                .build()
-                .unwrap();
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
             view.propagate_par::<Local, Global, _>(&pool, sum);
         }
         for &e in &all {
-            assert_eq!(
-                view.get::<Global>(e).unwrap().0,
-                expected(&view, e),
-                "round {round}"
-            );
+            assert_eq!(view.get::<Global>(e).unwrap().0, expected(&view, e), "round {round}");
         }
     }
 }
@@ -362,11 +335,7 @@ fn moves_within_a_tree() {
         }
         view.propagate::<Local, Global, _>(sum);
         for &e in &all {
-            assert_eq!(
-                view.get::<Global>(e).unwrap().0,
-                expected(&view, e),
-                "round {round}"
-            );
+            assert_eq!(view.get::<Global>(e).unwrap().0, expected(&view, e), "round {round}");
         }
     }
 }
@@ -374,10 +343,7 @@ fn moves_within_a_tree() {
 #[test]
 fn entities_outside_the_hierarchy_are_roots() {
     let mut world = world();
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(2)
-        .build()
-        .unwrap();
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
     let mut view = world.view(0);
     let loose: Vec<_> = (0..5000)
         .map(|i| view.spawn((Local(i as f32), Global::default())))
@@ -391,8 +357,5 @@ fn entities_outside_the_hierarchy_are_roots() {
     let leaf = all[39];
     view.remove_parent(leaf);
     view.propagate::<Local, Global, _>(sum);
-    assert_eq!(
-        view.get::<Global>(leaf).unwrap().0,
-        view.get::<Local>(leaf).unwrap().0
-    );
+    assert_eq!(view.get::<Global>(leaf).unwrap().0, view.get::<Local>(leaf).unwrap().0);
 }

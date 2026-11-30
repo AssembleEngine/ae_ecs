@@ -3,12 +3,12 @@
 
 use std::alloc::Layout;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ae_ecs::{
-    name_id, Component, ComponentDesc, ComponentId, Entity, MemoryBlock, QueryDesc, RawSpan,
-    ReservedBlock, Segment, World,
+    Component, ComponentDesc, ComponentId, Entity, MemoryBlock, QueryDesc, RawSpan, ReservedBlock, Segment, World,
+    name_id,
 };
 
 const RENDER: u32 = 1 << 0;
@@ -81,12 +81,7 @@ mod memory {
         assert!(world.uses_memory_block());
         assert_eq!(world.memory_stats().block_len, 0);
 
-        let first = world.view(0).spawn_many(1000, |i| {
-            (Position {
-                x: i as f32,
-                y: 0.0,
-            },)
-        });
+        let first = world.view(0).spawn_many(1000, |i| (Position { x: i as f32, y: 0.0 },));
         let range = block_range(&world);
         assert!(!range.is_empty(), "the block grew through resize");
         let address = world.view(0).get::<Position>(first[0]).unwrap() as *const _ as usize;
@@ -98,12 +93,7 @@ mod memory {
         world.view(0).clear();
         world.view(0).compact();
         assert_eq!(world.memory_stats().used, 0);
-        let second = world.view(1).spawn_many(1000, |i| {
-            (Position {
-                x: 0.0,
-                y: i as f32,
-            },)
-        });
+        let second = world.view(1).spawn_many(1000, |i| (Position { x: 0.0, y: i as f32 },));
         let reused = world.view(1).get::<Position>(second[0]).unwrap() as *const _ as usize;
         assert_eq!(reused, address);
         assert_eq!(world.memory_stats().used, used);
@@ -188,9 +178,7 @@ mod memory {
     fn running_out_of_block_panics() {
         let mut world = World::with_memory::<1, 0>(ReservedBlock::new(64 * 1024));
         register(&mut world);
-        world
-            .view(0)
-            .spawn_many(100_000, |_| (Position::default(),));
+        world.view(0).spawn_many(100_000, |_| (Position::default(),));
     }
 
     #[test]
@@ -222,10 +210,7 @@ mod components {
             assert_eq!(world.component_id::<Position>(), Some(Position::ID));
             assert_eq!(world.component_by_name("Hp"), Some(HitPoints::ID));
         }
-        assert_eq!(
-            sim.components_with_views(RENDER),
-            vec![Position::ID, Velocity::ID]
-        );
+        assert_eq!(sim.components_with_views(RENDER), vec![Position::ID, Velocity::ID]);
         assert_eq!(sim.components_with_views(NET), vec![Velocity::ID]);
     }
 
@@ -253,8 +238,7 @@ mod components {
     #[test]
     fn runtime_components_and_attached_types() {
         let mut world = World::new();
-        let id = world
-            .register_dynamic(ComponentDesc::new("Health", Layout::new::<Health>()).views(NET));
+        let id = world.register_dynamic(ComponentDesc::new("Health", Layout::new::<Health>()).views(NET));
         assert_eq!(id, Health::ID);
         let archetype = world.view(0).find_or_create_archetype(&[id]);
         assert_eq!(world.view(0).archetype(archetype).type_ids(), &[None]);
@@ -262,8 +246,7 @@ mod components {
         // The Rust type attaches to the runtime component of the same name.
         let health_views = world.component_info(id).unwrap().views;
         assert_eq!(health_views, NET);
-        let result =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| world.register::<Health>()));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| world.register::<Health>()));
         // Views differ (the typed one has none), so registration is refused.
         assert!(result.is_err());
 
@@ -303,9 +286,7 @@ mod views {
                     let reader = world.read(1);
                     for _ in 0..50 {
                         let mut sum = 0u64;
-                        reader
-                            .query_with(&query)
-                            .each(|_, health, _| sum += health.0 as u64);
+                        reader.query_with(&query).each(|_, health, _| sum += health.0 as u64);
                         assert_eq!(sum, (0..1000).sum::<u64>());
                     }
                 });
@@ -366,18 +347,14 @@ mod queries {
         world.view(0).spawn((Health(1), Position::default()));
 
         for store in 0..2 {
-            world
-                .view(store)
-                .each(&query, |_, (health, _), _| health.0 += 10);
+            world.view(store).each(&query, |_, (health, _), _| health.0 += 10);
         }
         world
             .view(1)
             .spawn((Health(2), Position::default(), Velocity::default()));
         let mut seen = Vec::new();
         for store in 0..2 {
-            world
-                .view(store)
-                .each(&query, |_, (health, _), _| seen.push(health.0));
+            world.view(store).each(&query, |_, (health, _), _| seen.push(health.0));
         }
         assert_eq!(seen, vec![11, 2]);
         assert_eq!(world.query_count(), 1);
@@ -389,10 +366,7 @@ mod queries {
         register(&mut world);
         let query = world.create_query::<&Health>();
         let entity = world.view(0).spawn((Health(1),));
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(2)
-            .build()
-            .unwrap();
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
         world.view(0).each_par(&query, &pool, |entity, _, ctx| {
             ctx.add(entity, Position { x: 1.0, y: 2.0 });
         });
@@ -404,17 +378,13 @@ mod queries {
         let mut world = World::new();
         register(&mut world);
         let query = world.create_query::<&mut Health>();
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(3)
-            .build()
-            .unwrap();
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap();
         let mut view = world.view(0);
         view.spawn_many(10_000, |i| (Health(i as u32),));
 
         view.for_each(&query, |_, health| health.0 += 1);
         view.for_each_par(&query, &pool, |_, health| health.0 += 1);
-        view.query::<&mut Health>()
-            .for_each(|_, health| health.0 += 1);
+        view.query::<&mut Health>().for_each(|_, health| health.0 += 1);
         view.query::<&mut Health>()
             .for_each_par(&pool, |_, health| health.0 += 1);
 
@@ -529,11 +499,7 @@ mod streaming {
             while a < from.len() && b < to.len() {
                 let bytes = (from[a].len() - a_off).min(to[b].len() - b_off);
                 unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        from[a].as_ptr().add(a_off),
-                        to[b].as_ptr().add(b_off),
-                        bytes,
-                    );
+                    std::ptr::copy_nonoverlapping(from[a].as_ptr().add(a_off), to[b].as_ptr().add(b_off), bytes);
                 }
                 copies += 1;
                 a_off += bytes;
@@ -577,23 +543,12 @@ mod streaming {
         let mut view = sim.view(0);
         let mut entities = view.spawn_many(300, |i| {
             (
-                Position {
-                    x: i as f32,
-                    y: 0.0,
-                },
-                Velocity {
-                    x: 0.0,
-                    y: i as f32,
-                },
+                Position { x: i as f32, y: 0.0 },
+                Velocity { x: 0.0, y: i as f32 },
                 Health(i as u32),
             )
         });
-        entities.extend(view.spawn_many(50, |i| {
-            (Position {
-                x: -(i as f32),
-                y: 1.0,
-            },)
-        }));
+        entities.extend(view.spawn_many(50, |i| (Position { x: -(i as f32), y: 1.0 },)));
         entities.extend(view.spawn_many(20, |i| (Health(i as u32),)));
         // Leave holes so sim entity indices are not dense.
         for entity in entities.iter().step_by(7) {
@@ -637,9 +592,7 @@ mod streaming {
             let mut sum = 0.0;
             view.query::<&Position>().each(|_, p, _| sum += p.x);
             let mut expected = 0.0;
-            sim_view
-                .query::<&Position>()
-                .each(|_, p, _| expected += p.x);
+            sim_view.query::<&Position>().each(|_, p, _| expected += p.x);
             assert_eq!(sum, expected);
         }
     }
@@ -669,16 +622,8 @@ mod streaming {
         let reservation = view.reserve(archetype, ids.len());
         let segment = &reservation.segments()[0];
         unsafe {
-            std::ptr::copy_nonoverlapping(
-                ids.as_ptr(),
-                segment.entities.as_ptr().cast(),
-                ids.len(),
-            );
-            std::ptr::write_bytes(
-                segment.column(Health::ID).unwrap().as_ptr(),
-                0,
-                ids.len() * 4,
-            );
+            std::ptr::copy_nonoverlapping(ids.as_ptr(), segment.entities.as_ptr().cast(), ids.len());
+            std::ptr::write_bytes(segment.column(Health::ID).unwrap().as_ptr(), 0, ids.len() * 4);
             reservation.commit();
         }
     }
@@ -693,13 +638,9 @@ mod streaming {
             Entity::from_parts(6, 0),
             Entity::from_parts(5, 1),
         ];
-        let result =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| write_ids(&mut view, &ids)));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| write_ids(&mut view, &ids)));
         let message = result.unwrap_err();
-        assert!(message
-            .downcast_ref::<String>()
-            .unwrap()
-            .contains("already alive"));
+        assert!(message.downcast_ref::<String>().unwrap().contains("already alive"));
         assert_eq!(view.entity_count(), 0);
         assert!(!view.is_alive(ids[1]));
         assert!(view.query::<&Health>().is_empty());
@@ -818,10 +759,7 @@ mod raw {
         assert_eq!(view.archetype(archetype).component_ids(), &[pos]);
         assert!(view.has_by_id(e, pos));
         assert!(!view.has_by_id(e, hp));
-        assert_eq!(
-            read::<[f32; 2]>(view.get_ptr_by_id(e, pos).unwrap()),
-            [1.0, 2.0]
-        );
+        assert_eq!(read::<[f32; 2]>(view.get_ptr_by_id(e, pos).unwrap()), [1.0, 2.0]);
         assert!(view.get_ptr_by_id(e, hp).is_none());
 
         // Present: overwritten in place.
@@ -830,10 +768,7 @@ mod raw {
         // Absent: added, moving the entity and keeping its other values.
         view.set_bytes(e, hp, bytes(&7u32));
         assert_ne!(view.location(e).unwrap().archetype, archetype);
-        assert_eq!(
-            read::<[f32; 2]>(view.get_ptr_by_id(e, pos).unwrap()),
-            [3.0, 4.0]
-        );
+        assert_eq!(read::<[f32; 2]>(view.get_ptr_by_id(e, pos).unwrap()), [3.0, 4.0]);
         assert_eq!(read::<u32>(view.get_ptr_by_id(e, hp).unwrap()), 7);
 
         view.remove_by_id(e, hp);
@@ -846,9 +781,7 @@ mod raw {
         let stale = Entity::from_raw(other.id() | 1 << 40);
         assert!(!reader.has_by_id(stale, hp));
         assert!(reader.get_ptr_by_id(stale, hp).is_none());
-        assert!(reader
-            .get_ptr_by_id(Entity::from_raw(0xFFFF_FFFF), hp)
-            .is_none());
+        assert!(reader.get_ptr_by_id(Entity::from_raw(0xFFFF_FFFF), hp).is_none());
     }
 
     #[test]

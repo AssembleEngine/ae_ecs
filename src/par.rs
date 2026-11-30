@@ -6,8 +6,8 @@
 //! be compared in one binary.
 
 use std::panic::Location;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 /// Largest task when [`ParOptions::max_task_bytes`] is `None`: half of a
@@ -208,10 +208,7 @@ impl ParTuner {
 
     /// Call sites seen so far.
     pub fn site_count(&self) -> usize {
-        self.sites
-            .iter()
-            .filter(|s| s.key.load(Ordering::Relaxed) != 0)
-            .count()
+        self.sites.iter().filter(|s| s.key.load(Ordering::Relaxed) != 0).count()
     }
 
     /// Parallel calls measured so far, over all call sites.
@@ -258,11 +255,7 @@ impl ParTuner {
     /// the caller included; 1 is serial), over all loops, trimmed after the
     /// widest one used.
     pub fn width_plays(&self) -> Vec<u64> {
-        let mut plays: Vec<u64> = self
-            .width_plays
-            .iter()
-            .map(|c| c.load(Ordering::Relaxed))
-            .collect();
+        let mut plays: Vec<u64> = self.width_plays.iter().map(|c| c.load(Ordering::Relaxed)).collect();
         while plays.len() > 2 && plays.last() == Some(&0) {
             plays.pop();
         }
@@ -280,13 +273,7 @@ impl ParTuner {
     /// Pick an arm and width for one call of the loop `key` on a pool of
     /// `workers`, using at most `limit` of them. Returns the slot to record
     /// the outcome in.
-    pub(crate) fn choose_arm(
-        &self,
-        key: BanditKey,
-        horizon: u32,
-        workers: usize,
-        limit: usize,
-    ) -> (usize, Choice) {
+    pub(crate) fn choose_arm(&self, key: BanditKey, horizon: u32, workers: usize, limit: usize) -> (usize, Choice) {
         let index = self.bandit_slot(key.hash());
         let choice = self.bandits[index]
             .bandit
@@ -408,9 +395,7 @@ impl SiteRef<'_> {
         let current = self.site.overhead_ns.load(Ordering::Relaxed) as f64;
         let observed = observed.clamp(0.0, 4.0 * current + 1_000.0);
         let next = current + (observed - current) / 8.0;
-        self.site
-            .overhead_ns
-            .store(next.max(1.0) as u64, Ordering::Relaxed);
+        self.site.overhead_ns.store(next.max(1.0) as u64, Ordering::Relaxed);
     }
 }
 
@@ -445,11 +430,7 @@ impl BanditKey {
     /// Non-zero 64-bit mix of the parts; zero marks a free slot.
     fn hash(&self) -> u64 {
         let mut h = 0xcbf2_9ce4_8422_2325_u64;
-        for part in [
-            self.site as u64,
-            u64::from(self.size_class),
-            self.workers as u64,
-        ] {
+        for part in [self.site as u64, u64::from(self.size_class), self.workers as u64] {
             h = (h ^ part).wrapping_mul(0x9e37_79b9_7f4a_7c15);
             h ^= h >> 29;
         }
@@ -576,16 +557,8 @@ impl Bandit {
             }
         }
         let candidates = &candidates[..count];
-        let best = candidates
-            .iter()
-            .map(|(_, s)| s.mean())
-            .fold(f64::INFINITY, f64::min);
-        let log_n = candidates
-            .iter()
-            .map(|(_, s)| s.plays)
-            .sum::<f64>()
-            .max(1.0)
-            .ln();
+        let best = candidates.iter().map(|(_, s)| s.mean()).fold(f64::INFINITY, f64::min);
+        let log_n = candidates.iter().map(|(_, s)| s.plays).sum::<f64>().max(1.0).ln();
         let index = |s: &Stat| s.mean() - Self::EXPLORE * best * (log_n / s.plays.max(1e-9)).sqrt();
         candidates
             .iter()
@@ -639,10 +612,7 @@ mod tests {
         };
         let choices = play(cost, 12, 2_000);
         let last = &choices[1_000..];
-        let at_best = last
-            .iter()
-            .filter(|c| c.arm == Arm::Split && c.width == 5)
-            .count();
+        let at_best = last.iter().filter(|c| c.arm == Arm::Split && c.width == 5).count();
         assert!(at_best > 800, "{at_best} of 1000 at the best width");
         // It started at the widest width and had to walk down.
         assert_eq!(

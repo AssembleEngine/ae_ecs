@@ -29,14 +29,7 @@ extern "C" {
     fn fb_enable_spin(world: *mut BenchWorld, threads: i32) -> bool;
     fn fb_run_spin(world: *mut BenchWorld, iterations: u32) -> f64;
 
-    fn fb_hier_build(
-        world: *mut BenchWorld,
-        roots: i32,
-        fanout: i32,
-        depth: i32,
-        parent_mode: bool,
-        out: *mut u64,
-    );
+    fn fb_hier_build(world: *mut BenchWorld, roots: i32, fanout: i32, depth: i32, parent_mode: bool, out: *mut u64);
     fn fb_hier_set_parent(world: *mut BenchWorld, child: u64, parent: u64, parent_mode: bool);
     fn fb_hier_propagate(world: *mut BenchWorld, parent_mode: bool) -> f64;
 }
@@ -164,12 +157,7 @@ pub struct FlecsHierarchy {
 impl FlecsHierarchy {
     /// `roots` trees, `fanout` children per node, `depth` levels below each
     /// root. Entities come back tree by tree, level by level.
-    pub fn build(
-        roots: usize,
-        fanout: usize,
-        depth: usize,
-        storage: HierarchyStorage,
-    ) -> (Self, Vec<u64>) {
+    pub fn build(roots: usize, fanout: usize, depth: usize, storage: HierarchyStorage) -> (Self, Vec<u64>) {
         let world = FlecsWorld::new();
         let per_tree: usize = (0..=depth).map(|d| fanout.pow(d as u32)).sum();
         let mut entities = vec![0; roots * per_tree];
@@ -187,14 +175,7 @@ impl FlecsHierarchy {
     }
 
     pub fn set_parent(&mut self, child: u64, parent: u64) {
-        unsafe {
-            fb_hier_set_parent(
-                self.world.ptr,
-                child,
-                parent,
-                self.storage == HierarchyStorage::Parent,
-            )
-        }
+        unsafe { fb_hier_set_parent(self.world.ptr, child, parent, self.storage == HierarchyStorage::Parent) }
     }
 
     /// One propagation pass; returns the sum of every world x.

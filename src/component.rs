@@ -367,18 +367,13 @@ impl ComponentRegistry {
                 info.id.0
             );
             assert!(
-                (existing.layout, existing.page_size, existing.views)
-                    == (info.layout, info.page_size, info.views),
+                (existing.layout, existing.page_size, existing.views) == (info.layout, info.page_size, info.views),
                 "component `{}` is registered twice with different layouts, page sizes or views",
                 info.name
             );
             return match (existing.type_id, info.type_id) {
                 (Some(a), Some(b)) => {
-                    assert!(
-                        a == b,
-                        "component `{}` is registered by two Rust types",
-                        info.name
-                    );
+                    assert!(a == b, "component `{}` is registered by two Rust types", info.name);
                     Registered::Existing
                 }
                 (None, Some(type_id)) => {
@@ -545,13 +540,7 @@ unsafe impl Bundle for () {
         Some([0; 8])
     }
 
-    unsafe fn write_at(
-        self,
-        _archetype: &mut Archetype,
-        _positions: &BundlePositions,
-        _row: usize,
-    ) {
-    }
+    unsafe fn write_at(self, _archetype: &mut Archetype, _positions: &BundlePositions, _row: usize) {}
 }
 
 macro_rules! impl_bundle_tuple {

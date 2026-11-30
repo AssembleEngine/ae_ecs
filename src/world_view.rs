@@ -15,16 +15,13 @@ use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicIsize, Ordering};
 
-use crate::component::{
-    Bundle, Component, ComponentId, ComponentRegistry, ComponentValue, Signature,
-};
+use crate::component::{Bundle, Component, ComponentId, ComponentRegistry, ComponentValue, Signature};
 use crate::deferred::Deferred;
 use crate::entity::{Entity, Location};
 use crate::hierarchy::Children;
 use crate::query::{
-    describe_matches, matches_mut, matches_shared, query_ids, repository_matches_mut,
-    repository_matches_shared, ArchetypeMatch, Query, QueryData, QueryHandle, QueryId,
-    QueryRepository, ReadOnlyQueryData,
+    ArchetypeMatch, Query, QueryData, QueryHandle, QueryId, QueryRepository, ReadOnlyQueryData, describe_matches,
+    matches_mut, matches_shared, query_ids, repository_matches_mut, repository_matches_shared,
 };
 use crate::store::{Archetype, ArchetypeId, Store, StoreId};
 use crate::stream::{Reservation, Segment};
@@ -36,10 +33,7 @@ pub(crate) struct StoreFlag(AtomicIsize);
 
 impl StoreFlag {
     fn acquire_write(&self, index: usize) {
-        if let Err(state) = self
-            .0
-            .compare_exchange(0, -1, Ordering::Acquire, Ordering::Relaxed)
-        {
+        if let Err(state) = self.0.compare_exchange(0, -1, Ordering::Acquire, Ordering::Relaxed) {
             panic!(
                 "store {index} is already in use by {}; a writable view needs it alone",
                 describe(state)
@@ -57,12 +51,10 @@ impl StoreFlag {
             if state < 0 {
                 panic!("store {index} is in use by a writable view; it cannot be read meanwhile");
             }
-            match self.0.compare_exchange_weak(
-                state,
-                state + 1,
-                Ordering::Acquire,
-                Ordering::Relaxed,
-            ) {
+            match self
+                .0
+                .compare_exchange_weak(state, state + 1, Ordering::Acquire, Ordering::Relaxed)
+            {
                 Ok(_) => return,
                 Err(current) => state = current,
             }
@@ -157,10 +149,7 @@ impl Drop for ReadGuard<'_> {
 }
 
 /// Build an ad-hoc typed query over a writable store.
-pub(crate) fn typed_query_mut<'w, Q: QueryData>(
-    store: &'w mut Store,
-    registry: &ComponentRegistry,
-) -> Query<'w, Q> {
+pub(crate) fn typed_query_mut<'w, Q: QueryData>(store: &'w mut Store, registry: &ComponentRegistry) -> Query<'w, Q> {
     let ids = query_ids::<Q>(registry);
     let (store, archetypes) = repository_matches_mut(store, &ids);
     // SAFETY: the store is borrowed exclusively for 'w.
@@ -209,10 +198,7 @@ impl<'w> WorldView<'w> {
     fn parts(&mut self) -> (&mut Store, &'w ComponentRegistry) {
         // SAFETY: this view has the store to itself, and `&mut self` makes the
         // returned borrow unique. The registry is outside the store.
-        (
-            unsafe { &mut *self.cell.store.get() },
-            self.world.components(),
-        )
+        (unsafe { &mut *self.cell.store.get() }, self.world.components())
     }
 
     #[inline]
@@ -478,12 +464,8 @@ impl<'w> WorldView<'w> {
     /// [`each_par`](Self::each_par) with the learned schedule of
     /// [`Query::each_par_adaptive`].
     #[track_caller]
-    pub fn each_par_adaptive<Q, F>(
-        &mut self,
-        query: &QueryHandle<Q>,
-        pool: &rayon::ThreadPool,
-        f: F,
-    ) where
+    pub fn each_par_adaptive<Q, F>(&mut self, query: &QueryHandle<Q>, pool: &rayon::ThreadPool, f: F)
+    where
         Q: QueryData,
         F: for<'a> Fn(Entity, Q::Item<'a>, &mut Deferred) + Sync,
         for<'a> Q::Item<'a>: Send,
@@ -520,12 +502,8 @@ impl<'w> WorldView<'w> {
     /// [`for_each_par`](Self::for_each_par) with the learned schedule of
     /// [`Query::each_par_adaptive`].
     #[track_caller]
-    pub fn for_each_par_adaptive<Q, F>(
-        &mut self,
-        query: &QueryHandle<Q>,
-        pool: &rayon::ThreadPool,
-        f: F,
-    ) where
+    pub fn for_each_par_adaptive<Q, F>(&mut self, query: &QueryHandle<Q>, pool: &rayon::ThreadPool, f: F)
+    where
         Q: QueryData,
         F: for<'a> Fn(Entity, Q::Item<'a>) + Sync,
         for<'a> Q::Item<'a>: Send,
@@ -557,8 +535,7 @@ impl<'w> WorldView<'w> {
 
     /// The archetype with exactly the components `ids`, if this store has it.
     pub fn find_archetype(&self, ids: &[ComponentId]) -> Option<ArchetypeId> {
-        self.store()
-            .find_archetype(&Signature::from_ids(ids.to_vec()))
+        self.store().find_archetype(&Signature::from_ids(ids.to_vec()))
     }
 
     /// The archetype with exactly the components `ids`, created if needed.
@@ -574,10 +551,7 @@ impl<'w> WorldView<'w> {
         store.get_or_create_archetype(Signature::from_ids(ids.to_vec()), registry)
     }
 
-    pub fn add_archetype_default<T: Component + Default>(
-        &mut self,
-        archetype: ArchetypeId,
-    ) -> usize {
+    pub fn add_archetype_default<T: Component + Default>(&mut self, archetype: ArchetypeId) -> usize {
         let (store, registry) = self.parts();
         store.archetype_add_default::<T>(registry, archetype)
     }
@@ -594,8 +568,7 @@ impl<'w> WorldView<'w> {
     /// Segments covering every row of `archetype`, with spans for `ids`.
     /// See [`ReadView::segments`].
     pub fn segments(&self, archetype: ArchetypeId, ids: &[ComponentId]) -> Vec<Segment> {
-        self.store()
-            .segments(self.world.components(), archetype, ids)
+        self.store().segments(self.world.components(), archetype, ids)
     }
 
     /// Make room for `additional` more rows in `archetype`, so later spawns
@@ -727,8 +700,7 @@ impl<'w> ReadView<'w> {
 
     /// The archetype with exactly the components `ids`, if this store has it.
     pub fn find_archetype(&self, ids: &[ComponentId]) -> Option<ArchetypeId> {
-        self.store
-            .find_archetype(&Signature::from_ids(ids.to_vec()))
+        self.store.find_archetype(&Signature::from_ids(ids.to_vec()))
     }
 
     /// Build an ad-hoc read-only typed query on this store.

@@ -43,13 +43,7 @@ fn world(count: usize) -> World {
     world.register::<Position>();
     world.register::<Velocity>();
     world.view(0).spawn_many(count, |i| {
-        (
-            Position {
-                x: i as f32,
-                y: 0.0,
-            },
-            Velocity { x: 1.0, y: 2.0 },
-        )
+        (Position { x: i as f32, y: 0.0 }, Velocity { x: 1.0, y: 2.0 })
     });
     world
 }
@@ -88,11 +82,11 @@ fn step(work: Work, position: &mut Position, velocity: &Velocity) {
 
 fn run(world: &mut World, pool: &rayon::ThreadPool, options: ParOptions<'_>, work: Work) {
     let mut view = world.view(0);
-    let deferred = view.query::<(&mut Position, &Velocity)>().each_par_with(
-        pool,
-        options,
-        |_, (position, velocity), _| step(work, position, velocity),
-    );
+    let deferred =
+        view.query::<(&mut Position, &Velocity)>()
+            .each_par_with(pool, options, |_, (position, velocity), _| {
+                step(work, position, velocity)
+            });
     view.apply(deferred);
 }
 
@@ -225,12 +219,7 @@ mod drifting {
         position.x = divan::black_box(x);
     }
 
-    fn frame(
-        world: &mut World,
-        pool: &rayon::ThreadPool,
-        options: ParOptions<'_>,
-        iterations: u32,
-    ) {
+    fn frame(world: &mut World, pool: &rayon::ThreadPool, options: ParOptions<'_>, iterations: u32) {
         let mut view = world.view(0);
         let deferred = view.query::<(&mut Position, &Velocity)>().each_par_with(
             pool,
@@ -258,15 +247,9 @@ mod drifting {
         const MIN: usize = 256;
         const MAX: usize = 8192;
         let mut world = world(0);
-        let mut entities = world.view(0).spawn_many(MIN, |i| {
-            (
-                Position {
-                    x: i as f32,
-                    y: 0.0,
-                },
-                Velocity { x: 1.0, y: 2.0 },
-            )
-        });
+        let mut entities = world
+            .view(0)
+            .spawn_many(MIN, |i| (Position { x: i as f32, y: 0.0 }, Velocity { x: 1.0, y: 2.0 }));
         let pool = pool();
         let tuner = ParTuner::new();
         bencher.bench_local(|| {
@@ -275,13 +258,7 @@ mod drifting {
                 let mut view = world.view(0);
                 if target > entities.len() {
                     entities.extend(view.spawn_many(target - entities.len(), |i| {
-                        (
-                            Position {
-                                x: i as f32,
-                                y: 0.0,
-                            },
-                            Velocity { x: 1.0, y: 2.0 },
-                        )
+                        (Position { x: i as f32, y: 0.0 }, Velocity { x: 1.0, y: 2.0 })
                     }));
                 }
                 while entities.len() > target {

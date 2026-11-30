@@ -32,10 +32,7 @@ fn world(rows: usize) -> World {
 /// children, sorted by entity.
 fn run(rows: usize, schedule: Schedule, tuner: &ParTuner, spin: u32) -> (Vec<u64>, Vec<u32>) {
     let mut world = world(rows);
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(3)
-        .build()
-        .unwrap();
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap();
     let visits = AtomicU32::new(0);
     let options = ParOptions {
         schedule,
@@ -43,18 +40,18 @@ fn run(rows: usize, schedule: Schedule, tuner: &ParTuner, spin: u32) -> (Vec<u64
         tuner: Some(tuner),
     };
     let mut view = world.view(0);
-    let deferred =
-        view.query::<&mut Value>()
-            .each_par_with(&pool, options, |entity, value, deferred| {
-                for _ in 0..spin {
-                    std::hint::black_box(value.0);
-                }
-                value.0 += 1;
-                visits.fetch_add(1, Ordering::Relaxed);
-                if entity.index() % 7 == 0 {
-                    deferred.spawn_seeded(entity).add(Child(entity.index()));
-                }
-            });
+    let deferred = view
+        .query::<&mut Value>()
+        .each_par_with(&pool, options, |entity, value, deferred| {
+            for _ in 0..spin {
+                std::hint::black_box(value.0);
+            }
+            value.0 += 1;
+            visits.fetch_add(1, Ordering::Relaxed);
+            if entity.index() % 7 == 0 {
+                deferred.spawn_seeded(entity).add(Child(entity.index()));
+            }
+        });
     view.apply(deferred);
     let expected = rows + rows / 3 + 7 + rows / 5 + 1;
     assert_eq!(visits.load(Ordering::Relaxed) as usize, expected);
@@ -62,8 +59,7 @@ fn run(rows: usize, schedule: Schedule, tuner: &ParTuner, spin: u32) -> (Vec<u64
     let mut values = Vec::new();
     view.query::<&Value>().for_each(|_, v| values.push(v.0));
     let mut children = Vec::new();
-    view.query::<&Child>()
-        .for_each(|e, c| children.push((e.index(), c.0)));
+    view.query::<&Child>().for_each(|e, c| children.push((e.index(), c.0)));
     children.sort_unstable();
     (values, children.into_iter().map(|(_, c)| c).collect())
 }
@@ -93,11 +89,7 @@ fn bandit_matches_serial_and_plays_every_arm() {
         }
     }
     // Every loop and size starts by trying each arm once.
-    assert!(
-        tuner.arm_plays().iter().all(|&n| n > 0),
-        "{:?}",
-        tuner.arm_plays()
-    );
+    assert!(tuner.arm_plays().iter().all(|&n| n > 0), "{:?}", tuner.arm_plays());
     assert!(tuner.bandit_count() >= 2);
 }
 
@@ -112,22 +104,18 @@ fn probe_stays_serial_for_cheap_small_queries() {
 
 #[test]
 fn each_par_adaptive_matches_each_par() {
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(3)
-        .build()
-        .unwrap();
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap();
     let mut a = world(5_000);
     let mut b = world(5_000);
     let handle = a.create_query::<&mut Value>();
     let handle_b = b.create_query::<&mut Value>();
     for _ in 0..8 {
-        a.view(0)
-            .each_par(&handle, &pool, |entity, value, deferred| {
-                value.0 += 1;
-                if entity.index() % 11 == 0 {
-                    deferred.spawn_seeded(entity).add(Child(entity.index()));
-                }
-            });
+        a.view(0).each_par(&handle, &pool, |entity, value, deferred| {
+            value.0 += 1;
+            if entity.index() % 11 == 0 {
+                deferred.spawn_seeded(entity).add(Child(entity.index()));
+            }
+        });
         b.view(0)
             .each_par_adaptive(&handle_b, &pool, |entity, value, deferred| {
                 value.0 += 1;

@@ -15,12 +15,12 @@
 //! * When the tail is too small, the allocator calls [`MemoryBlock::resize`]. If
 //!   that fails, it panics with the requested, used and block sizes.
 
-use std::alloc::{alloc, dealloc, handle_alloc_error, Layout};
+use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
 use std::collections::BTreeSet;
 use std::mem::MaybeUninit;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// One contiguous range of memory that grows at its end.
 ///
@@ -245,9 +245,7 @@ impl BlockAllocator {
             base,
             origin,
             top: 0,
-            free: (0..usize::BITS - MIN_SHIFT)
-                .map(|_| BTreeSet::new())
-                .collect(),
+            free: (0..usize::BITS - MIN_SHIFT).map(|_| BTreeSet::new()).collect(),
             used: 0,
         }
     }
@@ -295,9 +293,7 @@ impl BlockAllocator {
             .top
             .checked_next_multiple_of(size)
             .expect("memory block offset overflow");
-        let end = offset
-            .checked_add(size)
-            .expect("memory block offset overflow");
+        let end = offset.checked_add(size).expect("memory block offset overflow");
         self.ensure_len(self.origin + end, layout);
         // The alignment gap becomes free blocks, each naturally aligned.
         let mut gap = self.top;
@@ -318,11 +314,7 @@ impl BlockAllocator {
         if needed <= len {
             return;
         }
-        let round = |bytes: usize| {
-            bytes
-                .checked_next_multiple_of(GROW_GRANULE)
-                .unwrap_or(bytes)
-        };
+        let round = |bytes: usize| bytes.checked_next_multiple_of(GROW_GRANULE).unwrap_or(bytes);
         let wanted = round(needed.max(len.saturating_add(len / 2)));
         let exact = round(needed);
         let grown = self.block.resize(wanted) || (exact < wanted && self.block.resize(exact));
@@ -337,11 +329,7 @@ impl BlockAllocator {
                 exact
             );
         }
-        assert_eq!(
-            self.block.base(),
-            self.base,
-            "MemoryBlock::resize moved the block base"
-        );
+        assert_eq!(self.block.base(), self.base, "MemoryBlock::resize moved the block base");
         assert!(
             self.block.len() >= needed,
             "MemoryBlock::resize reported success but is too short"
@@ -408,10 +396,7 @@ mod tests {
             unsafe { allocator.free(ptr, layout) };
         }
         let stats = allocator.stats();
-        assert_eq!(
-            (stats.used, stats.high_water - stats.high_water % MAX_ALIGN),
-            (0, 0)
-        );
+        assert_eq!((stats.used, stats.high_water - stats.high_water % MAX_ALIGN), (0, 0));
     }
 
     #[test]
@@ -442,10 +427,7 @@ mod tests {
         }));
         let message = result.unwrap_err();
         let message = message.downcast_ref::<String>().unwrap();
-        assert!(
-            message.contains("ae_ecs memory block exhausted"),
-            "{message}"
-        );
+        assert!(message.contains("ae_ecs memory block exhausted"), "{message}");
         // The failed request left the allocator usable.
         let _c = allocator.alloc(layout);
     }

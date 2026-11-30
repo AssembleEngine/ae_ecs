@@ -120,9 +120,7 @@ impl Hierarchy {
 
     /// Take `index` out of its parent's children, or out of the root list.
     fn unlink(&mut self, index: u32) {
-        let Link {
-            parent, prev, next, ..
-        } = *self.link(index);
+        let Link { parent, prev, next, .. } = *self.link(index);
         match prev {
             NONE if parent == NONE => self.roots_first = next,
             NONE => self.link_mut(parent).first_child = next,
@@ -278,10 +276,7 @@ impl Hierarchy {
         } else {
             NONE
         };
-        Children {
-            hierarchy: self,
-            next,
-        }
+        Children { hierarchy: self, next }
     }
 
     /// Remove `entity` and all its descendants from the hierarchy and return
@@ -432,25 +427,15 @@ fn propagate_views<L: Component, W: Component>(store: &Store) -> Views<'_> {
             .map(|archetype| {
                 let local = archetype.position_of::<L>()?;
                 let world = archetype.position_of::<W>()?;
-                Some((
-                    archetype.column_at(local).view(),
-                    archetype.column_at(world).view(),
-                ))
+                Some((archetype.column_at(local).view(), archetype.column_at(world).view()))
             })
             .collect(),
     )
 }
 
 enum Task {
-    Loose {
-        archetype: usize,
-        start: usize,
-        end: usize,
-    },
-    Trees {
-        start: usize,
-        end: usize,
-    },
+    Loose { archetype: usize, start: usize, end: usize },
+    Trees { start: usize, end: usize },
 }
 
 /// Visit rows `start..end` of one archetype that holds both components,
@@ -480,11 +465,7 @@ unsafe fn propagate_loose<L, W, F>(
         if store.hierarchy.contains(entity) {
             continue;
         }
-        f(
-            None,
-            &*(local.ptr(row) as *const L),
-            &mut *(world.ptr(row) as *mut W),
-        );
+        f(None, &*(local.ptr(row) as *const L), &mut *(world.ptr(row) as *mut W));
     }
 }
 
@@ -587,10 +568,7 @@ impl Store {
     /// Panics if either entity is dead, or if `child` is `parent` or one of
     /// its ancestors.
     pub fn set_parent(&mut self, child: Entity, parent: Entity) {
-        assert!(
-            self.is_alive(child),
-            "cannot parent a dead entity {child:?}"
-        );
+        assert!(self.is_alive(child), "cannot parent a dead entity {child:?}");
         assert!(
             self.is_alive(parent),
             "cannot parent {child:?} to a dead entity {parent:?}"
@@ -686,8 +664,7 @@ impl Store {
             // SAFETY: tree tasks are disjoint runs of slots, and distinct
             // slots hold distinct entities.
             let count = unsafe {
-                let scratch =
-                    std::slice::from_raw_parts_mut((base as *mut usize).add(start), end - start);
+                let scratch = std::slice::from_raw_parts_mut((base as *mut usize).add(start), end - start);
                 propagate_range(store, &views, start, scratch, &mut &f)
             };
             visited.fetch_add(count, Ordering::Relaxed);
@@ -711,12 +688,7 @@ impl Store {
                 }
             }
             run_tasks(pool, workers, &tasks, |task| {
-                let Task::Loose {
-                    archetype,
-                    start,
-                    end,
-                } = *task
-                else {
+                let Task::Loose { archetype, start, end } = *task else {
                     unreachable!("loose tasks only");
                 };
                 // SAFETY: loose tasks are disjoint row runs.

@@ -77,25 +77,14 @@ fn ae_ecs_world() -> World {
 
 fn ae_ecs_world_with_positions(count: usize) -> (World, Vec<Entity>) {
     let mut world = ae_ecs_world();
-    let entities = world.view(0).spawn_many(count, |i| {
-        (Position {
-            x: i as f32,
-            y: 0.0,
-        },)
-    });
+    let entities = world.view(0).spawn_many(count, |i| (Position { x: i as f32, y: 0.0 },));
     (world, entities)
 }
 
 fn ae_ecs_world_with_positions_velocities(count: usize) -> (World, Vec<Entity>) {
     let mut world = ae_ecs_world();
     let entities = world.view(0).spawn_many(count, |i| {
-        (
-            Position {
-                x: i as f32,
-                y: 0.0,
-            },
-            Velocity { x: 1.0, y: 2.0 },
-        )
+        (Position { x: i as f32, y: 0.0 }, Velocity { x: 1.0, y: 2.0 })
     });
     (world, entities)
 }
@@ -104,10 +93,7 @@ fn ae_ecs_world_with_health(count: usize) -> (World, Vec<Entity>) {
     let mut world = ae_ecs_world();
     let entities = world.view(0).spawn_many(count, |i| {
         (
-            Position {
-                x: i as f32,
-                y: 0.0,
-            },
+            Position { x: i as f32, y: 0.0 },
             Velocity { x: 1.0, y: 2.0 },
             Health::default(),
         )
@@ -134,13 +120,7 @@ fn ae_ecs_forest(count: usize) -> (World, Vec<Entity>) {
     let mut out = Vec::with_capacity(tree_count(count) * TREE_SIZE);
     for r in 0..tree_count(count) {
         let mut level_start = out.len();
-        out.push(view.spawn((
-            LocalPos {
-                x: r as f32,
-                y: 0.0,
-            },
-            WorldPos::default(),
-        )));
+        out.push(view.spawn((LocalPos { x: r as f32, y: 0.0 }, WorldPos::default())));
         let mut level_end = out.len();
         for d in 0..DEPTH {
             for p in level_start..level_end {
@@ -180,11 +160,7 @@ fn reparent_moves<E: Copy>(entities: &[E], count: usize) -> Vec<(E, E, E)> {
         .step_by(100)
         .map(|t| {
             let base = t * TREE_SIZE;
-            (
-                entities[base + 1],
-                entities[base],
-                entities[base + 1 + 2 * FANOUT],
-            )
+            (entities[base + 1], entities[base], entities[base + 1 + 2 * FANOUT])
         })
         .collect()
 }
@@ -198,11 +174,7 @@ fn cross_tree_moves<E: Copy>(entities: &[E], count: usize) -> Vec<(E, E, E)> {
         .map(|t| {
             let base = t * TREE_SIZE;
             let other = ((t + 1) % trees) * TREE_SIZE;
-            (
-                entities[base + 1],
-                entities[base],
-                entities[other + 1 + 2 * FANOUT],
-            )
+            (entities[base + 1], entities[base], entities[other + 1 + 2 * FANOUT])
         })
         .collect()
 }
@@ -260,13 +232,7 @@ mod spawn_individual {
         bencher.with_inputs(ae_ecs_world).bench_refs(|world| {
             let mut view = world.view(0);
             for i in 0..count {
-                view.spawn((
-                    Position {
-                        x: i as f32,
-                        y: 0.0,
-                    },
-                    Velocity { x: 1.0, y: 2.0 },
-                ));
+                view.spawn((Position { x: i as f32, y: 0.0 }, Velocity { x: 1.0, y: 2.0 }));
             }
         });
     }
@@ -287,13 +253,7 @@ mod spawn_bulk {
     fn ae_ecs(bencher: divan::Bencher, count: usize) {
         bencher.with_inputs(ae_ecs_world).bench_refs(|world| {
             world.view(0).spawn_many(count, |i| {
-                (
-                    Position {
-                        x: i as f32,
-                        y: 0.0,
-                    },
-                    Velocity { x: 1.0, y: 2.0 },
-                )
+                (Position { x: i as f32, y: 0.0 }, Velocity { x: 1.0, y: 2.0 })
             })
         });
     }
@@ -428,12 +388,11 @@ mod query_iteration_parallel {
 
         bencher.bench_local(|| {
             let mut view = world.view(0);
-            let deferred = view.query::<(&Position, &Velocity)>().each_par(
-                &pool,
-                |_entity, (position, velocity), _deferred| {
-                    divan::black_box(position.x + velocity.x);
-                },
-            );
+            let deferred =
+                view.query::<(&Position, &Velocity)>()
+                    .each_par(&pool, |_entity, (position, velocity), _deferred| {
+                        divan::black_box(position.x + velocity.x);
+                    });
             view.apply(deferred);
         });
     }
@@ -466,8 +425,7 @@ mod hierarchy_propagate_childof {
 
     #[divan::bench(name = "flecs", args = COUNTS)]
     fn flecs(bencher: divan::Bencher, count: usize) {
-        let (mut world, _) =
-            FlecsHierarchy::build(tree_count(count), FANOUT, DEPTH, HierarchyStorage::ChildOf);
+        let (mut world, _) = FlecsHierarchy::build(tree_count(count), FANOUT, DEPTH, HierarchyStorage::ChildOf);
         let (mut ae_ecs, _) = ae_ecs_forest(count);
         assert_eq!(world.propagate(), ae_ecs_propagate(&mut ae_ecs));
         bencher.bench_local(|| divan::black_box(world.propagate()));
@@ -488,8 +446,7 @@ mod hierarchy_propagate_parent {
 
     #[divan::bench(name = "flecs", args = COUNTS)]
     fn flecs(bencher: divan::Bencher, count: usize) {
-        let (mut world, _) =
-            FlecsHierarchy::build(tree_count(count), FANOUT, DEPTH, HierarchyStorage::Parent);
+        let (mut world, _) = FlecsHierarchy::build(tree_count(count), FANOUT, DEPTH, HierarchyStorage::Parent);
         let (mut ae_ecs, _) = ae_ecs_forest(count);
         assert_eq!(world.propagate(), ae_ecs_propagate(&mut ae_ecs));
         bencher.bench_local(|| divan::black_box(world.propagate()));
@@ -636,13 +593,7 @@ mod drifting_row_count {
                 if target > entities.len() {
                     let extra = target - entities.len();
                     entities.extend(view.spawn_many(extra, |i| {
-                        (
-                            Position {
-                                x: i as f32,
-                                y: 0.0,
-                            },
-                            Velocity { x: 1.0, y: 2.0 },
-                        )
+                        (Position { x: i as f32, y: 0.0 }, Velocity { x: 1.0, y: 2.0 })
                     }));
                 }
                 while entities.len() > target {
@@ -701,8 +652,7 @@ mod hierarchy_reparent_propagate {
 
     #[divan::bench(name = "flecs", args = COUNTS)]
     fn flecs(bencher: divan::Bencher, count: usize) {
-        let (mut world, entities) =
-            FlecsHierarchy::build(tree_count(count), FANOUT, DEPTH, HierarchyStorage::Parent);
+        let (mut world, entities) = FlecsHierarchy::build(tree_count(count), FANOUT, DEPTH, HierarchyStorage::Parent);
         let moves = reparent_moves(&entities, count);
         // Both sides agree after the subtrees move away.
         let (mut ae_ecs, ae_ecs_entities) = ae_ecs_forest(count);
@@ -747,8 +697,7 @@ mod hierarchy_cross_tree_propagate {
 
     #[divan::bench(name = "flecs", args = COUNTS)]
     fn flecs(bencher: divan::Bencher, count: usize) {
-        let (mut world, entities) =
-            FlecsHierarchy::build(tree_count(count), FANOUT, DEPTH, HierarchyStorage::Parent);
+        let (mut world, entities) = FlecsHierarchy::build(tree_count(count), FANOUT, DEPTH, HierarchyStorage::Parent);
         let moves = cross_tree_moves(&entities, count);
         let (mut ae_ecs, ae_ecs_entities) = ae_ecs_forest(count);
         for &(child, _, there) in &cross_tree_moves(&ae_ecs_entities, count) {
@@ -917,10 +866,7 @@ fn parse_rows(output: &str) -> Vec<BenchRow> {
             continue;
         };
         let depth = line[..glyph_index].chars().count() / 3;
-        let first_column = line[glyph_index + glyph.len()..]
-            .split('│')
-            .next()
-            .unwrap_or_default();
+        let first_column = line[glyph_index + glyph.len()..].split('│').next().unwrap_or_default();
         let mut tokens = first_column.split_whitespace();
         let Some(name) = tokens.next() else {
             continue;
@@ -968,12 +914,10 @@ fn comparison_table(output: &str) -> Option<String> {
 
     for row in parse_rows(output) {
         let components: Vec<&str> = row.path.split('/').collect();
-        let Some(implementation_index) = components.iter().position(|part| {
-            matches!(
-                *part,
-                "ae_ecs" | "flecs" | "ae_ecs_rayon" | "ae_ecs_adaptive"
-            )
-        }) else {
+        let Some(implementation_index) = components
+            .iter()
+            .position(|part| matches!(*part, "ae_ecs" | "flecs" | "ae_ecs_rayon" | "ae_ecs_adaptive"))
+        else {
             continue;
         };
         let implementation = components[implementation_index];
@@ -1027,10 +971,7 @@ fn comparison_table(output: &str) -> Option<String> {
 /// How much faster ae_ecs is than flecs, from their medians: `x2.00` means ae_ecs
 /// takes half the time, below `x1.00` means ae_ecs is slower.
 fn speedup(ae_ecs: Option<&str>, flecs: Option<&str>) -> String {
-    match (
-        ae_ecs.and_then(parse_duration),
-        flecs.and_then(parse_duration),
-    ) {
+    match (ae_ecs.and_then(parse_duration), flecs.and_then(parse_duration)) {
         (Some(ae_ecs), Some(flecs)) if ae_ecs > 0.0 => format!("x{:.2}", flecs / ae_ecs),
         _ => "-".to_string(),
     }
@@ -1053,23 +994,12 @@ fn parse_duration(text: &str) -> Option<f64> {
 
 /// `--rows`: detailed per-implementation table with every Divan statistic.
 fn detailed_table(output: &str) -> Option<String> {
-    let rows: Vec<Vec<String>> = parse_rows(output)
-        .iter()
-        .map(BenchRow::detailed_cells)
-        .collect();
+    let rows: Vec<Vec<String>> = parse_rows(output).iter().map(BenchRow::detailed_cells).collect();
     if rows.is_empty() {
         return None;
     }
 
-    let headers: &[&[&str]] = &[&[
-        "benchmark",
-        "fastest",
-        "slowest",
-        "median",
-        "mean",
-        "samples",
-        "iters",
-    ]];
+    let headers: &[&[&str]] = &[&["benchmark", "fastest", "slowest", "median", "mean", "samples", "iters"]];
     Some(render_table(headers, &rows))
 }
 

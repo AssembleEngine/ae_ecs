@@ -3,13 +3,11 @@
 use std::any::TypeId;
 use std::collections::HashMap;
 use std::ptr;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::column::Column;
-use crate::component::{
-    Bundle, Component, ComponentId, ComponentRegistry, ComponentValue, IdMap, Signature,
-};
+use crate::component::{Bundle, Component, ComponentId, ComponentRegistry, ComponentValue, IdMap, Signature};
 use crate::entity::{Entity, EntityMeta, Location};
 use crate::hierarchy::Hierarchy;
 use crate::memory::ColumnAllocator;
@@ -68,19 +66,9 @@ impl Archetype {
             let info = registry.info(*component_id);
             component_ids.push(*component_id);
             type_ids.push(info.type_id);
-            columns.push(Column::new(
-                allocator,
-                info.layout,
-                info.page_size,
-                info.drop_fn,
-            ));
+            columns.push(Column::new(allocator, info.layout, info.page_size, info.drop_fn));
         }
-        let entities = Column::new(
-            allocator,
-            std::alloc::Layout::new::<Entity>(),
-            entity_page_size,
-            None,
-        );
+        let entities = Column::new(allocator, std::alloc::Layout::new::<Entity>(), entity_page_size, None);
         Self {
             id,
             signature,
@@ -132,9 +120,7 @@ impl Archetype {
 
     #[inline]
     pub fn position_of_type(&self, type_id: TypeId) -> Option<usize> {
-        self.type_ids
-            .iter()
-            .position(|other| *other == Some(type_id))
+        self.type_ids.iter().position(|other| *other == Some(type_id))
     }
 
     /// Column position of `T`. The id comes from `T` and the column's type is
@@ -221,10 +207,7 @@ impl Archetype {
     }
 
     pub(crate) fn reserve_rows(&mut self, count: usize) {
-        let needed = self
-            .len
-            .checked_add(count)
-            .expect("archetype row count overflow");
+        let needed = self.len.checked_add(count).expect("archetype row count overflow");
         if needed > self.capacity {
             self.grow(needed);
         }
@@ -275,12 +258,7 @@ impl Archetype {
     ///
     /// Column `position` must hold `T` and `row` must be below the capacity.
     #[inline(always)]
-    pub(crate) unsafe fn write_component_unchecked<T: Component>(
-        &mut self,
-        position: usize,
-        row: usize,
-        value: T,
-    ) {
+    pub(crate) unsafe fn write_component_unchecked<T: Component>(&mut self, position: usize, row: usize, value: T) {
         debug_assert!(row < self.capacity);
         unsafe {
             let column = self.columns.get_unchecked(position);
@@ -327,11 +305,7 @@ impl Archetype {
     /// after the metadata is consistent.
     pub(crate) fn swap_remove_row_no_drop(&mut self, row: usize) -> (Option<Entity>, usize) {
         let last = self.len - 1;
-        let moved_entity = if row != last {
-            Some(self.entity(last))
-        } else {
-            None
-        };
+        let moved_entity = if row != last { Some(self.entity(last)) } else { None };
         unsafe {
             self.entities.swap_rows_truncate(row, last);
             for column in &mut self.columns {
@@ -517,11 +491,7 @@ pub struct Store {
 }
 
 impl Store {
-    pub(crate) fn new(
-        id: StoreId,
-        entity_page_size: usize,
-        allocator: Arc<ColumnAllocator>,
-    ) -> Self {
+    pub(crate) fn new(id: StoreId, entity_page_size: usize, allocator: Arc<ColumnAllocator>) -> Self {
         assert!(
             entity_page_size == 0 || entity_page_size.is_power_of_two(),
             "entity store page size must be 0 or a power of two"
@@ -600,13 +570,7 @@ impl Store {
             return *id;
         }
         let id = ArchetypeId(self.archetypes.len() as u32);
-        let archetype = Archetype::new(
-            id,
-            signature.clone(),
-            registry,
-            &self.allocator,
-            self.entity_page_size,
-        );
+        let archetype = Archetype::new(id, signature.clone(), registry, &self.allocator, self.entity_page_size);
         self.archetypes.push(archetype);
         self.signature_map.insert(signature, id);
         // A new archetype can match any cached query shape, so every cached
@@ -637,12 +601,8 @@ impl Store {
         // preserves signature order and uniqueness.
         let target = self.get_or_create_archetype(Signature(ids), registry);
         // Toggling the same component in the destination leads back here.
-        self.archetypes[source.0 as usize]
-            .transitions
-            .insert(component, target);
-        self.archetypes[target.0 as usize]
-            .transitions
-            .insert(component, source);
+        self.archetypes[source.0 as usize].transitions.insert(component, target);
+        self.archetypes[target.0 as usize].transitions.insert(component, source);
         target
     }
 
@@ -709,21 +669,13 @@ impl Store {
         Signature::from_ids(ids)
     }
 
-    pub(crate) fn spawn_bundle<B: Bundle>(
-        &mut self,
-        registry: &ComponentRegistry,
-        bundle: B,
-    ) -> Entity {
+    pub(crate) fn spawn_bundle<B: Bundle>(&mut self, registry: &ComponentRegistry, bundle: B) -> Entity {
         let signature = Self::signature_for_bundle::<B>(registry);
         let archetype_id = self.get_or_create_archetype(signature, registry);
         self.spawn_bundle_at(archetype_id, bundle)
     }
 
-    pub(crate) fn spawn_pending(
-        &mut self,
-        registry: &ComponentRegistry,
-        components: Vec<ComponentValue>,
-    ) -> Entity {
+    pub(crate) fn spawn_pending(&mut self, registry: &ComponentRegistry, components: Vec<ComponentValue>) -> Entity {
         let ids = components.iter().map(|value| value.id(registry));
         let signature = Signature::from_ids(ids.collect());
         let archetype_id = self.get_or_create_archetype(signature, registry);
@@ -745,11 +697,7 @@ impl Store {
 
     /// The initializer must write each component of the supplied row exactly once.
     #[inline]
-    unsafe fn spawn_at(
-        &mut self,
-        archetype_id: ArchetypeId,
-        initialize: impl FnOnce(&mut Archetype, usize),
-    ) -> Entity {
+    unsafe fn spawn_at(&mut self, archetype_id: ArchetypeId, initialize: impl FnOnce(&mut Archetype, usize)) -> Entity {
         self.archetypes[archetype_id.0 as usize].reserve_row();
         unsafe { self.spawn_reserved_at(archetype_id, initialize) }
     }
@@ -785,12 +733,7 @@ impl Store {
         entity
     }
 
-    pub(crate) fn spawn_many<B, F>(
-        &mut self,
-        registry: &ComponentRegistry,
-        count: usize,
-        mut make: F,
-    ) -> Vec<Entity>
+    pub(crate) fn spawn_many<B, F>(&mut self, registry: &ComponentRegistry, count: usize, mut make: F) -> Vec<Entity>
     where
         B: Bundle,
         F: FnMut(usize) -> B,
@@ -833,13 +776,7 @@ impl Store {
                 out.push(entity);
             }
             if recycled < count {
-                self.spawn_fresh_run(
-                    archetype_id,
-                    &positions,
-                    recycled..count,
-                    &mut make,
-                    &mut out,
-                );
+                self.spawn_fresh_run(archetype_id, &positions, recycled..count, &mut make, &mut out);
             }
             return out;
         }
@@ -850,9 +787,7 @@ impl Store {
             let bundle = make(i);
             // SAFETY: Capacity was reserved for all rows and the archetype
             // was chosen from B's declared signature.
-            out.push(unsafe {
-                self.spawn_reserved_at(archetype_id, |archetype, row| bundle.write(archetype, row))
-            });
+            out.push(unsafe { self.spawn_reserved_at(archetype_id, |archetype, row| bundle.write(archetype, row)) });
         }
         out
     }
@@ -918,10 +853,7 @@ impl Store {
             // archetype; `write_at` does not panic.
             unsafe {
                 bundle.write_at(commit.archetype, positions, row);
-                ptr::write(
-                    commit.archetype.entities.ptr_unchecked(row) as *mut Entity,
-                    entity,
-                );
+                ptr::write(commit.archetype.entities.ptr_unchecked(row) as *mut Entity, entity);
             }
             metas.push(EntityMeta {
                 generation,
@@ -985,12 +917,7 @@ impl Store {
         true
     }
 
-    pub(crate) fn insert_component<T: Component>(
-        &mut self,
-        registry: &ComponentRegistry,
-        entity: Entity,
-        value: T,
-    ) {
+    pub(crate) fn insert_component<T: Component>(&mut self, registry: &ComponentRegistry, entity: Entity, value: T) {
         let component_id = registry.expect_id::<T>();
         let Some(location) = self.location(entity) else {
             panic!("cannot insert into a dead entity {entity:?}");
@@ -1010,19 +937,14 @@ impl Store {
         });
     }
 
-    pub(crate) fn remove_component<T: Component>(
-        &mut self,
-        registry: &ComponentRegistry,
-        entity: Entity,
-    ) {
+    pub(crate) fn remove_component<T: Component>(&mut self, registry: &ComponentRegistry, entity: Entity) {
         // A registered `T` always has `T::ID`, and `position_of` checks the
         // column's type too, so no registry lookup is needed: an unregistered
         // `T` is simply in no archetype.
         let Some(location) = self.location(entity) else {
             return;
         };
-        let Some(position) = self.archetypes[location.archetype.0 as usize].position_of::<T>()
-        else {
+        let Some(position) = self.archetypes[location.archetype.0 as usize].position_of::<T>() else {
             return;
         };
         let change = ColumnChange::Remove(position);
@@ -1095,13 +1017,7 @@ impl Store {
     ///
     /// Panics if the entity is dead, the component is unknown or has a
     /// destructor, or `bytes` is not exactly the component's size.
-    pub(crate) fn set_bytes(
-        &mut self,
-        registry: &ComponentRegistry,
-        entity: Entity,
-        id: ComponentId,
-        bytes: &[u8],
-    ) {
+    pub(crate) fn set_bytes(&mut self, registry: &ComponentRegistry, entity: Entity, id: ComponentId, bytes: &[u8]) {
         check_plain_bytes(registry, id, bytes);
         let Some(location) = self.location(entity) else {
             panic!("cannot set a component on a dead entity {entity:?}");
@@ -1130,11 +1046,7 @@ impl Store {
     /// Panics if a component is unknown, has a destructor or is listed twice,
     /// if a value is not exactly its component's size, or if the store holds
     /// streamed ids.
-    pub(crate) fn spawn_bytes(
-        &mut self,
-        registry: &ComponentRegistry,
-        components: &[(ComponentId, &[u8])],
-    ) -> Entity {
+    pub(crate) fn spawn_bytes(&mut self, registry: &ComponentRegistry, components: &[(ComponentId, &[u8])]) -> Entity {
         for (id, bytes) in components {
             check_plain_bytes(registry, *id, bytes);
         }
@@ -1145,9 +1057,7 @@ impl Store {
         unsafe {
             self.spawn_at(archetype_id, |archetype, row| {
                 for (id, bytes) in components {
-                    let position = archetype
-                        .position_of_id(*id)
-                        .expect("component in signature");
+                    let position = archetype.position_of_id(*id).expect("component in signature");
                     copy_bytes(archetype.column_at(position).ptr(row), bytes);
                 }
             })
@@ -1189,16 +1099,10 @@ impl Store {
                 (before, after, target_before, target_after, Some(position))
             }
         };
-        for (source_columns, target_columns) in
-            [(source_before, target_before), (source_after, target_after)]
-        {
+        for (source_columns, target_columns) in [(source_before, target_before), (source_after, target_after)] {
             for (source, target) in source_columns.iter().zip(target_columns) {
                 unsafe {
-                    crate::column::copy_element(
-                        source.ptr(source_row),
-                        target.ptr(target_row),
-                        source.element_size(),
-                    );
+                    crate::column::copy_element(source.ptr(source_row), target.ptr(target_row), source.element_size());
                 }
             }
         }
@@ -1227,11 +1131,7 @@ impl Store {
     pub fn despawn_archetype(&mut self, archetype_id: ArchetypeId) -> usize {
         let entities = self.archetypes[archetype_id.0 as usize].entity_vec();
         let count = entities.len();
-        if self.hierarchy.len() > 0
-            && entities
-                .iter()
-                .any(|entity| self.hierarchy.contains(*entity))
-        {
+        if self.hierarchy.len() > 0 && entities.iter().any(|entity| self.hierarchy.contains(*entity)) {
             // Descendants may live in other archetypes; take the slow path.
             for entity in entities {
                 self.despawn(entity);
@@ -1290,10 +1190,7 @@ impl Store {
     /// Panics if the 32-bit generation space has been exhausted.
     pub fn clear(&mut self) {
         if self.entities.len() > 1 {
-            self.fresh_generation = self
-                .max_generation
-                .checked_add(1)
-                .expect("entity generation exhausted");
+            self.fresh_generation = self.max_generation.checked_add(1).expect("entity generation exhausted");
         }
         self.entities.truncate(1);
         self.free.clear();

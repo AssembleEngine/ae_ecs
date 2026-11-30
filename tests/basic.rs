@@ -1,9 +1,9 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ae_ecs::{
-    Archetype, Bundle, Component, ComponentId, ComponentRegistry, ComponentValue, Deferred, Entity,
-    EntityStorage, World,
+    Archetype, Bundle, Component, ComponentId, ComponentRegistry, ComponentValue, Deferred, Entity, EntityStorage,
+    World,
 };
 
 #[ae_ecs::component]
@@ -59,10 +59,7 @@ fn registered(mut world: World) -> World {
 }
 
 fn test_pool(threads: usize) -> rayon::ThreadPool {
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(threads)
-        .build()
-        .unwrap()
+    rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap()
 }
 
 #[test]
@@ -72,14 +69,8 @@ fn spawn_get_insert_remove_despawn() {
     let entity = view.spawn((Position { x: 1.0, y: 2.0 }, Velocity { x: 3.0, y: 4.0 }));
 
     assert!(view.is_alive(entity));
-    assert_eq!(
-        view.get::<Position>(entity),
-        Some(&Position { x: 1.0, y: 2.0 })
-    );
-    assert_eq!(
-        view.get::<Velocity>(entity),
-        Some(&Velocity { x: 3.0, y: 4.0 })
-    );
+    assert_eq!(view.get::<Position>(entity), Some(&Position { x: 1.0, y: 2.0 }));
+    assert_eq!(view.get::<Velocity>(entity), Some(&Velocity { x: 3.0, y: 4.0 }));
 
     view.insert(entity, Health(10));
     assert_eq!(view.get::<Health>(entity), Some(&Health(10)));
@@ -113,60 +104,33 @@ fn stale_generation_is_rejected() {
 fn swap_remove_keeps_other_entities_valid() {
     let mut world = registered(World::new());
     let mut view = world.view(0);
-    let entities = view.spawn_many(3, |i| {
-        (
-            Id(i as u32),
-            Position {
-                x: i as f32,
-                y: 0.0,
-            },
-        )
-    });
+    let entities = view.spawn_many(3, |i| (Id(i as u32), Position { x: i as f32, y: 0.0 }));
 
     // Removing from the middle forces a swap of the last row.
     view.remove::<Position>(entities[1]);
     let mut seen = Vec::new();
-    let deferred = view
-        .query::<(Entity, &Id)>()
-        .each(|_entity, (entity, id), _| {
-            seen.push((entity, id.0));
-        });
+    let deferred = view.query::<(Entity, &Id)>().each(|_entity, (entity, id), _| {
+        seen.push((entity, id.0));
+    });
     view.apply(deferred);
     seen.sort_by_key(|(_, id)| *id);
-    assert_eq!(
-        seen,
-        vec![(entities[0], 0), (entities[1], 1), (entities[2], 2),]
-    );
-    assert_eq!(
-        view.get::<Position>(entities[0]),
-        Some(&Position { x: 0.0, y: 0.0 })
-    );
-    assert_eq!(
-        view.get::<Position>(entities[2]),
-        Some(&Position { x: 2.0, y: 0.0 })
-    );
+    assert_eq!(seen, vec![(entities[0], 0), (entities[1], 1), (entities[2], 2),]);
+    assert_eq!(view.get::<Position>(entities[0]), Some(&Position { x: 0.0, y: 0.0 }));
+    assert_eq!(view.get::<Position>(entities[2]), Some(&Position { x: 2.0, y: 0.0 }));
 }
 
 #[test]
 fn query_mutates_existing_components_immediately() {
     let mut world = registered(World::new());
     let mut view = world.view(0);
-    let entities = view.spawn_many(32, |i| {
-        (
-            Position {
-                x: i as f32,
-                y: 0.0,
-            },
-            Velocity { x: 1.0, y: 2.0 },
-        )
-    });
+    let entities = view.spawn_many(32, |i| (Position { x: i as f32, y: 0.0 }, Velocity { x: 1.0, y: 2.0 }));
 
-    let deferred =
-        view.query::<(&mut Position, &Velocity)>()
-            .each(|_entity, (position, velocity), _ctx| {
-                position.x += velocity.x;
-                position.y += velocity.y;
-            });
+    let deferred = view
+        .query::<(&mut Position, &Velocity)>()
+        .each(|_entity, (position, velocity), _ctx| {
+            position.x += velocity.x;
+            position.y += velocity.y;
+        });
     view.apply(deferred);
 
     for (index, entity) in entities.iter().enumerate() {
@@ -183,11 +147,9 @@ fn parallel_query_mutates_disjoint_rows() {
     let entities = view.spawn_many(10_000, |_| (Counter(0),));
 
     let pool = test_pool(8);
-    let deferred = view
-        .query::<&mut Counter>()
-        .each_par(&pool, |_entity, counter, _ctx| {
-            counter.0 += 1;
-        });
+    let deferred = view.query::<&mut Counter>().each_par(&pool, |_entity, counter, _ctx| {
+        counter.0 += 1;
+    });
     view.apply(deferred);
 
     for entity in &entities {
@@ -209,10 +171,7 @@ fn deferred_component_add_remove() {
     view.apply(deferred);
 
     assert!(!view.has::<Health>(entity));
-    assert_eq!(
-        view.get::<Position>(entity),
-        Some(&Position { x: 5.0, y: 6.0 })
-    );
+    assert_eq!(view.get::<Position>(entity), Some(&Position { x: 5.0, y: 6.0 }));
 }
 
 #[test]
@@ -300,8 +259,7 @@ fn deferred_runtime_ids_reject_mismatched_values() {
                 ctx.add_by_id(entity, health_id, wrong_value);
             }
         });
-        let result =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| view.apply(deferred)));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| view.apply(deferred)));
         assert!(result.is_err());
         assert_eq!(view.entity_count(), 1);
         assert_eq!(view.get::<Health>(entity), Some(&Health(1)));
@@ -356,9 +314,7 @@ fn deferred_despawn_and_spawn() {
 
     assert!(!view.is_alive(victim));
     let mut spawned = Vec::new();
-    let deferred = view
-        .query::<&Health>()
-        .each(|_, health, _| spawned.push(health.0));
+    let deferred = view.query::<&Health>().each(|_, health, _| spawned.push(health.0));
     view.apply(deferred);
     assert_eq!(spawned, vec![2]);
 }
@@ -436,10 +392,7 @@ fn parallel_spawns_are_seed_ordered_and_deterministic() {
             ctx.spawn_seeded(entity)
                 .add(Health(0))
                 .remove::<Health>()
-                .add(Spawned {
-                    seed: seed.0,
-                    ordinal,
-                });
+                .add(Spawned { seed: seed.0, ordinal });
         }
     });
     view.apply(deferred);
@@ -476,15 +429,7 @@ fn parallel_spawns_are_seed_ordered_and_deterministic() {
 fn bulk_archetype_operations() {
     let mut world = registered(World::new());
     let mut view = world.view(0);
-    let entities = view.spawn_many(500, |i| {
-        (
-            Id(i as u32),
-            Position {
-                x: i as f32,
-                y: 0.0,
-            },
-        )
-    });
+    let entities = view.spawn_many(500, |i| (Id(i as u32), Position { x: i as f32, y: 0.0 }));
     assert_eq!(view.entity_count(), 500);
 
     let source = view.location(entities[0]).unwrap().archetype;
@@ -527,10 +472,7 @@ fn multiple_stores_are_independent() {
     assert!(world.view(0).get::<Velocity>(e0).is_none());
 
     let mut matched = 0;
-    let deferred = world
-        .view(1)
-        .query::<&Velocity>()
-        .each(|_, _, _| matched += 1);
+    let deferred = world.view(1).query::<&Velocity>().each(|_, _, _| matched += 1);
     world.apply(deferred);
     assert_eq!(matched, 1);
 
@@ -827,12 +769,7 @@ fn serial_queries_cross_mixed_page_boundaries() {
     world.register::<Tag>();
     let mut view = world.view(0);
     let entities = view.spawn_many(513, |i| {
-        (
-            Counter(i as u32),
-            SmallPage(i as u32 + 1),
-            Position::default(),
-            Tag,
-        )
+        (Counter(i as u32), SmallPage(i as u32 + 1), Position::default(), Tag)
     });
     let mut expected = entities.iter().copied();
     let deferred = view
@@ -883,16 +820,12 @@ fn query_cache_sees_archetypes_created_after_first_query() {
     // Component transitions create archetypes too; they must invalidate the
     // cache in the same way.
     let mut position_matches = 0;
-    let deferred = view
-        .query::<&Position>()
-        .each(|_, _, _| position_matches += 1);
+    let deferred = view.query::<&Position>().each(|_, _, _| position_matches += 1);
     view.apply(deferred);
     assert_eq!(position_matches, 0);
 
     view.insert(entity, Position { x: 1.0, y: 2.0 });
-    let deferred = view
-        .query::<&Position>()
-        .each(|_, _, _| position_matches += 1);
+    let deferred = view.query::<&Position>().each(|_, _, _| position_matches += 1);
     view.apply(deferred);
     assert_eq!(position_matches, 1);
 }
@@ -940,10 +873,7 @@ fn parallel_spawned_order(threads: usize) -> Vec<(u32, u32)> {
 
     let pool = test_pool(threads);
     let deferred = view.query::<&Id>().each_par(&pool, |_entity, id, ctx| {
-        ctx.spawn_seeded(common_seed).add(Spawned {
-            seed: id.0,
-            ordinal: 0,
-        });
+        ctx.spawn_seeded(common_seed).add(Spawned { seed: id.0, ordinal: 0 });
     });
     view.apply(deferred);
 
@@ -1004,9 +934,7 @@ fn spawn_many_factory_panic_leaves_no_partial_row() {
     assert_eq!(new_entities[0].index(), 6);
     assert_eq!(view.entity_count(), 8);
     let mut values = Vec::new();
-    let deferred = view
-        .query::<&Health>()
-        .each(|_, health, _| values.push(health.0));
+    let deferred = view.query::<&Health>().each(|_, health, _| values.push(health.0));
     view.apply(deferred);
     values.sort_unstable();
     assert_eq!(values, (0..8).collect::<Vec<_>>());
@@ -1069,10 +997,7 @@ fn deferred_query_commands_are_bound_to_the_original_world() {
             }
         }));
         assert!(result.is_err());
-        assert_eq!(
-            target.view(0).get::<Health>(target_entity),
-            Some(&Health(2))
-        );
+        assert_eq!(target.view(0).get::<Health>(target_entity), Some(&Health(2)));
         assert!(source.view(0).is_alive(source_entity));
     }
 }
@@ -1117,10 +1042,7 @@ fn clear_and_archetype_despawn_finish_cleanup_after_a_drop_panic() {
         assert!(result.is_err());
         assert!(entities.into_iter().all(|entity| !view.is_alive(entity)));
         assert_eq!(view.is_alive(other), !full_clear);
-        assert_eq!(
-            drops.load(Ordering::Relaxed),
-            if full_clear { 4 } else { 3 }
-        );
+        assert_eq!(drops.load(Ordering::Relaxed), if full_clear { 4 } else { 3 });
         if full_clear {
             // A clear that unwound still left every column empty.
             view.compact();
@@ -1241,11 +1163,9 @@ fn parallel_query_visits_every_row_once_across_uneven_archetypes() {
 
     for threads in [1, 3, 8, 64] {
         let pool = test_pool(threads);
-        let deferred = view
-            .query::<&mut Counter>()
-            .each_par(&pool, |_entity, counter, _ctx| {
-                counter.0 += 1;
-            });
+        let deferred = view.query::<&mut Counter>().each_par(&pool, |_entity, counter, _ctx| {
+            counter.0 += 1;
+        });
         view.apply(deferred);
     }
 
