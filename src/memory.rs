@@ -13,10 +13,13 @@
 //! * A freed block merges with its free buddy, and free blocks at the top are
 //!   given back to the unused tail, so freeing everything empties the block.
 //! * When the tail is too small, the allocator calls [`MemoryBlock::resize`]. If
-//!   that fails, it panics with the requested, used and block sizes.
+//!   that fails, the allocation fails with [`OutOfMemory`] and changes
+//!   nothing. The `try_` calls of [`WorldView`](crate::WorldView) return it;
+//!   every other call panics with its message.
 
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
 use std::collections::BTreeSet;
+use std::fmt;
 use std::mem::MaybeUninit;
 use std::ptr::NonNull;
 use std::sync::Mutex;
@@ -114,6 +117,38 @@ pub struct MemoryStats {
     pub block_len: usize,
 }
 
+/// A column allocation the world's memory block could not satisfy.
+///
+/// The allocation that failed changed nothing; the world stays usable, and a
+/// smaller request may still succeed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OutOfMemory {
+    /// Bytes requested.
+    pub requested: usize,
+    /// Alignment requested.
+    pub align: usize,
+    /// Bytes in live column allocations.
+    pub used: usize,
+    /// Length of the block when the request failed.
+    pub block_len: usize,
+    /// Length the block would have needed, or `usize::MAX` when that
+    /// overflows.
+    pub needed: usize,
+}
+
+impl fmt::Display for OutOfMemory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "ae_ecs memory block exhausted: {} bytes (align {}) requested, {} bytes in use, \
+             block is {} bytes and could not grow to {}",
+            self.requested, self.align, self.used, self.block_len, self.needed
+        )
+    }
+}
+
+impl std::error::Error for OutOfMemory {}
+
 /// Smallest block, as a power of two: 16 bytes.
 const MIN_SHIFT: u32 = 4;
 /// Alignment of the block origin; the largest alignment a column may ask for.
@@ -151,8 +186,9 @@ impl ColumnAllocator {
     }
 
     /// Allocate uninitialized memory for `layout`, which must have a non-zero
-    /// size.
-    pub(crate) fn alloc(&self, layout: Layout) -> NonNull<u8> {
+    /// size. A full memory block is an error that changes nothing; the heap
+    /// aborts as the global allocator does.
+    pub(crate) fn try_alloc(&self, layout: Layout) -> Result<NonNull<u8>, OutOfMemory> {
         debug_assert!(layout.size() > 0);
         match &self.kind {
             Kind::Heap { used } => {
@@ -162,10 +198,16 @@ impl ColumnAllocator {
                     handle_alloc_error(layout);
                 };
                 used.fetch_add(layout.size(), Ordering::Relaxed);
-                ptr
+                Ok(ptr)
             }
             Kind::Block(block) => lock(block).alloc(layout),
         }
+    }
+
+    /// [`ColumnAllocator::try_alloc`], panicking when the block is full.
+    #[cfg(test)]
+    pub(crate) fn alloc(&self, layout: Layout) -> NonNull<u8> {
+        self.try_alloc(layout).unwrap_or_else(|error| panic!("{error}"))
     }
 
     /// Free memory returned by [`ColumnAllocator::alloc`] with the same layout.
@@ -250,7 +292,9 @@ impl BlockAllocator {
         }
     }
 
-    fn class_of(layout: Layout) -> (usize, usize) {
+    /// The block size and size class for `layout`, or `None` when the size
+    /// overflows.
+    fn class_of(layout: Layout) -> Option<(usize, usize)> {
         assert!(
             layout.align() <= MAX_ALIGN,
             "column alignment {} exceeds the supported {MAX_ALIGN}",
@@ -260,21 +304,32 @@ impl BlockAllocator {
             .size()
             .max(layout.align())
             .max(1 << MIN_SHIFT)
-            .checked_next_power_of_two()
-            .expect("column allocation size overflow");
-        (size, (size.trailing_zeros() - MIN_SHIFT) as usize)
+            .checked_next_power_of_two()?;
+        Some((size, (size.trailing_zeros() - MIN_SHIFT) as usize))
     }
 
-    fn alloc(&mut self, layout: Layout) -> NonNull<u8> {
-        let (size, class) = Self::class_of(layout);
+    fn out_of_memory(&self, layout: Layout, needed: usize) -> OutOfMemory {
+        OutOfMemory {
+            requested: layout.size(),
+            align: layout.align(),
+            used: self.used,
+            block_len: self.block.len(),
+            needed,
+        }
+    }
+
+    fn alloc(&mut self, layout: Layout) -> Result<NonNull<u8>, OutOfMemory> {
+        let Some((size, class)) = Self::class_of(layout) else {
+            return Err(self.out_of_memory(layout, usize::MAX));
+        };
         let offset = match self.take_free(class) {
             Some(offset) => offset,
-            None => self.bump(size, layout),
+            None => self.bump(size, layout)?,
         };
         self.used += size;
         // SAFETY: the block covers `origin + offset .. + size`, checked when
         // that range was first bumped.
-        unsafe { self.base.add(self.origin + offset) }
+        Ok(unsafe { self.base.add(self.origin + offset) })
     }
 
     /// Pop the lowest free block of `class`, splitting a larger one if needed.
@@ -288,13 +343,19 @@ impl BlockAllocator {
         Some(offset)
     }
 
-    fn bump(&mut self, size: usize, layout: Layout) -> usize {
-        let offset = self
+    /// Take `size` bytes from the tail, growing the block if needed. Nothing
+    /// changes when that fails.
+    fn bump(&mut self, size: usize, layout: Layout) -> Result<usize, OutOfMemory> {
+        let end = self
             .top
             .checked_next_multiple_of(size)
-            .expect("memory block offset overflow");
-        let end = offset.checked_add(size).expect("memory block offset overflow");
-        self.ensure_len(self.origin + end, layout);
+            .and_then(|offset| offset.checked_add(size))
+            .and_then(|end| end.checked_add(self.origin));
+        let Some(needed) = end else {
+            return Err(self.out_of_memory(layout, usize::MAX));
+        };
+        let offset = needed - self.origin - size;
+        self.ensure_len(needed, layout)?;
         // The alignment gap becomes free blocks, each naturally aligned.
         let mut gap = self.top;
         while gap < offset {
@@ -305,39 +366,33 @@ impl BlockAllocator {
             self.free[(block.trailing_zeros() - MIN_SHIFT) as usize].insert(gap);
             gap += block;
         }
-        self.top = end;
-        offset
+        self.top = offset + size;
+        Ok(offset)
     }
 
-    fn ensure_len(&mut self, needed: usize, layout: Layout) {
+    fn ensure_len(&mut self, needed: usize, layout: Layout) -> Result<(), OutOfMemory> {
         let len = self.block.len();
         if needed <= len {
-            return;
+            return Ok(());
         }
         let round = |bytes: usize| bytes.checked_next_multiple_of(GROW_GRANULE).unwrap_or(bytes);
         let wanted = round(needed.max(len.saturating_add(len / 2)));
         let exact = round(needed);
         let grown = self.block.resize(wanted) || (exact < wanted && self.block.resize(exact));
         if !grown {
-            panic!(
-                "ae_ecs memory block exhausted: {} bytes (align {}) requested, {} bytes in use, \
-                 block is {} bytes and could not grow to {}",
-                layout.size(),
-                layout.align(),
-                self.used,
-                len,
-                exact
-            );
+            // `resize` failing leaves the block as it was.
+            return Err(self.out_of_memory(layout, exact));
         }
         assert_eq!(self.block.base(), self.base, "MemoryBlock::resize moved the block base");
         assert!(
             self.block.len() >= needed,
             "MemoryBlock::resize reported success but is too short"
         );
+        Ok(())
     }
 
     fn free(&mut self, ptr: NonNull<u8>, layout: Layout) {
-        let (mut size, mut class) = Self::class_of(layout);
+        let (mut size, mut class) = Self::class_of(layout).expect("a freed block's size did not overflow");
         let mut offset = ptr.as_ptr() as usize - self.base.as_ptr() as usize - self.origin;
         debug_assert!(
             offset.is_multiple_of(size) && offset + size <= self.top,

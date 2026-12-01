@@ -43,7 +43,7 @@ pub use component::{
 pub use deferred::{Deferred, OrderKey, PreEntity};
 pub use entity::{Entity, Location};
 pub use hierarchy::Children;
-pub use memory::{MemoryBlock, MemoryStats, ReservedBlock};
+pub use memory::{MemoryBlock, MemoryStats, OutOfMemory, ReservedBlock};
 pub use par::{Arm, ParOptions, ParTuner, Schedule};
 pub use query::{
     ArchetypeMatch, Query, QueryData, QueryDesc, QueryHandle, QueryId, QueryRepository, ReadOnlyQueryData,

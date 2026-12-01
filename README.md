@@ -298,8 +298,10 @@ let mut world = World::with_memory::<3, 0>(ReservedBlock::new(64 << 20));
 - One deterministic buddy allocator serves all stores, with no fixed share
   each. Freed blocks merge and are reused by any store. Its bookkeeping stays
   on the host heap; only column bytes are written into the block.
-- When the block is full, ae_ecs calls `resize`; if that fails, it panics with
-  the requested, used and block sizes.
+- When the block is full, ae_ecs calls `resize`. If that fails,
+  `try_spawn_bytes`, `try_set_bytes` and `try_remove_by_id` return
+  `OutOfMemory` (the requested, used and block sizes) before changing any
+  row, entity id or location; every other call panics with the same message.
 - The entity index, archetype tables and query caches stay on the Rust heap.
 - `clear` keeps capacity; `compact` (per store or world) gives it back.
 

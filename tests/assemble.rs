@@ -74,6 +74,115 @@ unsafe impl MemoryBlock for Misaligned {
 mod memory {
     use super::*;
 
+    /// A block that grows only up to a limit the test moves.
+    struct Limited {
+        inner: ReservedBlock,
+        limit: Arc<AtomicUsize>,
+    }
+
+    unsafe impl MemoryBlock for Limited {
+        fn base(&self) -> NonNull<u8> {
+            self.inner.base()
+        }
+
+        fn len(&self) -> usize {
+            self.inner.len()
+        }
+
+        fn resize(&mut self, new_len: usize) -> bool {
+            new_len <= self.limit.load(Ordering::Relaxed) && self.inner.resize(new_len)
+        }
+    }
+
+    /// `(world, limit, a, b, c)`: components of 8, 8 and 16 KiB bytes.
+    fn limited_world() -> (World, Arc<AtomicUsize>, ComponentId, ComponentId, ComponentId) {
+        let limit = Arc::new(AtomicUsize::new(usize::MAX));
+        let block = Limited {
+            inner: ReservedBlock::new(4 << 20),
+            limit: limit.clone(),
+        };
+        let mut world = World::with_memory_block_entities(0, 1, Box::new(block), EntityColumns::Heap);
+        let layout = |size| Layout::from_size_align(size, 8).unwrap();
+        let a = world.register_dynamic(ComponentDesc::new("A", layout(8)));
+        let b = world.register_dynamic(ComponentDesc::new("B", layout(8)));
+        let c = world.register_dynamic(ComponentDesc::new("C", layout(16 << 10)));
+        (world, limit, a, b, c)
+    }
+
+    fn read_u64(world: &mut World, entity: Entity, id: ComponentId) -> Option<u64> {
+        let ptr = world.view(0).get_ptr_by_id(entity, id)?;
+        Some(unsafe { ptr.cast::<u64>().read_unaligned() })
+    }
+
+    #[test]
+    fn a_full_block_fails_without_changing_the_world() {
+        let (mut world, limit, a, b, c) = limited_world();
+        let (mut reference, ..) = limited_world();
+        let (x, y) = (7u64.to_le_bytes(), 9u64.to_le_bytes());
+        let pair = world.view(0).spawn_bytes(&[(a, &x), (b, &y)]);
+        assert_eq!(reference.view(0).spawn_bytes(&[(a, &x), (b, &y)]), pair);
+
+        // Freeze the block at its length and fill `A`'s archetype until a
+        // spawn needs the block to grow.
+        limit.store(world.memory_stats().block_len, Ordering::Relaxed);
+        let mut singles = Vec::new();
+        let full = loop {
+            let value = (singles.len() as u64).to_le_bytes();
+            match world.view(0).try_spawn_bytes(&[(a, &value)]) {
+                Ok(entity) => {
+                    assert_eq!(reference.view(0).spawn_bytes(&[(a, &value)]), entity);
+                    singles.push(entity);
+                }
+                Err(error) => break error,
+            }
+            assert!(singles.len() < 1 << 20, "the block never filled");
+        };
+        assert!(full.to_string().contains("ae_ecs memory block exhausted"), "{full}");
+        let count = singles.len() + 1;
+        assert_eq!(world.view(0).entity_count(), count);
+
+        // Removing `B` moves the pair into `A`'s full archetype: it fails and
+        // the pair keeps both values where they were.
+        let at = world.view(0).location(pair);
+        assert_eq!(world.view(0).try_remove_by_id(pair, b), Err(full));
+        assert_eq!(world.view(0).location(pair), at);
+        assert_eq!(read_u64(&mut world, pair, a), Some(7));
+        assert_eq!(read_u64(&mut world, pair, b), Some(9));
+
+        // Adding `C` needs a 64 KiB column: it fails, and the entity has no
+        // `C` and its old value.
+        let single = singles[3];
+        let at = world.view(0).location(single);
+        assert!(world.view(0).try_set_bytes(single, c, &vec![1u8; 16 << 10]).is_err());
+        assert_eq!(world.view(0).location(single), at);
+        assert!(!world.view(0).has_by_id(single, c));
+        assert_eq!(read_u64(&mut world, single, a), Some(3));
+        // Columns that grew before another failed keep that capacity (a
+        // later `compact` gives it back); no row or entity was added.
+        assert_eq!(world.view(0).entity_count(), count);
+
+        // A change that fits still works: overwriting in place.
+        world.view(0).try_set_bytes(single, a, &30u64.to_le_bytes()).unwrap();
+        reference.view(0).set_bytes(single, a, &30u64.to_le_bytes());
+
+        // Once the block may grow, the same calls succeed with the ids and
+        // values of a world that never failed.
+        limit.store(usize::MAX, Ordering::Relaxed);
+        let value = 99u64.to_le_bytes();
+        let next = world.view(0).try_spawn_bytes(&[(a, &value)]).unwrap();
+        assert_eq!(reference.view(0).spawn_bytes(&[(a, &value)]), next);
+        world.view(0).try_remove_by_id(pair, b).unwrap();
+        reference.view(0).remove_by_id(pair, b);
+        for entity in singles.iter().chain([&pair, &next]) {
+            assert_eq!(
+                read_u64(&mut world, *entity, a),
+                read_u64(&mut reference, *entity, a),
+                "{entity:?}"
+            );
+            assert_eq!(world.view(0).location(*entity), reference.view(0).location(*entity));
+        }
+    }
+
     #[test]
     fn entity_columns_can_stay_on_the_heap() {
         for (entities, in_block) in [(EntityColumns::Block, true), (EntityColumns::Heap, false)] {

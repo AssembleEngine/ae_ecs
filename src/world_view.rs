@@ -19,6 +19,7 @@ use crate::component::{Bundle, Component, ComponentId, ComponentRegistry, Compon
 use crate::deferred::Deferred;
 use crate::entity::{Entity, Location};
 use crate::hierarchy::Children;
+use crate::memory::OutOfMemory;
 use crate::query::{
     ArchetypeMatch, Query, QueryData, QueryHandle, QueryId, QueryRepository, ReadOnlyQueryData, describe_matches,
     matches_mut, matches_shared, query_ids, repository_matches_mut, repository_matches_shared,
@@ -259,6 +260,18 @@ impl<'w> WorldView<'w> {
         store.spawn_bytes(registry, components)
     }
 
+    /// [`Self::spawn_bytes`], returning [`OutOfMemory`] instead of panicking
+    /// when the row does not fit in the world's memory block. Then nothing
+    /// changes: no entity id is taken and no row is added.
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::spawn_bytes`], for everything but memory.
+    pub fn try_spawn_bytes(&mut self, components: &[(ComponentId, &[u8])]) -> Result<Entity, OutOfMemory> {
+        let (store, registry) = self.parts();
+        store.try_spawn_bytes(registry, components)
+    }
+
     pub fn despawn(&mut self, entity: Entity) -> bool {
         self.store_mut().despawn(entity)
     }
@@ -376,6 +389,15 @@ impl<'w> WorldView<'w> {
         store.remove_component_by_id(registry, entity, id);
     }
 
+    /// [`Self::remove_by_id`], returning [`OutOfMemory`] instead of panicking
+    /// when the entity's new archetype cannot grow. Then the entity keeps
+    /// the component and its value.
+    pub fn try_remove_by_id(&mut self, entity: Entity, id: ComponentId) -> Result<(), OutOfMemory> {
+        let (store, registry) = self.parts();
+        registry.info(id);
+        store.try_remove_component_by_id(registry, entity, id)
+    }
+
     /// Set component `id` from raw bytes: overwritten in place when present,
     /// otherwise added (a structural change).
     ///
@@ -386,6 +408,18 @@ impl<'w> WorldView<'w> {
     pub fn set_bytes(&mut self, entity: Entity, id: ComponentId, bytes: &[u8]) {
         let (store, registry) = self.parts();
         store.set_bytes(registry, entity, id, bytes);
+    }
+
+    /// [`Self::set_bytes`], returning [`OutOfMemory`] instead of panicking
+    /// when adding the component needs memory the block does not have. Then
+    /// the entity stays as it was.
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::set_bytes`], for everything but memory.
+    pub fn try_set_bytes(&mut self, entity: Entity, id: ComponentId, bytes: &[u8]) -> Result<(), OutOfMemory> {
+        let (store, registry) = self.parts();
+        store.try_set_bytes(registry, entity, id, bytes)
     }
 
     pub fn has<T: Component>(&self, entity: Entity) -> bool {

@@ -13,7 +13,7 @@ use std::cell::UnsafeCell;
 use std::ptr::{self, NonNull};
 use std::sync::Arc;
 
-use crate::memory::ColumnAllocator;
+use crate::memory::{ColumnAllocator, OutOfMemory};
 
 const INITIAL_VECTOR_CAPACITY: usize = 4;
 
@@ -252,7 +252,8 @@ impl Column {
 
     /// Reserve one row and return it uninitialized.
     pub fn push_uninit(&mut self) -> *mut u8 {
-        self.ensure_capacity(self.len + 1);
+        self.try_ensure_capacity(self.len + 1)
+            .unwrap_or_else(|error| panic!("{error}"));
         let ptr = unsafe { self.ptr_unchecked(self.len) };
         self.len += 1;
         ptr
@@ -386,11 +387,13 @@ impl Column {
         }
     }
 
+    /// Grow the capacity to at least `needed` rows and return it. On failure
+    /// the rows are untouched; a paged column keeps the pages it added.
     #[allow(clippy::manual_checked_ops)]
-    pub(crate) fn ensure_capacity(&mut self, needed: usize) -> usize {
+    pub(crate) fn try_ensure_capacity(&mut self, needed: usize) -> Result<usize, OutOfMemory> {
         let size = self.layout.size();
         if size == 0 {
-            return usize::MAX;
+            return Ok(usize::MAX);
         }
 
         if self.page_size == 0 {
@@ -399,14 +402,14 @@ impl Column {
                 _ => (None, 0),
             };
             if needed <= old_cap {
-                return old_cap;
+                return Ok(old_cap);
             }
             let mut new_cap = old_cap.max(INITIAL_VECTOR_CAPACITY);
             while new_cap < needed {
                 new_cap = new_cap.checked_mul(2).expect("column vector capacity overflow");
             }
-            self.move_vector(old_ptr.map(|ptr| (ptr, old_cap)), new_cap);
-            new_cap
+            self.move_vector(old_ptr.map(|ptr| (ptr, old_cap)), new_cap)?;
+            Ok(new_cap)
         } else {
             unsafe {
                 if !matches!(&*self.data.get(), ColumnData::Paged { .. }) {
@@ -422,13 +425,13 @@ impl Column {
                     }
                 };
                 if page_count >= needed_pages {
-                    return page_count * self.page_size;
+                    return Ok(page_count * self.page_size);
                 }
                 let page_bytes = self
                     .page_size
                     .checked_mul(size)
                     .expect("column page allocation overflow");
-                let page = self.alloc_bytes(page_bytes);
+                let page = self.alloc_bytes(page_bytes)?;
                 unsafe {
                     match &mut *self.data.get() {
                         ColumnData::Paged { pages } => pages.push(page),
@@ -440,14 +443,15 @@ impl Column {
     }
 
     /// Move the live rows of a vector column into a new buffer of `new_cap`
-    /// rows, or no buffer for 0, and free the old one.
-    fn move_vector(&mut self, old: Option<(NonNull<u8>, usize)>, new_cap: usize) {
+    /// rows, or no buffer for 0, and free the old one. Nothing changes when
+    /// the new buffer cannot be allocated.
+    fn move_vector(&mut self, old: Option<(NonNull<u8>, usize)>, new_cap: usize) -> Result<(), OutOfMemory> {
         let size = self.layout.size();
         let data = if new_cap == 0 {
             ColumnData::Empty
         } else {
             let bytes = new_cap.checked_mul(size).expect("column vector allocation overflow");
-            let new_ptr = self.alloc_bytes(bytes);
+            let new_ptr = self.alloc_bytes(bytes)?;
             if let Some((old_ptr, _)) = old {
                 if self.len > 0 {
                     unsafe { ptr::copy_nonoverlapping(old_ptr.as_ptr(), new_ptr.as_ptr(), self.len * size) };
@@ -462,6 +466,7 @@ impl Column {
         if let Some((old_ptr, old_cap)) = old {
             unsafe { self.free_bytes(old_ptr, old_cap * size) };
         }
+        Ok(())
     }
 
     /// Shrink the capacity to the length: a vector is moved into a buffer
@@ -477,8 +482,10 @@ impl Column {
                 ColumnData::Vector { ptr, cap } => (*ptr, *cap),
                 _ => return,
             };
+            // When the smaller buffer cannot be had, the column keeps its
+            // larger one: compacting is only an optimisation.
             if cap > self.len {
-                self.move_vector(Some((ptr, cap)), self.len);
+                let _ = self.move_vector(Some((ptr, cap)), self.len);
             }
             return;
         }
@@ -496,9 +503,9 @@ impl Column {
         }
     }
 
-    fn alloc_bytes(&self, size: usize) -> NonNull<u8> {
+    fn alloc_bytes(&self, size: usize) -> Result<NonNull<u8>, OutOfMemory> {
         let layout = Layout::from_size_align(size, self.layout.align()).expect("valid column allocation");
-        self.allocator.alloc(layout)
+        self.allocator.try_alloc(layout)
     }
 
     /// # Safety

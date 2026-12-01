@@ -10,7 +10,7 @@ use crate::column::Column;
 use crate::component::{Bundle, Component, ComponentId, ComponentRegistry, ComponentValue, IdMap, Signature};
 use crate::entity::{Entity, EntityMeta, Location};
 use crate::hierarchy::Hierarchy;
-use crate::memory::ColumnAllocator;
+use crate::memory::{ColumnAllocator, OutOfMemory};
 use crate::query::{QueryMatchCache, QueryRepository};
 
 static NEXT_STORAGE_INSTANCE: AtomicU64 = AtomicU64::new(0);
@@ -208,24 +208,38 @@ impl Archetype {
         (0..self.len).map(|row| self.entity(row)).collect()
     }
 
-    fn reserve_row(&mut self) {
-        self.reserve_rows(1);
+    pub(crate) fn reserve_rows(&mut self, count: usize) {
+        self.try_reserve_rows(count).unwrap_or_else(|error| panic!("{error}"));
     }
 
-    pub(crate) fn reserve_rows(&mut self, count: usize) {
+    /// Make room for `count` more rows. On failure no row changes; columns
+    /// that already grew keep their extra capacity.
+    #[inline]
+    pub(crate) fn try_reserve_rows(&mut self, count: usize) -> Result<(), OutOfMemory> {
         let needed = self.len.checked_add(count).expect("archetype row count overflow");
         if needed > self.capacity {
-            self.grow(needed);
+            self.grow(needed)?;
         }
+        Ok(())
     }
 
     #[cold]
-    fn grow(&mut self, needed: usize) {
-        let mut capacity = self.entities.ensure_capacity(needed);
+    fn grow(&mut self, needed: usize) -> Result<(), OutOfMemory> {
+        let grown = self.grow_columns(needed);
+        // The capacity is that of the shortest column, whether or not every
+        // column made it.
+        self.capacity = self.columns.iter().fold(self.entities.capacity(), |capacity, column| {
+            capacity.min(column.capacity())
+        });
+        grown
+    }
+
+    fn grow_columns(&mut self, needed: usize) -> Result<(), OutOfMemory> {
+        self.entities.try_ensure_capacity(needed)?;
         for column in &mut self.columns {
-            capacity = capacity.min(column.ensure_capacity(needed));
+            column.try_ensure_capacity(needed)?;
         }
-        self.capacity = capacity;
+        Ok(())
     }
 
     fn push_reserved_row(&mut self) -> usize {
@@ -719,8 +733,19 @@ impl Store {
     /// The initializer must write each component of the supplied row exactly once.
     #[inline]
     unsafe fn spawn_at(&mut self, archetype_id: ArchetypeId, initialize: impl FnOnce(&mut Archetype, usize)) -> Entity {
-        self.archetypes[archetype_id.0 as usize].reserve_row();
-        unsafe { self.spawn_reserved_at(archetype_id, initialize) }
+        unsafe { self.try_spawn_at(archetype_id, initialize) }.unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    /// [`Store::spawn_at`], failing before anything changes when the row
+    /// does not fit.
+    #[inline]
+    unsafe fn try_spawn_at(
+        &mut self,
+        archetype_id: ArchetypeId,
+        initialize: impl FnOnce(&mut Archetype, usize),
+    ) -> Result<Entity, OutOfMemory> {
+        self.archetypes[archetype_id.0 as usize].try_reserve_rows(1)?;
+        Ok(unsafe { self.spawn_reserved_at(archetype_id, initialize) })
     }
 
     /// The archetype must have room for another row. The initializer must
@@ -955,7 +980,8 @@ impl Store {
         let target = self.transition_target(location.archetype, component_id, change, registry);
         self.transition(entity, location, target, change, |ptr| unsafe {
             ptr::write(ptr.cast::<T>(), value);
-        });
+        })
+        .unwrap_or_else(|error| panic!("{error}"));
     }
 
     pub(crate) fn remove_component<T: Component>(&mut self, registry: &ComponentRegistry, entity: Entity) {
@@ -970,7 +996,8 @@ impl Store {
         };
         let change = ColumnChange::Remove(position);
         let target = self.transition_target(location.archetype, T::ID, change, registry);
-        self.transition(entity, location, target, change, |_| {});
+        self.transition(entity, location, target, change, |_| {})
+            .unwrap_or_else(|error| panic!("{error}"));
     }
 
     pub(crate) fn remove_component_by_id(
@@ -979,16 +1006,29 @@ impl Store {
         entity: Entity,
         component_id: ComponentId,
     ) {
+        self.try_remove_component_by_id(registry, entity, component_id)
+            .unwrap_or_else(|error| panic!("{error}"));
+    }
+
+    /// Remove component `component_id` from `entity`; nothing when either is
+    /// missing. Moving the row can need memory: when that fails, nothing
+    /// changes.
+    pub(crate) fn try_remove_component_by_id(
+        &mut self,
+        registry: &ComponentRegistry,
+        entity: Entity,
+        component_id: ComponentId,
+    ) -> Result<(), OutOfMemory> {
         let Some(location) = self.location(entity) else {
-            return;
+            return Ok(());
         };
         let archetype = &self.archetypes[location.archetype.0 as usize];
         let Some(position) = archetype.position_of_id(component_id) else {
-            return;
+            return Ok(());
         };
         let change = ColumnChange::Remove(position);
         let target = self.transition_target(location.archetype, component_id, change, registry);
-        self.transition(entity, location, target, change, |_| {});
+        self.transition(entity, location, target, change, |_| {})
     }
 
     pub fn has<T: Component>(&self, entity: Entity) -> bool {
@@ -1031,14 +1071,26 @@ impl Store {
         Some(unsafe { archetype.column_at(position).ptr(location.row) as *const u8 })
     }
 
+    pub(crate) fn set_bytes(&mut self, registry: &ComponentRegistry, entity: Entity, id: ComponentId, bytes: &[u8]) {
+        self.try_set_bytes(registry, entity, id, bytes)
+            .unwrap_or_else(|error| panic!("{error}"));
+    }
+
     /// Set component `id` on `entity` from raw bytes: overwritten in place
-    /// when present, otherwise added (a structural change).
+    /// when present, otherwise added (a structural change). When adding
+    /// needs memory the block does not have, nothing changes.
     ///
     /// # Panics
     ///
     /// Panics if the entity is dead, the component is unknown or has a
     /// destructor, or `bytes` is not exactly the component's size.
-    pub(crate) fn set_bytes(&mut self, registry: &ComponentRegistry, entity: Entity, id: ComponentId, bytes: &[u8]) {
+    pub(crate) fn try_set_bytes(
+        &mut self,
+        registry: &ComponentRegistry,
+        entity: Entity,
+        id: ComponentId,
+        bytes: &[u8],
+    ) -> Result<(), OutOfMemory> {
         check_plain_bytes(registry, id, bytes);
         let Some(location) = self.location(entity) else {
             panic!("cannot set a component on a dead entity {entity:?}");
@@ -1048,7 +1100,7 @@ impl Store {
             Ok(position) => {
                 // SAFETY: plain data, size checked; the row is live.
                 unsafe { copy_bytes(archetype.column_at(position).ptr(location.row), bytes) };
-                return;
+                return Ok(());
             }
             Err(position) => position,
         };
@@ -1056,18 +1108,28 @@ impl Store {
         let target = self.transition_target(location.archetype, id, change, registry);
         self.transition(entity, location, target, change, |ptr| unsafe {
             copy_bytes(ptr, bytes);
-        });
+        })
+    }
+
+    pub(crate) fn spawn_bytes(&mut self, registry: &ComponentRegistry, components: &[(ComponentId, &[u8])]) -> Entity {
+        self.try_spawn_bytes(registry, components)
+            .unwrap_or_else(|error| panic!("{error}"))
     }
 
     /// Spawn an entity holding exactly `components`, each written from raw
-    /// bytes straight into its row.
+    /// bytes straight into its row. When the row does not fit in the memory
+    /// block, nothing changes (no entity id is taken).
     ///
     /// # Panics
     ///
     /// Panics if a component is unknown, has a destructor or is listed twice,
     /// if a value is not exactly its component's size, or if the store holds
     /// streamed ids.
-    pub(crate) fn spawn_bytes(&mut self, registry: &ComponentRegistry, components: &[(ComponentId, &[u8])]) -> Entity {
+    pub(crate) fn try_spawn_bytes(
+        &mut self,
+        registry: &ComponentRegistry,
+        components: &[(ComponentId, &[u8])],
+    ) -> Result<Entity, OutOfMemory> {
         for (id, bytes) in components {
             check_plain_bytes(registry, *id, bytes);
         }
@@ -1076,7 +1138,7 @@ impl Store {
         // SAFETY: the signature is exactly `components`, so each column of the
         // row is written once; validation above means nothing here panics.
         unsafe {
-            self.spawn_at(archetype_id, |archetype, row| {
+            self.try_spawn_at(archetype_id, |archetype, row| {
                 for (id, bytes) in components {
                     let position = archetype.position_of_id(*id).expect("component in signature");
                     copy_bytes(archetype.column_at(position).ptr(row), bytes);
@@ -1085,6 +1147,9 @@ impl Store {
         }
     }
 
+    /// Move `entity` from its archetype to `target_id`. When the target has
+    /// no room and cannot grow, nothing changes and `init_added` is not
+    /// called.
     fn transition(
         &mut self,
         entity: Entity,
@@ -1092,7 +1157,7 @@ impl Store {
         target_id: ArchetypeId,
         change: ColumnChange,
         init_added: impl FnOnce(*mut u8),
-    ) {
+    ) -> Result<(), OutOfMemory> {
         let source_id = location.archetype;
         let source_row = location.row;
         let base = self.archetypes.as_mut_ptr();
@@ -1101,7 +1166,7 @@ impl Store {
         let source = unsafe { &mut *base.add(source_id.0 as usize) };
         let target = unsafe { &mut *base.add(target_id.0 as usize) };
 
-        target.reserve_row();
+        target.try_reserve_rows(1)?;
         let target_row = target.push_reserved_row();
         target.write_entity(target_row, entity);
 
@@ -1147,6 +1212,7 @@ impl Store {
         if let Some(position) = removed {
             unsafe { source.column_at(position).drop_detached_row(removed_row) };
         }
+        Ok(())
     }
 
     pub fn despawn_archetype(&mut self, archetype_id: ArchetypeId) -> usize {
