@@ -11,6 +11,7 @@ use std::ptr::NonNull;
 use crate::column::Column;
 use crate::component::{ComponentId, ComponentRegistry};
 use crate::entity::{Entity, EntityMeta, Location};
+use crate::memory::OutOfMemory;
 use crate::store::{Archetype, ArchetypeId, Store};
 
 /// A run of raw bytes inside a column.
@@ -162,12 +163,24 @@ impl Store {
         archetype_id: ArchetypeId,
         rows: usize,
     ) -> Vec<Segment> {
+        self.try_reserve_segments(registry, archetype_id, rows)
+            .unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    /// [`reserve_segments`](Self::reserve_segments), or [`OutOfMemory`] when
+    /// a column cannot grow (no row changes then).
+    pub(crate) fn try_reserve_segments(
+        &mut self,
+        registry: &ComponentRegistry,
+        archetype_id: ArchetypeId,
+        rows: usize,
+    ) -> Result<Vec<Segment>, OutOfMemory> {
         let archetype = &mut self.archetypes[archetype_id.0 as usize];
         let positions = plain_columns(archetype, registry, archetype.component_ids());
-        archetype.reserve_rows(rows);
+        archetype.try_reserve_rows(rows)?;
         let start = archetype.len();
         // SAFETY: capacity was just reserved for the rows.
-        unsafe { build_segments(archetype, &positions, start, start + rows) }
+        Ok(unsafe { build_segments(archetype, &positions, start, start + rows) })
     }
 
     /// Publish `rows` rows past the end of `archetype` whose bytes were
@@ -179,12 +192,16 @@ impl Store {
     /// in this batch), or the store allocates its own ids. Nothing becomes
     /// visible then.
     pub(crate) fn commit_reserved(&mut self, archetype_id: ArchetypeId, rows: usize) {
-        assert!(
-            self.id_source() != crate::store::IdSource::Fresh,
-            "store {} allocates its own entity ids and cannot take streamed ids until it is \
-             cleared",
-            self.id.0
-        );
+        self.try_commit_reserved(archetype_id, rows)
+            .unwrap_or_else(|error| panic!("{error}"));
+    }
+
+    /// [`commit_reserved`](Self::commit_reserved), returning what would
+    /// panic as an error. Nothing becomes visible then.
+    pub(crate) fn try_commit_reserved(&mut self, archetype_id: ArchetypeId, rows: usize) -> Result<(), CommitError> {
+        if self.id_source() == crate::store::IdSource::Fresh {
+            return Err(CommitError::OwnIds { store: self.id.0 });
+        }
         let archetype = &self.archetypes[archetype_id.0 as usize];
         let start = archetype.len();
         debug_assert!(start + rows <= archetype.capacity());
@@ -208,7 +225,7 @@ impl Store {
                     meta.alive = false;
                     meta.location = None;
                 }
-                panic!("streamed entity {entity:?} at row {row} is {problem}");
+                return Err(CommitError::Entity { entity, row, problem });
             }
             if metas.len() <= index {
                 metas.resize(index + 1, EntityMeta::dead(0));
@@ -225,8 +242,38 @@ impl Store {
         }
         self.archetypes[archetype_id.0 as usize].push_written_rows(rows);
         self.commit_external(rows, max_generation);
+        Ok(())
     }
 }
+
+/// Why streamed rows could not be committed ([`Reservation::try_commit`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommitError {
+    /// An entity id is null, or already alive in the store (including twice
+    /// in the reservation).
+    Entity {
+        entity: Entity,
+        row: usize,
+        problem: &'static str,
+    },
+    /// The store allocates its own ids and takes no streamed ones until it
+    /// is cleared.
+    OwnIds { store: usize },
+}
+
+impl std::fmt::Display for CommitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Entity { entity, row, problem } => write!(f, "streamed entity {entity:?} at row {row} is {problem}"),
+            Self::OwnIds { store } => write!(
+                f,
+                "store {store} allocates its own entity ids and cannot take streamed ids until it is cleared"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for CommitError {}
 
 /// Rows reserved in one archetype of a writable store, waiting to be written
 /// and committed.
@@ -271,5 +318,16 @@ impl Reservation<'_> {
     /// ids. Nothing becomes visible then.
     pub unsafe fn commit(self) {
         self.store.commit_reserved(self.archetype, self.rows);
+    }
+
+    /// [`commit`](Self::commit), with a bad entity id or a store that
+    /// allocates its own ids as an error instead of a panic. Nothing becomes
+    /// visible then, and the rows are discarded.
+    ///
+    /// # Safety
+    ///
+    /// As [`commit`](Self::commit).
+    pub unsafe fn try_commit(self) -> Result<(), CommitError> {
+        self.store.try_commit_reserved(self.archetype, self.rows)
     }
 }

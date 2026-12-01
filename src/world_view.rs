@@ -611,6 +611,20 @@ impl<'w> WorldView<'w> {
         self.store_mut().archetypes[archetype.0 as usize].reserve_rows(additional);
     }
 
+    /// [`reserve`](Self::reserve), or [`OutOfMemory`] when a column cannot
+    /// grow; no row changes then. Still panics on a component with a
+    /// destructor.
+    pub fn try_reserve(&mut self, archetype: ArchetypeId, rows: usize) -> Result<Reservation<'_>, OutOfMemory> {
+        let (store, registry) = self.parts();
+        let segments = store.try_reserve_segments(registry, archetype, rows)?;
+        Ok(Reservation {
+            store,
+            archetype,
+            rows,
+            segments,
+        })
+    }
+
     /// Add `rows` uncommitted rows to `archetype` and return their
     /// destination segments, in this store's column memory.
     ///

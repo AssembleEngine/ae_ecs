@@ -7,7 +7,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ae_ecs::{
-    Component, ComponentDesc, ComponentId, Entity, EntityColumns, PagePool, QueryDesc, RawSpan, Segment, World, name_id,
+    CommitError, Component, ComponentDesc, ComponentId, Entity, EntityColumns, PagePool, QueryDesc, RawSpan, Segment,
+    World, name_id,
 };
 
 const RENDER: u32 = 1 << 0;
@@ -785,6 +786,40 @@ mod streaming {
         drop(view.reserve(archetype, 10));
         assert_eq!(view.archetype(archetype).len(), 0);
         assert!(view.archetype(archetype).capacity() >= 10);
+    }
+
+    #[test]
+    fn fallible_reserve_and_commit_report_instead_of_panicking() {
+        // Two pages: the entity column is on the heap, so one fits.
+        let mut render = World::with_page_source(1, 1024, Box::new(PagePool::reserved(2 << 12)), EntityColumns::Heap);
+        register(&mut render);
+        let mut view = render.view(0);
+        let archetype = view.find_or_create_archetype(&[Health::ID]);
+        assert!(view.try_reserve(archetype, 1 << 20).is_err(), "past the pool");
+        assert_eq!(view.archetype(archetype).len(), 0);
+
+        let reservation = view.try_reserve(archetype, 2).unwrap();
+        for segment in reservation.segments() {
+            // Null entity ids and zero health.
+            unsafe { std::ptr::write_bytes(segment.entities.as_ptr(), 0, segment.entities.len()) };
+            for column in &segment.columns {
+                unsafe { std::ptr::write_bytes(column.span.as_ptr(), 0, column.span.len()) };
+            }
+        }
+        let error = unsafe { reservation.try_commit() }.unwrap_err();
+        assert!(
+            matches!(
+                error,
+                CommitError::Entity {
+                    row: 0,
+                    problem: "null",
+                    ..
+                }
+            ),
+            "{error}"
+        );
+        assert_eq!(view.archetype(archetype).len(), 0, "nothing became visible");
+        assert_eq!(view.entity_count(), 0);
     }
 
     #[test]

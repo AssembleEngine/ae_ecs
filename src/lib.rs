@@ -51,7 +51,7 @@ pub use query::{
     ArchetypeMatch, Query, QueryData, QueryDesc, QueryHandle, QueryId, QueryRepository, ReadOnlyQueryData,
 };
 pub use store::{Archetype, ArchetypeId, Store, StoreId};
-pub use stream::{ColumnSpan, RawSpan, Reservation, Segment};
+pub use stream::{ColumnSpan, CommitError, RawSpan, Reservation, Segment};
 pub use world::{EntityColumns, World};
 pub use world_view::{ReadGuard, ReadView, WorldView, WriteGuard};
 
