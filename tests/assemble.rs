@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ae_ecs::{
-    Component, ComponentDesc, ComponentId, Entity, MemoryBlock, QueryDesc, RawSpan, ReservedBlock, Segment, World,
-    name_id,
+    Component, ComponentDesc, ComponentId, Entity, EntityColumns, MemoryBlock, QueryDesc, RawSpan, ReservedBlock,
+    Segment, World, name_id,
 };
 
 const RENDER: u32 = 1 << 0;
@@ -73,6 +73,28 @@ unsafe impl MemoryBlock for Misaligned {
 
 mod memory {
     use super::*;
+
+    #[test]
+    fn entity_columns_can_stay_on_the_heap() {
+        for (entities, in_block) in [(EntityColumns::Block, true), (EntityColumns::Heap, false)] {
+            let mut world = World::with_memory_block_entities(0, 1, Box::new(ReservedBlock::new(1 << 20)), entities);
+            register(&mut world);
+            let spawned = world.view(0).spawn_many(100, |i| (Position { x: i as f32, y: 0.0 },));
+            let range = block_range(&world);
+            let view = world.view(0);
+            let archetype = view.location(spawned[0]).unwrap().archetype;
+            let segment = &view.segments(archetype, &[Position::ID])[0];
+            let column = segment.column(Position::ID).unwrap().as_ptr() as usize;
+            assert!(range.contains(&column), "component columns are in the block");
+            assert_eq!(
+                range.contains(&(segment.entities.as_ptr() as usize)),
+                in_block,
+                "{entities:?}"
+            );
+            let ids = unsafe { std::slice::from_raw_parts(segment.entities.as_ptr().cast::<Entity>(), 100) };
+            assert_eq!(ids, &spawned[..]);
+        }
+    }
 
     #[test]
     fn stores_share_one_block_and_reuse_freed_memory() {

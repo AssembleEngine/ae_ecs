@@ -46,7 +46,21 @@ pub struct World {
     components: ComponentRegistry,
     queries: QueryRegistry,
     allocator: Arc<ColumnAllocator>,
+    // The same allocator as `allocator`, or the heap with
+    // `EntityColumns::Heap`.
+    entity_allocator: Arc<ColumnAllocator>,
     entity_page_size: usize,
+}
+
+/// Where a world with a [`MemoryBlock`] keeps its entity columns.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EntityColumns {
+    /// In the block, with the component columns.
+    #[default]
+    Block,
+    /// On the host heap: only component columns go in the block, so whoever
+    /// else can write the block (a WASM guest) cannot change entity ids.
+    Heap,
 }
 
 // SAFETY: shared access to a store only goes through `read` and `write`,
@@ -106,12 +120,38 @@ impl World {
         Self::build(entity_page_size, store_count, ColumnAllocator::block(memory))
     }
 
+    /// As [`World::with_memory_block`], with the entity columns where
+    /// `entities` says.
+    pub fn with_memory_block_entities(
+        entity_page_size: usize,
+        store_count: usize,
+        memory: Box<dyn MemoryBlock>,
+        entities: EntityColumns,
+    ) -> Self {
+        let allocator = Arc::new(ColumnAllocator::block(memory));
+        let entity_allocator = match entities {
+            EntityColumns::Block => allocator.clone(),
+            EntityColumns::Heap => Arc::new(ColumnAllocator::heap()),
+        };
+        Self::build_with(entity_page_size, store_count, allocator, entity_allocator)
+    }
+
     /// Create a world with `store_count` heap-backed stores.
     pub fn with_entity_page_size(entity_page_size: usize, store_count: usize) -> Self {
         Self::build(entity_page_size, store_count, ColumnAllocator::heap())
     }
 
     fn build(entity_page_size: usize, store_count: usize, allocator: ColumnAllocator) -> Self {
+        let allocator = Arc::new(allocator);
+        Self::build_with(entity_page_size, store_count, allocator.clone(), allocator)
+    }
+
+    fn build_with(
+        entity_page_size: usize,
+        store_count: usize,
+        allocator: Arc<ColumnAllocator>,
+        entity_allocator: Arc<ColumnAllocator>,
+    ) -> Self {
         assert!(store_count > 0, "a world needs at least one store");
         assert!(
             entity_page_size == 0 || entity_page_size.is_power_of_two(),
@@ -121,7 +161,8 @@ impl World {
             stores: Vec::with_capacity(store_count),
             components: ComponentRegistry::new(),
             queries: QueryRegistry::default(),
-            allocator: Arc::new(allocator),
+            allocator,
+            entity_allocator,
             entity_page_size,
         };
         for _ in 0..store_count {
@@ -134,7 +175,12 @@ impl World {
     pub fn add_store(&mut self) -> StoreId {
         let id = StoreId(self.stores.len());
         self.stores.push(StoreCell {
-            store: UnsafeCell::new(Store::new(id, self.entity_page_size, self.allocator.clone())),
+            store: UnsafeCell::new(Store::new(
+                id,
+                self.entity_page_size,
+                self.allocator.clone(),
+                self.entity_allocator.clone(),
+            )),
             flag: StoreFlag::default(),
         });
         id

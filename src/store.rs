@@ -57,6 +57,7 @@ impl Archetype {
         signature: Signature,
         registry: &ComponentRegistry,
         allocator: &Arc<ColumnAllocator>,
+        entity_allocator: &Arc<ColumnAllocator>,
         entity_page_size: usize,
     ) -> Self {
         let mut component_ids = Vec::with_capacity(signature.len());
@@ -68,7 +69,12 @@ impl Archetype {
             type_ids.push(info.type_id);
             columns.push(Column::new(allocator, info.layout, info.page_size, info.drop_fn));
         }
-        let entities = Column::new(allocator, std::alloc::Layout::new::<Entity>(), entity_page_size, None);
+        let entities = Column::new(
+            entity_allocator,
+            std::alloc::Layout::new::<Entity>(),
+            entity_page_size,
+            None,
+        );
         Self {
             id,
             signature,
@@ -467,8 +473,9 @@ pub(crate) enum IdSource {
 /// One store: entity index + archetypes + query caches.
 ///
 /// Multiple `Store` values can live in a `World`. The entity and component
-/// columns of every store come from the world's shared column allocator; the
-/// entity index and archetype metadata live on the heap. Each store is
+/// columns of every store come from the world's shared column allocator (the
+/// entity columns from the heap instead with [`EntityColumns::Heap`](crate::EntityColumns));
+/// the entity index and archetype metadata live on the heap. Each store is
 /// reached through a [`WorldView`](crate::WorldView) or
 /// [`ReadView`](crate::ReadView) that carries its store index.
 pub struct Store {
@@ -486,12 +493,18 @@ pub struct Store {
     pub(crate) query_matches: QueryMatchCache,
     pub(crate) hierarchy: Hierarchy,
     entity_page_size: usize,
-    // Declared last: columns free into it when the archetypes drop.
+    // Declared last: columns free into them when the archetypes drop.
     allocator: Arc<ColumnAllocator>,
+    entity_allocator: Arc<ColumnAllocator>,
 }
 
 impl Store {
-    pub(crate) fn new(id: StoreId, entity_page_size: usize, allocator: Arc<ColumnAllocator>) -> Self {
+    pub(crate) fn new(
+        id: StoreId,
+        entity_page_size: usize,
+        allocator: Arc<ColumnAllocator>,
+        entity_allocator: Arc<ColumnAllocator>,
+    ) -> Self {
         assert!(
             entity_page_size == 0 || entity_page_size.is_power_of_two(),
             "entity store page size must be 0 or a power of two"
@@ -517,6 +530,7 @@ impl Store {
             hierarchy: Hierarchy::new(),
             entity_page_size,
             allocator,
+            entity_allocator,
         }
     }
 
@@ -570,7 +584,14 @@ impl Store {
             return *id;
         }
         let id = ArchetypeId(self.archetypes.len() as u32);
-        let archetype = Archetype::new(id, signature.clone(), registry, &self.allocator, self.entity_page_size);
+        let archetype = Archetype::new(
+            id,
+            signature.clone(),
+            registry,
+            &self.allocator,
+            &self.entity_allocator,
+            self.entity_page_size,
+        );
         self.archetypes.push(archetype);
         self.signature_map.insert(signature, id);
         // A new archetype can match any cached query shape, so every cached

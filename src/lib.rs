@@ -50,7 +50,7 @@ pub use query::{
 };
 pub use store::{Archetype, ArchetypeId, Store, StoreId};
 pub use stream::{ColumnSpan, RawSpan, Reservation, Segment};
-pub use world::World;
+pub use world::{EntityColumns, World};
 pub use world_view::{ReadGuard, ReadView, WorldView, WriteGuard};
 
 pub use ae_ecs_macros::{component, entity_storage};
