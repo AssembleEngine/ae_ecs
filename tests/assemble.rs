@@ -1,14 +1,13 @@
-//! Tests for the AssembleEngine design: shared memory block, stable component
-//! ids, checked views across threads, world-level queries, and streaming.
+//! Tests for the AssembleEngine design: shared column memory from a page
+//! source, stable component ids, checked views across threads, world-level
+//! queries, and streaming.
 
 use std::alloc::Layout;
-use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ae_ecs::{
-    Component, ComponentDesc, ComponentId, Entity, EntityColumns, MemoryBlock, QueryDesc, RawSpan, ReservedBlock,
-    Segment, World, name_id,
+    Component, ComponentDesc, ComponentId, Entity, EntityColumns, PagePool, QueryDesc, RawSpan, Segment, World, name_id,
 };
 
 const RENDER: u32 = 1 << 0;
@@ -21,7 +20,7 @@ struct Position {
     y: f32,
 }
 
-#[ae_ecs::component(page_size = 64, views = RENDER | NET)]
+#[ae_ecs::component(views = RENDER | NET)]
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
 struct Velocity {
     x: f32,
@@ -43,70 +42,25 @@ fn register(world: &mut World) {
     world.register::<HitPoints>();
 }
 
-fn block_range(world: &World) -> std::ops::Range<usize> {
-    world
-        .inspect_memory_block(|block| {
-            let base = block.base().as_ptr() as usize;
-            base..base + block.len()
-        })
-        .unwrap()
-}
-
-/// A block whose base is deliberately misaligned.
-struct Misaligned {
-    inner: ReservedBlock,
-}
-
-unsafe impl MemoryBlock for Misaligned {
-    fn base(&self) -> NonNull<u8> {
-        unsafe { self.inner.base().add(3) }
-    }
-
-    fn len(&self) -> usize {
-        self.inner.len().saturating_sub(3)
-    }
-
-    fn resize(&mut self, new_len: usize) -> bool {
-        self.inner.resize(new_len + 3)
-    }
+/// A pool the test keeps a handle on, and a world over it.
+fn pooled<const N: usize, const P: usize>(capacity: usize) -> (World, Arc<PagePool>) {
+    let pool = Arc::new(PagePool::reserved(capacity));
+    (World::with_memory::<N, P>(pool.clone()), pool)
 }
 
 mod memory {
     use super::*;
 
-    /// A block that grows only up to a limit the test moves.
-    struct Limited {
-        inner: ReservedBlock,
-        limit: Arc<AtomicUsize>,
-    }
-
-    unsafe impl MemoryBlock for Limited {
-        fn base(&self) -> NonNull<u8> {
-            self.inner.base()
-        }
-
-        fn len(&self) -> usize {
-            self.inner.len()
-        }
-
-        fn resize(&mut self, new_len: usize) -> bool {
-            new_len <= self.limit.load(Ordering::Relaxed) && self.inner.resize(new_len)
-        }
-    }
-
-    /// `(world, limit, a, b, c)`: components of 8, 8 and 16 KiB bytes.
-    fn limited_world() -> (World, Arc<AtomicUsize>, ComponentId, ComponentId, ComponentId) {
-        let limit = Arc::new(AtomicUsize::new(usize::MAX));
-        let block = Limited {
-            inner: ReservedBlock::new(4 << 20),
-            limit: limit.clone(),
-        };
-        let mut world = World::with_memory_block_entities(0, 1, Box::new(block), EntityColumns::Heap);
+    /// `(world, pool, a, b, c)`: components of 8, 8 and 16 KiB bytes, the
+    /// entity columns on the heap.
+    fn limited_world() -> (World, Arc<PagePool>, ComponentId, ComponentId, ComponentId) {
+        let pool = Arc::new(PagePool::reserved(4 << 20));
+        let mut world = World::with_page_source(4, 1, Box::new(pool.clone()), EntityColumns::Heap);
         let layout = |size| Layout::from_size_align(size, 8).unwrap();
         let a = world.register_dynamic(ComponentDesc::new("A", layout(8)));
         let b = world.register_dynamic(ComponentDesc::new("B", layout(8)));
         let c = world.register_dynamic(ComponentDesc::new("C", layout(16 << 10)));
-        (world, limit, a, b, c)
+        (world, pool, a, b, c)
     }
 
     fn read_u64(world: &mut World, entity: Entity, id: ComponentId) -> Option<u64> {
@@ -115,16 +69,16 @@ mod memory {
     }
 
     #[test]
-    fn a_full_block_fails_without_changing_the_world() {
-        let (mut world, limit, a, b, c) = limited_world();
+    fn a_full_pool_fails_without_changing_the_world() {
+        let (mut world, pool, a, b, c) = limited_world();
         let (mut reference, ..) = limited_world();
         let (x, y) = (7u64.to_le_bytes(), 9u64.to_le_bytes());
         let pair = world.view(0).spawn_bytes(&[(a, &x), (b, &y)]);
         assert_eq!(reference.view(0).spawn_bytes(&[(a, &x), (b, &y)]), pair);
 
-        // Freeze the block at its length and fill `A`'s archetype until a
-        // spawn needs the block to grow.
-        limit.store(world.memory_stats().block_len, Ordering::Relaxed);
+        // Freeze the pool at its top and fill `A`'s archetype until a spawn
+        // needs another page.
+        pool.set_limit(pool.stats().top);
         let mut singles = Vec::new();
         let full = loop {
             let value = (singles.len() as u64).to_le_bytes();
@@ -135,9 +89,9 @@ mod memory {
                 }
                 Err(error) => break error,
             }
-            assert!(singles.len() < 1 << 20, "the block never filled");
+            assert!(singles.len() < 1 << 20, "the pool never filled");
         };
-        assert!(full.to_string().contains("ae_ecs memory block exhausted"), "{full}");
+        assert!(full.to_string().contains("ae_ecs column memory exhausted"), "{full}");
         let count = singles.len() + 1;
         assert_eq!(world.view(0).entity_count(), count);
 
@@ -149,25 +103,25 @@ mod memory {
         assert_eq!(read_u64(&mut world, pair, a), Some(7));
         assert_eq!(read_u64(&mut world, pair, b), Some(9));
 
-        // Adding `C` needs a 64 KiB column: it fails, and the entity has no
-        // `C` and its old value.
+        // Adding `C` needs a 64 KiB column page: it fails, and the entity has
+        // no `C` and its old value.
         let single = singles[3];
         let at = world.view(0).location(single);
         assert!(world.view(0).try_set_bytes(single, c, &vec![1u8; 16 << 10]).is_err());
         assert_eq!(world.view(0).location(single), at);
         assert!(!world.view(0).has_by_id(single, c));
         assert_eq!(read_u64(&mut world, single, a), Some(3));
-        // Columns that grew before another failed keep that capacity (a
-        // later `compact` gives it back); no row or entity was added.
+        // Columns that grew before another failed keep their pages (a later
+        // `compact` gives them back); no row or entity was added.
         assert_eq!(world.view(0).entity_count(), count);
 
         // A change that fits still works: overwriting in place.
         world.view(0).try_set_bytes(single, a, &30u64.to_le_bytes()).unwrap();
         reference.view(0).set_bytes(single, a, &30u64.to_le_bytes());
 
-        // Once the block may grow, the same calls succeed with the ids and
+        // Once the pool has room, the same calls succeed with the ids and
         // values of a world that never failed.
-        limit.store(usize::MAX, Ordering::Relaxed);
+        pool.set_limit(usize::MAX);
         let value = 99u64.to_le_bytes();
         let next = world.view(0).try_spawn_bytes(&[(a, &value)]).unwrap();
         assert_eq!(reference.view(0).spawn_bytes(&[(a, &value)]), next);
@@ -185,49 +139,55 @@ mod memory {
 
     #[test]
     fn entity_columns_can_stay_on_the_heap() {
-        for (entities, in_block) in [(EntityColumns::Block, true), (EntityColumns::Heap, false)] {
-            let mut world = World::with_memory_block_entities(0, 1, Box::new(ReservedBlock::new(1 << 20)), entities);
+        for (entities, in_pool) in [(EntityColumns::Pages, true), (EntityColumns::Heap, false)] {
+            let pool = Arc::new(PagePool::reserved(1 << 20));
+            let mut world = World::with_page_source(4, 1, Box::new(pool.clone()), entities);
             register(&mut world);
             let spawned = world.view(0).spawn_many(100, |i| (Position { x: i as f32, y: 0.0 },));
-            let range = block_range(&world);
             let view = world.view(0);
             let archetype = view.location(spawned[0]).unwrap().archetype;
             let segment = &view.segments(archetype, &[Position::ID])[0];
-            let column = segment.column(Position::ID).unwrap().as_ptr() as usize;
-            assert!(range.contains(&column), "component columns are in the block");
-            assert_eq!(
-                range.contains(&(segment.entities.as_ptr() as usize)),
-                in_block,
-                "{entities:?}"
-            );
-            let ids = unsafe { std::slice::from_raw_parts(segment.entities.as_ptr().cast::<Entity>(), 100) };
-            assert_eq!(ids, &spawned[..]);
+            let column = segment.column(Position::ID).unwrap().as_ptr();
+            assert!(pool.contains(column), "component columns are in the pool");
+            assert_eq!(pool.contains(segment.entities.as_ptr()), in_pool, "{entities:?}");
+            // Pages of four rows: the ids come one segment per page.
+            let ids: Vec<Entity> = view
+                .segments(archetype, &[Position::ID])
+                .iter()
+                .flat_map(|s| unsafe { std::slice::from_raw_parts(s.entities.as_ptr().cast::<Entity>(), s.rows) })
+                .copied()
+                .collect();
+            assert_eq!(ids, spawned);
         }
     }
 
     #[test]
-    fn stores_share_one_block_and_reuse_freed_memory() {
-        let mut world = World::with_memory::<3, 0>(ReservedBlock::new(4 << 20));
+    fn stores_share_one_pool_and_reuse_freed_pages() {
+        let (mut world, pool) = pooled::<3, 1024>(4 << 20);
         register(&mut world);
-        assert!(world.uses_memory_block());
-        assert_eq!(world.memory_stats().block_len, 0);
+        assert!(world.uses_page_source());
+        assert_eq!(pool.stats().top, 0);
 
         let first = world.view(0).spawn_many(1000, |i| (Position { x: i as f32, y: 0.0 },));
-        let range = block_range(&world);
-        assert!(!range.is_empty(), "the block grew through resize");
-        let address = world.view(0).get::<Position>(first[0]).unwrap() as *const _ as usize;
-        assert!(range.contains(&address));
+        let address = world.view(0).get::<Position>(first[0]).unwrap() as *const Position;
+        assert!(pool.contains(address.cast()));
         let used = world.memory_stats().used;
         assert!(used > 0);
+        assert_eq!(pool.stats().used, world.memory_stats().held);
 
-        // Store 0 gives its memory back; store 1 then reuses the same bytes.
+        // Store 0 gives its pages back; store 1 then reuses the same pages.
         world.view(0).clear();
         world.view(0).compact();
         assert_eq!(world.memory_stats().used, 0);
+        assert_eq!(pool.stats().used, 0, "every page went back to the pool");
         let second = world.view(1).spawn_many(1000, |i| (Position { x: 0.0, y: i as f32 },));
-        let reused = world.view(1).get::<Position>(second[0]).unwrap() as *const _ as usize;
+        let reused = world.view(1).get::<Position>(second[0]).unwrap() as *const Position;
         assert_eq!(reused, address);
         assert_eq!(world.memory_stats().used, used);
+
+        // A dropped world gives back everything it held.
+        drop(world);
+        assert_eq!(pool.stats().used, 0);
     }
 
     #[test]
@@ -241,7 +201,7 @@ mod memory {
         }
 
         let drops = Arc::new(AtomicUsize::new(0));
-        let mut world = World::with_memory::<1, 512>(ReservedBlock::new(1 << 20));
+        let (mut world, pool) = pooled::<1, 512>(1 << 20);
         world.register::<Tracked>();
         world.register::<Velocity>();
         let mut view = world.view(0);
@@ -258,16 +218,15 @@ mod memory {
 
         world.clear_all();
         world.compact();
-        let stats = world.memory_stats();
-        assert_eq!(stats.used, 0);
-        assert!(stats.high_water < 4096, "freed blocks return to the tail");
+        assert_eq!(world.memory_stats(), ae_ecs::MemoryStats::default());
+        assert_eq!(pool.stats().top, 0, "freed pages return to the pool");
         drop(world);
         assert_eq!(drops.load(Ordering::SeqCst), 2000);
     }
 
     #[test]
-    fn compact_shrinks_columns_to_their_length() {
-        let mut world = World::with_memory::<1, 0>(ReservedBlock::new(1 << 20));
+    fn compact_frees_pages_past_the_last_row() {
+        let (mut world, _pool) = pooled::<1, 4>(1 << 20);
         register(&mut world);
         let mut view = world.view(0);
         let entities = view.spawn_many(1000, |_| (Position::default(),));
@@ -284,14 +243,13 @@ mod memory {
     }
 
     #[test]
-    fn misaligned_block_still_aligns_columns() {
+    fn columns_are_aligned_in_pages_and_in_blocks() {
         #[ae_ecs::component]
         #[repr(align(64))]
         struct Wide(u8);
 
-        let mut world = World::with_memory::<1, 0>(Misaligned {
-            inner: ReservedBlock::new(1 << 20),
-        });
+        // Four 64-byte rows per page: blocks inside a pool page.
+        let (mut world, _pool) = pooled::<1, 4>(1 << 20);
         world.register::<Wide>();
         world.register::<Health>();
         let mut view = world.view(0);
@@ -305,21 +263,21 @@ mod memory {
     }
 
     #[test]
-    #[should_panic(expected = "ae_ecs memory block exhausted")]
-    fn running_out_of_block_panics() {
-        let mut world = World::with_memory::<1, 0>(ReservedBlock::new(64 * 1024));
+    #[should_panic(expected = "ae_ecs column memory exhausted")]
+    fn running_out_of_pages_panics() {
+        let (mut world, _pool) = pooled::<1, 4>(64 * 1024);
         register(&mut world);
         world.view(0).spawn_many(100_000, |_| (Position::default(),));
     }
 
     #[test]
-    fn added_stores_use_the_same_block() {
-        let mut world = World::with_memory::<1, 256>(ReservedBlock::new(1 << 20));
+    fn added_stores_use_the_same_pool() {
+        let (mut world, pool) = pooled::<1, 256>(1 << 20);
         register(&mut world);
         let added = world.add_store();
         let entity = world.view_of(added).spawn((Health(7),));
-        let address = world.view_of(added).get::<Health>(entity).unwrap() as *const _ as usize;
-        assert!(block_range(&world).contains(&address));
+        let address = world.view_of(added).get::<Health>(entity).unwrap() as *const Health;
+        assert!(pool.contains(address.cast()));
     }
 }
 
@@ -398,7 +356,7 @@ mod views {
 
     #[test]
     fn writers_and_readers_of_different_stores_run_concurrently() {
-        let mut world = World::new_custom::<3, 0>();
+        let mut world = World::new_custom::<3, 4>();
         register(&mut world);
         world.view(1).spawn_many(1000, |i| (Health(i as u32),));
         let query = world.create_query::<&Health>();
@@ -472,7 +430,7 @@ mod queries {
 
     #[test]
     fn world_queries_run_on_any_store_and_see_new_archetypes() {
-        let mut world = World::new_custom::<2, 0>();
+        let mut world = World::new_custom::<2, 4>();
         register(&mut world);
         let query = world.create_query::<(&mut Health, &Position)>();
         world.view(0).spawn((Health(1), Position::default()));
@@ -669,7 +627,7 @@ mod streaming {
     }
 
     fn sim_world() -> (World, Vec<Entity>) {
-        let mut sim = World::with_memory::<1, 128>(ReservedBlock::new(8 << 20));
+        let mut sim = World::with_memory::<1, 128>(PagePool::reserved(8 << 20));
         register(&mut sim);
         let mut view = sim.view(0);
         let mut entities = view.spawn_many(300, |i| {
@@ -692,7 +650,7 @@ mod streaming {
     fn sim_segments_stream_into_render_stores_with_one_copy() {
         let (sim, entities) = sim_world();
         // Render pages entities differently from the sim (256 vs 128).
-        let mut render = World::with_memory::<3, 256>(ReservedBlock::new(8 << 20));
+        let mut render = World::with_memory::<3, 256>(PagePool::reserved(8 << 20));
         register(&mut render);
         let render = render;
 
@@ -729,20 +687,19 @@ mod streaming {
     }
 
     #[test]
-    fn segments_end_at_the_smallest_page_boundary() {
+    fn segments_end_at_page_boundaries() {
         let (sim, _) = sim_world();
         let reader = sim.read(0);
         let archetype = reader
             .find_archetype(&[Position::ID, Velocity::ID, Health::ID])
             .unwrap();
         let rows = reader.archetype(archetype).len();
-        // Velocity pages hold 64 rows, entity pages 128; vectors never split.
+        // Every column has 128 rows per page, whatever its element size.
         let segments = reader.segments(archetype, &[Velocity::ID, Position::ID]);
-        assert_eq!(segments.len(), rows.div_ceil(64));
-        assert!(segments.iter().all(|s| s.first_row % 64 == 0));
+        assert_eq!(segments.len(), rows.div_ceil(128));
+        assert!(segments.iter().all(|s| s.first_row % 128 == 0));
         assert_eq!(segments.iter().map(|s| s.rows).sum::<usize>(), rows);
-        let vector_only = reader.segments(archetype, &[Position::ID]);
-        assert_eq!(vector_only.len(), rows.div_ceil(128));
+        assert_eq!(reader.segments(archetype, &[Position::ID]).len(), segments.len());
         let first = &segments[0];
         assert_eq!(first.entities.len(), first.rows * 8);
         assert_eq!(first.column(Velocity::ID).unwrap().len(), first.rows * 8);
@@ -833,7 +790,7 @@ mod streaming {
     #[test]
     fn streaming_into_w_while_r_is_read() {
         let (sim, _) = sim_world();
-        let mut render = World::with_memory::<3, 0>(ReservedBlock::new(16 << 20));
+        let mut render = World::with_memory::<3, 4>(PagePool::reserved(16 << 20));
         register(&mut render);
         let render = render;
         stream(&sim, &render, 1);

@@ -1,10 +1,13 @@
 //! `ae_ecs` — a small archetype ECS modeled after Flecs, built to run on a host
 //! with its columns inside a WASM guest's linear memory.
 //!
-//! * Archetype columns for entities and components, as vectors or pages, with
-//!   page sizes chosen per component and per world.
-//! * One column allocator per world, on the heap or over a growable
-//!   [`MemoryBlock`], shared by all of the world's stores.
+//! * Archetype columns for entities and components as lists of pages, with
+//!   the same rows per page in every column of a world.
+//! * One column allocator per world, on the heap or over pages from a
+//!   [`PageSource`] (such as a [`PagePool`]), shared by all of the world's
+//!   stores.
+//! * Shadow pairs: a component's earlier value kept beside it, copied page by
+//!   page ([`ComponentRegistry::register_shadow`]).
 //! * Components registered up front, with stable FNV-1a 64 ids from their
 //!   names and an opaque views bitmask.
 //! * Several stores per world, used through writable [`WorldView`]s and
@@ -37,13 +40,12 @@ mod world_view;
 
 pub use column::{Column, ColumnView};
 pub use component::{
-    Bundle, Component, ComponentDesc, ComponentId, ComponentInfo, ComponentRegistry, ComponentValue, EntityStorage,
-    Signature, name_id,
+    Bundle, Component, ComponentDesc, ComponentId, ComponentInfo, ComponentRegistry, ComponentValue, Signature, name_id,
 };
 pub use deferred::{Deferred, OrderKey, PreEntity};
 pub use entity::{Entity, Location};
 pub use hierarchy::Children;
-pub use memory::{MemoryBlock, MemoryStats, OutOfMemory, ReservedBlock};
+pub use memory::{Grow, MemoryStats, OutOfMemory, PagePool, PageSource, PoolStats};
 pub use par::{Arm, ParOptions, ParTuner, Schedule};
 pub use query::{
     ArchetypeMatch, Query, QueryData, QueryDesc, QueryHandle, QueryId, QueryRepository, ReadOnlyQueryData,
@@ -53,4 +55,8 @@ pub use stream::{ColumnSpan, RawSpan, Reservation, Segment};
 pub use world::{EntityColumns, World};
 pub use world_view::{ReadGuard, ReadView, WorldView, WriteGuard};
 
-pub use ae_ecs_macros::{component, entity_storage};
+pub use ae_ecs_macros::component;
+
+/// Rows per page in a world created without its own: every column (entity ids
+/// and components) is a list of pages of this many rows.
+pub const DEFAULT_PAGE_ROWS: usize = 1024;

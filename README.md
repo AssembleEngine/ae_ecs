@@ -16,10 +16,10 @@ The workspace contains the `ae_ecs` library and the `ae_ecs_macros` proc-macro c
 | Area | Status |
 |---|---|
 | Archetype storage | Sorted component signatures, entity + component columns, table transitions by move |
-| Column layout | Contiguous vector by default; per-component and per-entity paged columns via macros |
+| Column layout | Paged: every column of a world has the same rows per page (1024 by default, set per world) |
 | Entity ids | 64-bit handles with 32-bit index and 32-bit generation; index recycling |
 | Components | Registered up front; name = bare struct name, stable `ComponentId` = FNV-1a 64 of the name (overridable), opaque `views` bitmask, runtime registration by name and layout |
-| Column memory | One allocator per world, shared by all stores: the heap, or a buddy allocator over a growable `MemoryBlock` |
+| Column memory | One allocator per world, shared by all stores: the heap, or pages from a `PageSource` (such as a `PagePool`), split buddy-style for small columns |
 | Multiple stores | `World::view(i)` / `World::write(i)` give a writable `WorldView`, `World::read(i)` a `ReadView`; different stores can be used from different threads at once |
 | Queries | Typed `QueryData` for `Entity`, `&T`, `&mut T`, and tuples up to 8; world-level query handles; untyped "all / any of" queries |
 | Query caches | Per-store match lists for ad-hoc and world-level queries |
@@ -40,7 +40,7 @@ use ae_ecs::World;
 #[derive(Clone, Copy, Default)]
 struct Position { x: f32, y: f32 }
 
-#[ae_ecs::component(page_size = 256)]
+#[ae_ecs::component]
 #[derive(Clone, Copy, Default)]
 struct Velocity { x: f32, y: f32 }
 
@@ -79,7 +79,7 @@ without `*_in` variants, so a store id never has to be threaded through
 `spawn`, `query`, or `apply`:
 
 ```rust
-let mut world = ae_ecs::World::new_custom::<2, 0>();
+let mut world = ae_ecs::World::new_custom::<2, 1024>();
 
 {
     let mut read = world.view(0);
@@ -250,60 +250,73 @@ view.propagate::<Local, Global, _>(|parent, local, global| {
   and `commit` do not carry parent links.
 * Parentage is not a component, so queries cannot filter by it.
 
-## Storage modes
+## Storage
 
-Column page size is selected per component definition, and separately for the
-entity column:
+Every column, entity ids included, is a list of pages, and every column of a
+world has the same number of rows per page: a power of two,
+`ae_ecs::DEFAULT_PAGE_ROWS` (1024) unless the world is created with another.
+Page `k` of every column of an archetype holds the same rows, so iteration,
+parallel tasks and streaming segments all split at the same rows. Growing a
+column adds a page and never moves a row; `compact` frees the pages past the
+last row.
 
 ```rust
-use ae_ecs::EntityStorage;
-
-#[ae_ecs::component]                 // 0 = contiguous vector
-struct Position { x: f32, y: f32 }
-
-#[ae_ecs::component(page_size = 256)] // paged, 256 elements per page
-struct Velocity { x: f32, y: f32 }
-
-#[ae_ecs::entity_storage(page_size = 512)]
-struct Entities;
-
-let mut world = ae_ecs::World::new_custom::<1, { Entities::PAGE_SIZE }>();
+let world = ae_ecs::World::new();                    // one store, 1024 rows per page
+let world = ae_ecs::World::new_custom::<3, 256>();   // three stores, 256 rows per page
+let world = ae_ecs::World::with_page_rows(64, 2);    // the same, chosen at run time
 ```
 
-Macro arguments are compile-time constants.  A page size of `0` means vector
-storage; non-zero sizes must be powers of two.  Different components in the
-same archetype can use different layouts, and the entity column is configured
-independently through the `EntityStorage` marker.
-
-`World::new_custom::<N, P>()` takes the store count `N` and entity page size
-`P` as const parameters. `World::new()` uses one store and vector entity
-storage, while `World::new_custom::<n, { E::PAGE_SIZE }>()` combines an
-`EntityStorage` marker with multiple stores.
+A page holds `rows × size` bytes, so a 4-byte component's page is 4 KiB and a
+16-byte one's 16 KiB at the default.
 
 ### External memory
 
-`World::with_memory::<N, P>(block)` places every entity and component column
-of all `N` stores in one `MemoryBlock`, such as a reserved range of WASM linear
-memory:
+`World::with_memory::<N, P>(pages)` places every entity and component column
+of all `N` stores in pages from a `PageSource`, such as a `PagePool` over a
+reserved range of WASM linear memory:
 
 ```rust
-use ae_ecs::{ReservedBlock, World};
+use ae_ecs::{PagePool, World};
 
-let mut world = World::with_memory::<3, 0>(ReservedBlock::new(64 << 20));
+let mut world = World::with_memory::<3, 1024>(PagePool::reserved(64 << 20));
 ```
 
-- `MemoryBlock` is an `unsafe trait` with `base()` (never moves), `len()` and
-  `resize(new_len) -> bool`. `ReservedBlock` is a heap-backed implementation
-  that grows up to a fixed capacity.
-- One deterministic buddy allocator serves all stores, with no fixed share
-  each. Freed blocks merge and are reused by any store. Its bookkeeping stays
-  on the host heap; only column bytes are written into the block.
-- When the block is full, ae_ecs calls `resize`. If that fails,
-  `try_spawn_bytes`, `try_set_bytes` and `try_remove_by_id` return
-  `OutOfMemory` (the requested, used and block sizes) before changing any
-  row, entity id or location; every other call panics with the same message.
+- `PageSource` is an `unsafe trait` with `page_bytes()`, `alloc_pages(n)` and
+  `free_pages(ptr, n)`. Several worlds, and other users of the same memory,
+  may share one source (`Arc<S>` is a source too).
+- `PagePool` hands out pages of one range: the lowest free run that fits, or
+  the top of the used part, which it grows through an optional `Grow` hook
+  (AssembleEngine's grows the WASM memory). Freed pages merge, and free pages
+  at the top lower it. `alloc` and `free` in byte offsets serve other users
+  of the range (AssembleEngine's guest heap). `PagePool::reserved` is a heap
+  buffer for tests and tools.
+- A column page of half a source page or more takes whole pages; smaller ones
+  share a page buddy-style, and a page goes back to the source once nothing
+  is in it. Bookkeeping stays on the host heap; only column bytes are written
+  into the pages.
+- Column addresses depend on what took pages before; no result may depend on
+  an address.
+- When the source has no pages, `try_spawn_bytes`, `try_set_bytes` and
+  `try_remove_by_id` return `OutOfMemory` (the requested size, and the bytes
+  used and held) before changing any row, entity id or location; every other
+  call panics with the same message.
 - The entity index, archetype tables and query caches stay on the Rust heap.
 - `clear` keeps capacity; `compact` (per store or world) gives it back.
+
+### Shadow pairs
+
+`world.register_shadow(component, shadow)` pairs a component with another of
+the same layout that holds an earlier value of it, such as the previous
+tick's position for interpolation:
+
+- Every archetype with the component has the shadow column too.
+- Adding the component (spawn, bulk spawn, insert, byte-level set, deferred)
+  starts the shadow at the same bytes; removing it removes both. A shadow
+  without its component, or removed while the component is there, panics.
+- `snapshot_shadows()` (on a store or a view) copies every component into its
+  shadow, one copy per page and pair; `sync_shadow(entity, component)` does it
+  for one entity, after a teleport or snap.
+- Pairs are registered before any row has either component.
 
 ### Streaming
 
@@ -312,7 +325,7 @@ For copying sim data into a render world with one copy:
 1. On the source, `create_query_any(&world.components_with_views(MASK))`,
    then `read.matches(query)` and `read.segments(archetype, &components)` give
    `(pointer, bytes)` spans for the entity column and each column, split at the
-   smallest page boundary.
+   page boundaries.
 2. On the destination store, `find_or_create_archetype(&ids)` (ids are the same
    in both worlds), optionally `ensure_capacity`, then `reserve(archetype, n)`
    returns destination segments in its own column memory.
@@ -399,9 +412,9 @@ memory, render stores and streaming, is in
 
 ```
 World
-├── ComponentRegistry          heap: stable id -> name, layout, page size, views, drop fn
+├── ComponentRegistry          heap: stable id -> name, layout, views, drop fn
 ├── QueryRegistry              heap, locked: world-level query definitions
-├── ColumnAllocator            heap or buddy allocator over a MemoryBlock, shared
+├── ColumnAllocator            heap, or pages of a PageSource, shared by all stores
 └── Vec<Store>               one independent store per index
     ├── EntityIndex            heap: generation + location per entity
     ├── Vec<Archetype>         heap metadata; columns point into column memory
@@ -414,14 +427,15 @@ World
 * **Transition** between archetypes moves common component bytes, initializes
   added components, drops removed components, and swap-removes the source row.
   Moving the last row into the hole updates that entity's stored location.
-* **Column memory** comes from the world's allocator. Columns free their old
-  buffer when they grow, and `compact` shrinks them; `clear` keeps capacity.
+* **Column memory** comes from the world's allocator, one page at a time.
+  Growing adds pages and moves no row; `compact` frees the pages past the last
+  row; `clear` keeps them.
 * **Query** matches archetypes by signature. The repository caches matches per
   storage, so the same query interface can be run against another store through
   `World::view(i).query()`.
 * **Query iteration** resolves each column once per archetype. Serial iteration
-  resolves page pointers once per contiguous run, stopping at the nearest page
-  boundary across the requested columns and the entity column.
+  resolves page pointers once per page: every column of an archetype has its
+  page boundaries at the same rows.
 * **Deferred commands** carry an `OrderKey`
   `(seed, row position, per-row sequence)`. After a query section, the key is
   sorted and the commands are applied in order. The row position comes from the

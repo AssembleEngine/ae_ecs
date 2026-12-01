@@ -32,8 +32,8 @@ pub const fn name_id(name: &str) -> u64 {
 /// Marker trait for values that can be stored in an archetype column.
 ///
 /// Implement it with `#[ae_ecs::component]`, which sets the name to the bare
-/// type name and takes optional `name = "..."`, `id = N`, `views = MASK` and
-/// `page_size = N` arguments.
+/// type name and takes optional `name = "..."`, `id = N` and `views = MASK`
+/// arguments. Rows per page are the world's, the same for every column.
 pub trait Component: Send + Sync + 'static {
     /// Name the component is registered under.
     const NAME: &'static str;
@@ -41,8 +41,6 @@ pub trait Component: Send + Sync + 'static {
     const ID: ComponentId = ComponentId::of_name(Self::NAME);
     /// Opaque views bitmask. ae_ecs gives the bits no meaning.
     const VIEWS: u32 = 0;
-    /// Elements per component column page. `0` means contiguous vector storage.
-    const PAGE_SIZE: usize = 0;
 }
 
 /// A component's stable id, the same in every world that registers it.
@@ -80,7 +78,6 @@ pub struct ComponentDesc {
     /// Stable id; `None` hashes the name.
     pub id: Option<ComponentId>,
     pub layout: Layout,
-    pub page_size: usize,
     pub views: u32,
 }
 
@@ -90,18 +87,12 @@ impl ComponentDesc {
             name: name.into(),
             id: None,
             layout,
-            page_size: 0,
             views: 0,
         }
     }
 
     pub fn id(mut self, id: ComponentId) -> Self {
         self.id = Some(id);
-        self
-    }
-
-    pub fn page_size(mut self, page_size: usize) -> Self {
-        self.page_size = page_size;
         self
     }
 
@@ -118,7 +109,6 @@ pub struct ComponentInfo {
     pub type_id: Option<TypeId>,
     pub name: Box<str>,
     pub layout: Layout,
-    pub page_size: usize,
     pub views: u32,
     pub(crate) drop_fn: Option<unsafe fn(*mut u8)>,
 }
@@ -189,15 +179,6 @@ impl<T: Component> ErasedComponent for T {
     fn insert(self: Box<Self>, store: &mut Store, registry: &ComponentRegistry, entity: Entity) {
         store.insert_component(registry, entity, *self);
     }
-}
-
-/// Marker trait for a world's entity-column storage configuration.
-///
-/// Implement it with `#[ae_ecs::entity_storage]`.  The attribute selects the
-/// page size for the entity column; `0` means a contiguous vector.
-pub trait EntityStorage {
-    /// Entities per page. `0` means contiguous vector storage.
-    const PAGE_SIZE: usize = 0;
 }
 
 /// A sorted, duplicate-free set of component ids.
@@ -277,6 +258,8 @@ pub struct ComponentRegistry {
     by_id: IdMap<ComponentId, usize>,
     by_type: IdMap<TypeId, ComponentId>,
     by_name: HashMap<Box<str>, ComponentId>,
+    /// `(component, shadow)` pairs: see [`ComponentRegistry::register_shadow`].
+    shadows: Vec<(ComponentId, ComponentId)>,
 }
 
 /// What [`ComponentRegistry::insert`] did.
@@ -308,16 +291,11 @@ impl ComponentRegistry {
         unsafe fn drop_ptr<T>(ptr: *mut u8) {
             unsafe { std::ptr::drop_in_place(ptr as *mut T) };
         }
-        assert!(
-            T::PAGE_SIZE == 0 || T::PAGE_SIZE.is_power_of_two(),
-            "component page size must be 0 or a power of two"
-        );
         let info = ComponentInfo {
             id: T::ID,
             type_id: Some(TypeId::of::<T>()),
             name: T::NAME.into(),
             layout: Layout::new::<T>(),
-            page_size: T::PAGE_SIZE,
             views: T::VIEWS,
             drop_fn: if mem::needs_drop::<T>() {
                 Some(drop_ptr::<T> as unsafe fn(*mut u8))
@@ -335,20 +313,14 @@ impl ComponentRegistry {
     ///
     /// # Panics
     ///
-    /// Panics if the name or id is taken by a different component, or the page
-    /// size is neither 0 nor a power of two.
+    /// Panics if the name or id is taken by a different component.
     pub fn register_dynamic(&mut self, desc: ComponentDesc) -> ComponentId {
-        assert!(
-            desc.page_size == 0 || desc.page_size.is_power_of_two(),
-            "component page size must be 0 or a power of two"
-        );
         let id = desc.id.unwrap_or_else(|| ComponentId::of_name(&desc.name));
         self.insert(ComponentInfo {
             id,
             type_id: None,
             name: desc.name.into(),
             layout: desc.layout,
-            page_size: desc.page_size,
             views: desc.views,
             drop_fn: None,
         });
@@ -367,8 +339,8 @@ impl ComponentRegistry {
                 info.id.0
             );
             assert!(
-                (existing.layout, existing.page_size, existing.views) == (info.layout, info.page_size, info.views),
-                "component `{}` is registered twice with different layouts, page sizes or views",
+                (existing.layout, existing.views) == (info.layout, info.views),
+                "component `{}` is registered twice with different layouts or views",
                 info.name
             );
             return match (existing.type_id, info.type_id) {
@@ -431,6 +403,92 @@ impl ComponentRegistry {
 
     pub fn contains(&self, id: ComponentId) -> bool {
         self.by_id.contains_key(&id)
+    }
+
+    /// Pair `component` with `shadow`, a second column of the same layout
+    /// that holds an earlier value of it (for example the previous tick's,
+    /// for interpolation):
+    ///
+    /// * every archetype with `component` also has `shadow`, and none has
+    ///   `shadow` without `component`;
+    /// * adding `component` (spawn, insert, set) adds `shadow` with the same
+    ///   bytes, and removing `component` removes both;
+    /// * [`Store::snapshot_shadows`](crate::Store::snapshot_shadows) copies
+    ///   every component into its shadow, page by page.
+    ///
+    /// Otherwise the shadow is an ordinary component: it can be read, queried
+    /// and written (a teleport writes both).
+    ///
+    /// # Panics
+    ///
+    /// Panics if either is unregistered, they are the same component, their
+    /// layouts differ, either has a destructor, or either is already in a
+    /// pair.
+    pub fn register_shadow(&mut self, component: ComponentId, shadow: ComponentId) {
+        let (a, b) = (self.info(component), self.info(shadow));
+        assert!(component != shadow, "component `{}` cannot be its own shadow", a.name);
+        assert!(
+            a.layout == b.layout,
+            "shadow `{}` must have the layout of `{}`",
+            b.name,
+            a.name
+        );
+        assert!(
+            a.is_plain_data() && b.is_plain_data(),
+            "shadow pairs are plain data: `{}` or `{}` has a destructor",
+            a.name,
+            b.name
+        );
+        assert!(
+            self.shadows
+                .iter()
+                .all(|&(c, s)| ![c, s].contains(&component) && ![c, s].contains(&shadow)),
+            "`{}` or `{}` is already in a shadow pair",
+            a.name,
+            b.name
+        );
+        let at = self.shadows.partition_point(|&(c, _)| c < component);
+        self.shadows.insert(at, (component, shadow));
+    }
+
+    /// The shadow paired with `component`.
+    pub fn shadow_of(&self, component: ComponentId) -> Option<ComponentId> {
+        self.shadows.iter().find(|p| p.0 == component).map(|p| p.1)
+    }
+
+    /// The component `shadow` is the shadow of.
+    pub fn shadowed_by(&self, shadow: ComponentId) -> Option<ComponentId> {
+        self.shadows.iter().find(|p| p.1 == shadow).map(|p| p.0)
+    }
+
+    /// Every `(component, shadow)` pair, ordered by component id.
+    pub fn shadows(&self) -> &[(ComponentId, ComponentId)] {
+        &self.shadows
+    }
+
+    /// `signature` with the shadow of each of its components added.
+    ///
+    /// # Panics
+    ///
+    /// Panics if it has a shadow without its component.
+    pub(crate) fn with_shadows(&self, signature: Signature) -> Signature {
+        if self.shadows.is_empty() {
+            return signature;
+        }
+        let mut ids = signature.0;
+        for &(component, shadow) in &self.shadows {
+            let has = ids.binary_search(&component).is_ok();
+            match ids.binary_search(&shadow) {
+                Err(at) if has => ids.insert(at, shadow),
+                Ok(_) if !has => panic!(
+                    "shadow `{}` without its component `{}`",
+                    self.info(shadow).name,
+                    self.info(component).name
+                ),
+                _ => {}
+            }
+        }
+        Signature(ids)
     }
 
     pub fn get(&self, id: ComponentId) -> Option<&ComponentInfo> {

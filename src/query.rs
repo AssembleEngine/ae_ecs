@@ -766,9 +766,8 @@ impl<'w, Q: QueryData> Query<'w, Q> {
                 for id in self.archetypes.iter() {
                     let archetype = self.store.archetype(*id);
                     let len = archetype.len();
-                    let page = archetype.row_page_size();
                     rows += len;
-                    tasks += len.div_ceil(if page > 0 { page } else { 64 });
+                    tasks += len.div_ceil(archetype.page_rows());
                 }
                 let workers = Self::par_workers(pool);
                 if tasks <= 1 || workers < 2 {
@@ -871,7 +870,7 @@ impl<'w, Q: QueryData> Query<'w, Q> {
             }
             let chunk = parallel_task_rows(
                 len,
-                archetype.row_page_size(),
+                archetype.page_rows(),
                 archetype.row_bytes_for(&self.ids),
                 workers,
                 min_task_bytes,
@@ -965,12 +964,11 @@ impl<'w, Q: QueryData> Query<'w, Q> {
             if len == 0 {
                 continue;
             }
-            let page = archetype.row_page_size();
             segments.push(Segment {
                 archetype: archetype_id.0 as usize,
                 base: total,
                 len,
-                granule: if page > 0 { page } else { 64 },
+                granule: archetype.page_rows(),
                 row_bytes: archetype.row_bytes_for(&self.ids).max(1),
             });
             total += len;
@@ -1218,22 +1216,21 @@ fn merge_workers(store: &Store, per_worker: Vec<Option<Deferred>>) -> Deferred {
 /// Rows per static `each_par` task for an archetype of `len` rows, each
 /// `row_bytes` wide across the columns the query reads.
 ///
-/// Task boundaries never split a page: with paged columns a task is a whole
-/// number of the archetype's largest page, so no two threads share a page.
-/// Vector-only archetypes use multiples of 64 rows. Within
+/// Task boundaries never split a page: a task is a whole number of pages,
+/// so no two threads share a page. Within
 /// `min_bytes..max_bytes` the archetype is cut into about four tasks per
 /// worker; an archetype smaller than `min_bytes` is one task, since waking
 /// pool threads costs more than iterating that much data. A page larger than
 /// the maximum is still one task.
 fn parallel_task_rows(
     len: usize,
-    page_size: usize,
+    page_rows: usize,
     row_bytes: usize,
     workers: usize,
     min_bytes: usize,
     max_bytes: usize,
 ) -> usize {
-    let granule = if page_size > 0 { page_size } else { 64 };
+    let granule = page_rows;
     let row_bytes = row_bytes.max(1);
     let min_rows = min_bytes.div_ceil(row_bytes).max(1).next_multiple_of(granule);
     let max_rows = (max_bytes / row_bytes / granule * granule).max(min_rows);
@@ -1266,17 +1263,5 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn vector_tasks_stay_within_the_byte_limits() {
-        // 24-byte rows: the minimum is 2731 rows, rounded up to 64.
-        assert_eq!(parallel_task_rows(1_000, 0, 24, 4), 2_752);
-        // 100k rows over about 16 tasks, rounded up to 64.
-        assert_eq!(parallel_task_rows(100_000, 0, 24, 4), 6_272);
-        // 10M rows would want 156k-row tasks; the maximum caps them.
-        let rows = parallel_task_rows(10_000_000, 0, 24, 4);
-        assert_eq!(rows % 64, 0);
-        assert!(rows * 24 <= MAX_TASK_BYTES);
     }
 }

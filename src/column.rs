@@ -1,8 +1,9 @@
 //! Type-erased, row-aligned column storage.
 //!
-//! A column is either a contiguous vector (page size 0) or a paged array.  The
-//! page size is selected per component by `#[ae_ecs::component]`, and separately
-//! for the entity column by `#[ae_ecs::entity_storage]`.
+//! A column is a list of pages. Every column of a world has the same number of
+//! rows per page (a power of two, [`crate::DEFAULT_PAGE_ROWS`] unless the world
+//! is created with another), so page `k` of every column of an archetype holds
+//! the same rows, and growing a column adds a page without moving any row.
 //!
 //! Columns only store raw bytes.  Typed access is provided by `Archetype` and
 //! the query layer.  Element drop functions are stored with the column so a
@@ -15,25 +16,17 @@ use std::sync::Arc;
 
 use crate::memory::{ColumnAllocator, OutOfMemory};
 
-const INITIAL_VECTOR_CAPACITY: usize = 4;
-
-enum ColumnData {
-    Empty,
-    Vector { ptr: NonNull<u8>, cap: usize },
-    Paged { pages: Vec<NonNull<u8>> },
-}
-
 /// A row-aligned byte column.
 pub struct Column {
     allocator: Arc<ColumnAllocator>,
     layout: Layout,
-    page_size: usize,
-    // Paged columns are always a power of two, so row -> page/offset is a
+    page_rows: usize,
+    // Rows per page are a power of two, so row -> page/offset is a
     // shift/mask instead of an integer division.
     page_shift: u32,
     page_mask: usize,
     len: usize,
-    data: UnsafeCell<ColumnData>,
+    pages: UnsafeCell<Vec<NonNull<u8>>>,
     drop_fn: Option<unsafe fn(*mut u8)>,
 }
 
@@ -48,6 +41,8 @@ pub struct ColumnView<'a> {
     stride: usize,
     page_shift: u32,
     page_mask: usize,
+    // A whole column (rows found through the page table), or a run inside
+    // one page rebased by `chunk`.
     paged: bool,
     marker: std::marker::PhantomData<&'a Column>,
 }
@@ -63,6 +58,7 @@ impl<'a> ColumnView<'a> {
         if self.paged {
             *len = (*len).min(self.page_mask + 1 - (row & self.page_mask));
         }
+        // A rebased run is contiguous: `ptr` adds `row * stride` to `base`.
         Self {
             base: unsafe { self.ptr(row) },
             paged: false,
@@ -107,7 +103,7 @@ impl std::fmt::Debug for Column {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Column")
             .field("layout", &self.layout)
-            .field("page_size", &self.page_size)
+            .field("page_rows", &self.page_rows)
             .field("len", &self.len)
             .finish()
     }
@@ -117,26 +113,18 @@ impl Column {
     pub(crate) fn new(
         allocator: &Arc<ColumnAllocator>,
         layout: Layout,
-        page_size: usize,
+        page_rows: usize,
         drop_fn: Option<unsafe fn(*mut u8)>,
     ) -> Self {
-        assert!(
-            page_size == 0 || page_size.is_power_of_two(),
-            "column page size must be 0 or a power of two"
-        );
-        let (page_shift, page_mask) = if page_size == 0 {
-            (0, 0)
-        } else {
-            (page_size.trailing_zeros(), page_size - 1)
-        };
+        assert!(page_rows.is_power_of_two(), "rows per page must be a power of two");
         Self {
             allocator: allocator.clone(),
             layout,
-            page_size,
-            page_shift,
-            page_mask,
+            page_rows,
+            page_shift: page_rows.trailing_zeros(),
+            page_mask: page_rows - 1,
             len: 0,
-            data: UnsafeCell::new(ColumnData::Empty),
+            pages: UnsafeCell::new(Vec::new()),
             drop_fn,
         }
     }
@@ -145,18 +133,10 @@ impl Column {
     #[inline]
     pub fn view(&self) -> ColumnView<'_> {
         let stride = self.layout.size();
-        let (base, pages, paged) = match unsafe { &*self.data.get() } {
-            ColumnData::Empty => (
-                if stride == 0 {
-                    self.layout.align() as *const u8
-                } else {
-                    std::ptr::null()
-                },
-                std::ptr::null(),
-                false,
-            ),
-            ColumnData::Vector { ptr, .. } => (ptr.as_ptr() as *const u8, std::ptr::null(), false),
-            ColumnData::Paged { pages } => (std::ptr::null(), pages.as_ptr(), true),
+        let (base, pages, paged) = if stride == 0 {
+            (self.layout.align() as *const u8, std::ptr::null(), false)
+        } else {
+            (std::ptr::null(), unsafe { &*self.pages.get() }.as_ptr(), true)
         };
         ColumnView {
             base,
@@ -189,9 +169,25 @@ impl Column {
         self.layout.align()
     }
 
+    /// Rows per page.
     #[inline]
-    pub fn page_size(&self) -> usize {
-        self.page_size
+    pub fn page_rows(&self) -> usize {
+        self.page_rows
+    }
+
+    /// Bytes of one page.
+    #[inline]
+    pub fn page_bytes(&self) -> usize {
+        self.page_rows * self.layout.size()
+    }
+
+    /// The column's pages, each [`Column::page_bytes`] long.
+    pub(crate) fn pages(&self) -> &[NonNull<u8>] {
+        unsafe { &*self.pages.get() }
+    }
+
+    fn page_count(&self) -> usize {
+        unsafe { &*self.pages.get() }.len()
     }
 
     /// Raw pointer to element `row`.
@@ -210,20 +206,12 @@ impl Column {
         if self.layout.size() == 0 {
             return usize::MAX;
         }
-        match unsafe { &*self.data.get() } {
-            ColumnData::Empty => 0,
-            ColumnData::Vector { cap, .. } => *cap,
-            ColumnData::Paged { pages } => pages.len() * self.page_size,
-        }
+        self.page_count() * self.page_rows
     }
 
     /// Bytes of column memory this column holds.
     pub fn reserved_bytes(&self) -> usize {
-        match unsafe { &*self.data.get() } {
-            ColumnData::Empty => 0,
-            ColumnData::Vector { cap, .. } => cap * self.layout.size(),
-            ColumnData::Paged { pages } => pages.len() * self.page_size * self.layout.size(),
-        }
+        self.page_count() * self.page_bytes()
     }
 
     /// Pointer to `row`, which may be past the length but must be below the
@@ -238,16 +226,11 @@ impl Column {
         if size == 0 {
             return self.layout.align() as *mut u8;
         }
-        match &*self.data.get() {
-            ColumnData::Empty => unreachable!("row access on an empty column"),
-            ColumnData::Vector { ptr, .. } => ptr.as_ptr().add(row * size),
-            ColumnData::Paged { pages } => {
-                debug_assert!(self.page_size > 0);
-                let page = row >> self.page_shift;
-                let offset = row & self.page_mask;
-                pages[page].as_ptr().add(offset * size)
-            }
-        }
+        let pages = &*self.pages.get();
+        let page = row >> self.page_shift;
+        let offset = row & self.page_mask;
+        debug_assert!(page < pages.len(), "row past the column's pages");
+        pages.get_unchecked(page).as_ptr().add(offset * size)
     }
 
     /// Reserve one row and return it uninitialized.
@@ -370,8 +353,8 @@ impl Column {
         }
     }
 
-    /// Drop every live element and set the length to zero. Pages and vector
-    /// capacity are retained.
+    /// Drop every live element and set the length to zero. Pages are
+    /// retained.
     ///
     /// The length is decremented before each destructor runs, so a panicking
     /// destructor removes only the value being dropped and leaves the remaining
@@ -388,118 +371,34 @@ impl Column {
     }
 
     /// Grow the capacity to at least `needed` rows and return it. On failure
-    /// the rows are untouched; a paged column keeps the pages it added.
-    #[allow(clippy::manual_checked_ops)]
+    /// the rows are untouched and the column keeps the pages it added.
     pub(crate) fn try_ensure_capacity(&mut self, needed: usize) -> Result<usize, OutOfMemory> {
-        let size = self.layout.size();
-        if size == 0 {
+        if self.layout.size() == 0 {
             return Ok(usize::MAX);
         }
-
-        if self.page_size == 0 {
-            let (old_ptr, old_cap) = match unsafe { &*self.data.get() } {
-                ColumnData::Vector { ptr, cap } => (Some(*ptr), *cap),
-                _ => (None, 0),
-            };
-            if needed <= old_cap {
-                return Ok(old_cap);
-            }
-            let mut new_cap = old_cap.max(INITIAL_VECTOR_CAPACITY);
-            while new_cap < needed {
-                new_cap = new_cap.checked_mul(2).expect("column vector capacity overflow");
-            }
-            self.move_vector(old_ptr.map(|ptr| (ptr, old_cap)), new_cap)?;
-            Ok(new_cap)
-        } else {
-            unsafe {
-                if !matches!(&*self.data.get(), ColumnData::Paged { .. }) {
-                    *self.data.get() = ColumnData::Paged { pages: Vec::new() };
-                }
-            }
-            let needed_pages = needed.div_ceil(self.page_size);
-            loop {
-                let page_count = unsafe {
-                    match &*self.data.get() {
-                        ColumnData::Paged { pages } => pages.len(),
-                        _ => unreachable!(),
-                    }
-                };
-                if page_count >= needed_pages {
-                    return Ok(page_count * self.page_size);
-                }
-                let page_bytes = self
-                    .page_size
-                    .checked_mul(size)
-                    .expect("column page allocation overflow");
-                let page = self.alloc_bytes(page_bytes)?;
-                unsafe {
-                    match &mut *self.data.get() {
-                        ColumnData::Paged { pages } => pages.push(page),
-                        _ => unreachable!(),
-                    }
-                }
-            }
+        let needed_pages = needed.div_ceil(self.page_rows);
+        while self.page_count() < needed_pages {
+            let page_bytes = self
+                .page_rows
+                .checked_mul(self.layout.size())
+                .expect("column page allocation overflow");
+            let page = self.alloc_bytes(page_bytes)?;
+            self.pages.get_mut().push(page);
         }
+        Ok(self.page_count() * self.page_rows)
     }
 
-    /// Move the live rows of a vector column into a new buffer of `new_cap`
-    /// rows, or no buffer for 0, and free the old one. Nothing changes when
-    /// the new buffer cannot be allocated.
-    fn move_vector(&mut self, old: Option<(NonNull<u8>, usize)>, new_cap: usize) -> Result<(), OutOfMemory> {
-        let size = self.layout.size();
-        let data = if new_cap == 0 {
-            ColumnData::Empty
-        } else {
-            let bytes = new_cap.checked_mul(size).expect("column vector allocation overflow");
-            let new_ptr = self.alloc_bytes(bytes)?;
-            if let Some((old_ptr, _)) = old {
-                if self.len > 0 {
-                    unsafe { ptr::copy_nonoverlapping(old_ptr.as_ptr(), new_ptr.as_ptr(), self.len * size) };
-                }
-            }
-            ColumnData::Vector {
-                ptr: new_ptr,
-                cap: new_cap,
-            }
-        };
-        unsafe { *self.data.get() = data };
-        if let Some((old_ptr, old_cap)) = old {
-            unsafe { self.free_bytes(old_ptr, old_cap * size) };
-        }
-        Ok(())
-    }
-
-    /// Shrink the capacity to the length: a vector is moved into a buffer
-    /// that fits, pages past the last row are freed, and an empty column
-    /// frees everything.
+    /// Free the pages past the last row; an empty column frees them all.
     pub(crate) fn compact(&mut self) {
-        let size = self.layout.size();
-        if size == 0 {
+        if self.layout.size() == 0 {
             return;
         }
-        if self.page_size == 0 {
-            let (ptr, cap) = match unsafe { &*self.data.get() } {
-                ColumnData::Vector { ptr, cap } => (*ptr, *cap),
-                _ => return,
-            };
-            // When the smaller buffer cannot be had, the column keeps its
-            // larger one: compacting is only an optimisation.
-            if cap > self.len {
-                let _ = self.move_vector(Some((ptr, cap)), self.len);
-            }
-            return;
-        }
-        let keep = self.len.div_ceil(self.page_size);
-        let freed: Vec<NonNull<u8>> = match unsafe { &mut *self.data.get() } {
-            ColumnData::Paged { pages } => pages.drain(keep..).collect(),
-            _ => return,
-        };
+        let keep = self.len.div_ceil(self.page_rows);
+        let page_bytes = self.page_bytes();
+        let freed: Vec<NonNull<u8>> = self.pages.get_mut().drain(keep..).collect();
         for page in freed {
             // A page exists, so its byte size did not overflow.
-            unsafe { self.free_bytes(page, self.page_size * size) };
-        }
-        if keep == 0 {
-            unsafe { *self.data.get() = ColumnData::Empty };
+            unsafe { self.free_bytes(page, page_bytes) };
         }
     }
 

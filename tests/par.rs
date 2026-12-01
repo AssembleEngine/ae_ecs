@@ -6,7 +6,7 @@ use ae_ecs::{ParOptions, ParTuner, Schedule, World};
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
 struct Value(u64);
 
-#[ae_ecs::component(page_size = 256)]
+#[ae_ecs::component]
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
 struct Paged(u32);
 
@@ -14,9 +14,9 @@ struct Paged(u32);
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Child(u32);
 
-/// Three archetypes of uneven sizes, one with a paged column.
+/// Three archetypes of uneven sizes, on pages of 64 rows.
 fn world(rows: usize) -> World {
-    let mut world = World::new();
+    let mut world = World::new_custom::<1, 64>();
     world.register::<Value>();
     world.register::<Paged>();
     world.register::<Child>();

@@ -5,12 +5,13 @@ use std::any::TypeId;
 use std::cell::UnsafeCell;
 use std::sync::Arc;
 
+use crate::DEFAULT_PAGE_ROWS;
 use crate::component::{
     Bundle, Component, ComponentDesc, ComponentId, ComponentInfo, ComponentRegistry, ComponentValue, Registered,
 };
 use crate::deferred::Deferred;
 use crate::entity::{Entity, Location};
-use crate::memory::{ColumnAllocator, MemoryBlock, MemoryStats};
+use crate::memory::{ColumnAllocator, MemoryStats, PageSource};
 use crate::query::{Query, QueryData, QueryDesc, QueryHandle, QueryId, QueryRegistry};
 use crate::store::{Archetype, ArchetypeId, Store, StoreId};
 use crate::world_view::{ReadGuard, StoreFlag, WorldView, WriteGuard};
@@ -24,7 +25,7 @@ pub(crate) struct StoreCell {
 /// more independent stores.
 ///
 /// Every store allocates its entity and component columns from one allocator
-/// shared by the whole world: the global heap, or a [`MemoryBlock`] given to
+/// shared by the whole world: the global heap, or a [`PageSource`] given to
 /// [`World::with_memory`].
 ///
 /// Each store is used through a view:
@@ -49,17 +50,17 @@ pub struct World {
     // The same allocator as `allocator`, or the heap with
     // `EntityColumns::Heap`.
     entity_allocator: Arc<ColumnAllocator>,
-    entity_page_size: usize,
+    page_rows: usize,
 }
 
-/// Where a world with a [`MemoryBlock`] keeps its entity columns.
+/// Where a world with a [`PageSource`] keeps its entity columns.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum EntityColumns {
-    /// In the block, with the component columns.
+    /// In the source's pages, with the component columns.
     #[default]
-    Block,
-    /// On the host heap: only component columns go in the block, so whoever
-    /// else can write the block (a WASM guest) cannot change entity ids.
+    Pages,
+    /// On the host heap: only component columns take the source's pages, so
+    /// whoever else can write them (a WASM guest) cannot change entity ids.
     Heap,
 }
 
@@ -76,94 +77,89 @@ impl Default for World {
 }
 
 impl World {
-    /// Create a world with one heap-backed store and vector-stored entities.
+    /// Create a world with one heap-backed store and
+    /// [`DEFAULT_PAGE_ROWS`] rows per page.
     pub fn new() -> Self {
-        Self::with_entity_page_size(0, 1)
+        Self::with_page_rows(DEFAULT_PAGE_ROWS, 1)
     }
 
-    /// Create a world with `N` heap-backed stores and entity column pages of
-    /// `P` elements.
+    /// Create a world with `N` heap-backed stores and `P` rows per page in
+    /// every column, entity columns included.
     ///
-    /// `P = 0` uses contiguous vector storage; non-zero page sizes must be
-    /// powers of two. For example, `World::new_custom::<2, 512>()` creates two
-    /// stores with 512 entities per page.
+    /// `P` must be a power of two. For example, `World::new_custom::<2, 512>()`
+    /// creates two stores with 512 rows per page.
     pub fn new_custom<const N: usize, const P: usize>() -> Self {
         Self::build(P, N, ColumnAllocator::heap())
     }
 
     /// Create a world with `N` stores whose entity and component columns all
-    /// live in `memory`, with entity column pages of `P` elements.
+    /// take their memory from `pages`, with `P` rows per page.
     ///
-    /// The stores share the block with no fixed part each: one allocator
-    /// serves all of them and reuses what any of them frees. When the block
-    /// is full, ae_ecs calls [`MemoryBlock::resize`] to grow it and panics if
-    /// that fails. Only column data lives in the block; the entity index,
-    /// archetype tables and query caches stay on the host heap.
+    /// The stores share the source with no fixed part each: one allocator
+    /// serves all of them and gives back what any of them frees. When the
+    /// source has no more pages, the allocation fails (see [`OutOfMemory`]).
+    /// Only column data lives in the pages; the entity index, archetype tables
+    /// and query caches stay on the host heap.
     ///
     /// ```
-    /// # use ae_ecs::{ReservedBlock, World};
+    /// # use ae_ecs::{PagePool, World};
     /// #[ae_ecs::component]
     /// struct Health(u32);
     ///
-    /// let mut world = World::with_memory::<3, 0>(ReservedBlock::new(1 << 20));
+    /// let mut world = World::with_memory::<3, 64>(PagePool::reserved(1 << 20));
     /// world.register::<Health>();
     /// world.view(0).spawn((Health(10),));
     /// assert!(world.memory_stats().used > 0);
     /// ```
-    pub fn with_memory<const N: usize, const P: usize>(memory: impl MemoryBlock) -> Self {
-        Self::build(P, N, ColumnAllocator::block(Box::new(memory)))
+    ///
+    /// [`OutOfMemory`]: crate::OutOfMemory
+    pub fn with_memory<const N: usize, const P: usize>(pages: impl PageSource) -> Self {
+        Self::build(P, N, ColumnAllocator::pages(Box::new(pages)))
     }
 
-    /// Create a world with `store_count` stores in `memory`. See
-    /// [`World::with_memory`].
-    pub fn with_memory_block(entity_page_size: usize, store_count: usize, memory: Box<dyn MemoryBlock>) -> Self {
-        Self::build(entity_page_size, store_count, ColumnAllocator::block(memory))
-    }
-
-    /// As [`World::with_memory_block`], with the entity columns where
-    /// `entities` says.
-    pub fn with_memory_block_entities(
-        entity_page_size: usize,
+    /// Create a world with `store_count` stores and `page_rows` rows per
+    /// page, its columns in pages from `pages`, its entity columns where
+    /// `entities` says. See [`World::with_memory`].
+    pub fn with_page_source(
+        page_rows: usize,
         store_count: usize,
-        memory: Box<dyn MemoryBlock>,
+        pages: Box<dyn PageSource>,
         entities: EntityColumns,
     ) -> Self {
-        let allocator = Arc::new(ColumnAllocator::block(memory));
+        let allocator = Arc::new(ColumnAllocator::pages(pages));
         let entity_allocator = match entities {
-            EntityColumns::Block => allocator.clone(),
+            EntityColumns::Pages => allocator.clone(),
             EntityColumns::Heap => Arc::new(ColumnAllocator::heap()),
         };
-        Self::build_with(entity_page_size, store_count, allocator, entity_allocator)
+        Self::build_with(page_rows, store_count, allocator, entity_allocator)
     }
 
-    /// Create a world with `store_count` heap-backed stores.
-    pub fn with_entity_page_size(entity_page_size: usize, store_count: usize) -> Self {
-        Self::build(entity_page_size, store_count, ColumnAllocator::heap())
+    /// Create a world with `store_count` heap-backed stores and `page_rows`
+    /// rows per page.
+    pub fn with_page_rows(page_rows: usize, store_count: usize) -> Self {
+        Self::build(page_rows, store_count, ColumnAllocator::heap())
     }
 
-    fn build(entity_page_size: usize, store_count: usize, allocator: ColumnAllocator) -> Self {
+    fn build(page_rows: usize, store_count: usize, allocator: ColumnAllocator) -> Self {
         let allocator = Arc::new(allocator);
-        Self::build_with(entity_page_size, store_count, allocator.clone(), allocator)
+        Self::build_with(page_rows, store_count, allocator.clone(), allocator)
     }
 
     fn build_with(
-        entity_page_size: usize,
+        page_rows: usize,
         store_count: usize,
         allocator: Arc<ColumnAllocator>,
         entity_allocator: Arc<ColumnAllocator>,
     ) -> Self {
         assert!(store_count > 0, "a world needs at least one store");
-        assert!(
-            entity_page_size == 0 || entity_page_size.is_power_of_two(),
-            "entity page size must be 0 or a power of two"
-        );
+        assert!(page_rows.is_power_of_two(), "rows per page must be a power of two");
         let mut world = Self {
             stores: Vec::with_capacity(store_count),
             components: ComponentRegistry::new(),
             queries: QueryRegistry::default(),
             allocator,
             entity_allocator,
-            entity_page_size,
+            page_rows,
         };
         for _ in 0..store_count {
             world.add_store();
@@ -177,7 +173,7 @@ impl World {
         self.stores.push(StoreCell {
             store: UnsafeCell::new(Store::new(
                 id,
-                self.entity_page_size,
+                self.page_rows,
                 self.allocator.clone(),
                 self.entity_allocator.clone(),
             )),
@@ -186,9 +182,10 @@ impl World {
         id
     }
 
+    /// Rows per page, the same in every column of every store.
     #[inline]
-    pub fn entity_page_size(&self) -> usize {
-        self.entity_page_size
+    pub fn page_rows(&self) -> usize {
+        self.page_rows
     }
 
     pub fn store_count(&self) -> usize {
@@ -209,7 +206,7 @@ impl World {
     ///
     /// ```
     /// # use ae_ecs::World;
-    /// let mut world = World::new_custom::<2, 0>();
+    /// let mut world = World::new_custom::<2, 1024>();
     /// let mut view = world.view(1);
     /// view.spawn(());
     /// assert_eq!(view.entity_count(), 1);
@@ -305,6 +302,27 @@ impl World {
         self.components.register_dynamic(desc)
     }
 
+    /// Pair `component` with its `shadow`; see
+    /// [`ComponentRegistry::register_shadow`].
+    ///
+    /// # Panics
+    ///
+    /// As `register_shadow`, and if any store already has an archetype with
+    /// either of them: pairs are registered before such rows exist.
+    pub fn register_shadow(&mut self, component: ComponentId, shadow: ComponentId) {
+        for cell in &mut self.stores {
+            let store = cell.store.get_mut();
+            assert!(
+                store
+                    .archetypes()
+                    .iter()
+                    .all(|a| { a.position_of_id(component).is_none() && a.position_of_id(shadow).is_none() }),
+                "shadow pairs are registered before any archetype holds either component"
+            );
+        }
+        self.components.register_shadow(component, shadow);
+    }
+
     pub fn registry(&self) -> &ComponentRegistry {
         &self.components
     }
@@ -382,17 +400,10 @@ impl World {
         self.allocator.stats()
     }
 
-    /// Whether columns live in a [`MemoryBlock`] rather than on the heap.
-    pub fn uses_memory_block(&self) -> bool {
-        self.allocator.uses_block()
-    }
-
-    /// Run `f` on the world's memory block, if it has one.
-    ///
-    /// `f` runs while the column allocator is locked, so it must not spawn,
-    /// insert or otherwise allocate columns in this world.
-    pub fn inspect_memory_block<R>(&self, f: impl FnOnce(&dyn MemoryBlock) -> R) -> Option<R> {
-        self.allocator.with_block(f)
+    /// Whether columns take pages from a [`PageSource`] rather than the
+    /// heap.
+    pub fn uses_page_source(&self) -> bool {
+        self.allocator.uses_pages()
     }
 
     /// Shrink every store's columns to their lengths and return the memory to

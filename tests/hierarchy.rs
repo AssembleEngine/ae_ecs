@@ -13,7 +13,7 @@ struct Global(f32);
 struct Tag;
 
 fn world() -> World {
-    let mut world = World::new();
+    let mut world = World::new_custom::<1, 4>();
     world.register::<Local>();
     world.register::<Global>();
     world.register::<Tag>();

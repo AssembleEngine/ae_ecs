@@ -58,53 +58,58 @@ flowchart LR
 
 ## Memory
 
-The `World` constructor takes one memory block through a trait, and every store
+The `World` constructor takes a page source through a trait, and every store
 in the world allocates from it.
 
 ```rust
-unsafe trait MemoryBlock: Send + 'static {
-    fn base(&self) -> NonNull<u8>;          // never moves
-    fn len(&self) -> usize;
-    fn resize(&mut self, new_len: usize) -> bool;
+unsafe trait PageSource: Send + Sync {
+    fn page_bytes(&self) -> usize;
+    fn alloc_pages(&self, pages: usize) -> Option<NonNull<u8>>;
+    unsafe fn free_pages(&self, ptr: NonNull<u8>, pages: usize);
 }
 
-let world = World::with_memory::<3, 0>(block);   // 3 stores, vector entities
+let world = World::with_memory::<3, 1024>(pages);   // 3 stores, 1024 rows per page
 ```
 
 The trait is `unsafe` because ae_ecs relies on the implementation's promises:
-the range is valid, used by nothing else, and keeps its contents when it
-grows. ae_ecs ships `ReservedBlock`, a heap buffer that grows up to a fixed
-capacity, for tests and tools.
+the pages are valid, aligned to the page size and handed out once. ae_ecs
+ships `PagePool`, which hands out pages of one range, and `PagePool::reserved`,
+a heap buffer for tests and tools.
 
-- **Growth.** The block is one range that grows at its end; its base never
-  moves. When ae_ecs' own allocation fails, it calls `resize` to ask for more. If
-  `resize` returns `false`, ae_ecs crashes.
-- **AssembleEngine's implementation** maps the whole range up front and maps
-  pages in as needed.
-- **One shared allocator.** It is owned by the world and serves all N stores
-  (W, R and M in the render world), with no fixed share or reservation per
-  store. It can free memory, and freed blocks go back to the shared pool. It
-  is a buddy allocator (power-of-two blocks from 16 bytes, naturally aligned,
-  lowest address reused first), so it is deterministic too. Its free lists live
-  on the host heap; nothing but column bytes is written into the block. Free
-  blocks at the top merge back into the unused tail.
-- **What lives in the block:** entity columns and component columns.
-- **What stays on the host heap:** entity indices, archetype tables and other
-  metadata.
+- **One allocator per memory.** A `PagePool` can serve several worlds and other
+  users of the same memory (`Arc<PagePool>` is a source; `alloc` and `free`
+  work in byte offsets). AssembleEngine has one pool per WASM linear memory,
+  shared by every world's columns, the host's ranges and the guest heap.
+- **Growth.** The pool hands out the lowest free run that fits, or pages from
+  the top of its used part. As the top passes what is usable, it calls its
+  `Grow` hook (AssembleEngine's grows the WASM memory). When the hook refuses,
+  the allocation fails: the byte-level calls return `OutOfMemory`, the others
+  panic.
+- **Freeing.** Freed pages merge with free neighbours, and free pages at the
+  top lower it again.
+- **Inside a world.** Its one column allocator serves all N stores (W, R and M
+  in the render world), with no fixed share per store. A column page of half a
+  source page or more takes whole pages; smaller ones share a page
+  buddy-style, and a page goes back to the source once nothing is in it.
+- **Addresses** depend on what took pages before, so no result may depend on
+  an address.
+- **What lives in the pages:** entity columns and component columns.
+- **What stays on the host heap:** entity indices, archetype tables, the
+  allocators' bookkeeping and other metadata.
 - **`clear()`** drops the data immediately and keeps the capacity.
-- **`compact()`**, on the world or on one store, shrinks every vector and paged
-  column's capacity, down to zero for an empty store. The memory goes back to
-  the shared pool, for example when a game ends.
+- **`compact()`**, on the world or on one store, frees every column's pages
+  past its last row, down to none for an empty store. The pages go back to
+  the source, for example when a game ends.
 
 ```text
- base                                                    len   (grows →)
+ pool base                                               top   (grows →)
   │                                                       │
   ▼                                                       ▼
   ┌──────┬──────┬──────┬──────┬──────┬──────┬──────┬──────┐┄┄┄┄┄┄┄┄┄┐
-  │ W    │ R    │ free │ M    │ W    │ free │ R    │ M    │ resize() │
-  │ page │ page │      │ vec  │ page │      │ page │ page │ on demand│
+  │ W    │ R    │ free │ M    │ heap │ free │ sim  │ M    │ Grow     │
+  │ page │ page │      │ page │ page │      │ page │ page │ on demand│
   └──────┴──────┴──────┴──────┴──────┴──────┴──────┴──────┘┄┄┄┄┄┄┄┄┄┘
-     one shared allocator; blocks of all stores interleave freely
+     one pool per memory; pages of every user interleave freely
 ```
 
 ## Components
@@ -216,8 +221,9 @@ Segment {
 }
 ```
 
-A segment ends at the nearest page boundary among its columns. A vector column
-gives one segment per archetype, and a paged column one per page.
+Every column of a world has the same rows per page (1024 by default, set when
+the world is created), so a segment is one page: its columns' boundaries fall
+on the same rows.
 
 ### Render side: writing into W
 

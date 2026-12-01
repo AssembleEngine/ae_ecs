@@ -1,10 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use ae_ecs::{
-    Archetype, Bundle, Component, ComponentId, ComponentRegistry, ComponentValue, Deferred, Entity, EntityStorage,
-    World,
-};
+use ae_ecs::{Archetype, Bundle, ComponentId, ComponentRegistry, ComponentValue, Deferred, Entity, World};
 
 #[ae_ecs::component]
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
@@ -24,7 +21,7 @@ struct Velocity {
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
 struct Health(i32);
 
-#[ae_ecs::component(page_size = 256)]
+#[ae_ecs::component]
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
 struct Counter(u32);
 
@@ -42,9 +39,6 @@ struct Spawned {
 #[ae_ecs::component]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Id(u32);
-
-#[ae_ecs::entity_storage(page_size = 128)]
-struct Entities;
 
 /// Register every shared test component; components are registered up front.
 fn registered(mut world: World) -> World {
@@ -64,7 +58,7 @@ fn test_pool(threads: usize) -> rayon::ThreadPool {
 
 #[test]
 fn spawn_get_insert_remove_despawn() {
-    let mut world = registered(World::new());
+    let mut world = registered(World::new_custom::<1, 4>());
     let mut view = world.view(0);
     let entity = view.spawn((Position { x: 1.0, y: 2.0 }, Velocity { x: 3.0, y: 4.0 }));
 
@@ -87,7 +81,7 @@ fn spawn_get_insert_remove_despawn() {
 
 #[test]
 fn stale_generation_is_rejected() {
-    let mut world = registered(World::new());
+    let mut world = registered(World::new_custom::<1, 4>());
     let mut view = world.view(0);
     let old = view.spawn((Health(1),));
     assert!(view.despawn(old));
@@ -102,7 +96,7 @@ fn stale_generation_is_rejected() {
 
 #[test]
 fn swap_remove_keeps_other_entities_valid() {
-    let mut world = registered(World::new());
+    let mut world = registered(World::new_custom::<1, 4>());
     let mut view = world.view(0);
     let entities = view.spawn_many(3, |i| (Id(i as u32), Position { x: i as f32, y: 0.0 }));
 
@@ -121,7 +115,7 @@ fn swap_remove_keeps_other_entities_valid() {
 
 #[test]
 fn query_mutates_existing_components_immediately() {
-    let mut world = registered(World::new());
+    let mut world = registered(World::new_custom::<1, 4>());
     let mut view = world.view(0);
     let entities = view.spawn_many(32, |i| (Position { x: i as f32, y: 0.0 }, Velocity { x: 1.0, y: 2.0 }));
 
@@ -142,7 +136,7 @@ fn query_mutates_existing_components_immediately() {
 
 #[test]
 fn parallel_query_mutates_disjoint_rows() {
-    let mut world = registered(World::new());
+    let mut world = registered(World::new_custom::<1, 4>());
     let mut view = world.view(0);
     let entities = view.spawn_many(10_000, |_| (Counter(0),));
 
@@ -159,7 +153,7 @@ fn parallel_query_mutates_disjoint_rows() {
 
 #[test]
 fn deferred_component_add_remove() {
-    let mut world = registered(World::new());
+    let mut world = registered(World::new_custom::<1, 4>());
     let mut view = world.view(0);
     let entity = view.spawn((Health(1),));
 
@@ -176,7 +170,7 @@ fn deferred_component_add_remove() {
 
 #[test]
 fn worldview_runtime_ids_edit_existing_entities_immediately() {
-    let mut world = registered(World::new_custom::<2, 0>());
+    let mut world = registered(World::new_custom::<2, 4>());
     let other = world.view(0).spawn((Health(1),));
     let mut view = world.view(1);
     let health_id = view.component_id::<Health>().unwrap();
@@ -203,7 +197,7 @@ fn worldview_runtime_ids_edit_existing_entities_immediately() {
 
 #[test]
 fn deferred_runtime_ids_edit_existing_and_pending_entities() {
-    let mut world = registered(World::new());
+    let mut world = registered(World::new_custom::<1, 4>());
     let mut view = world.view(0);
     let health_id = view.component_id::<Health>().unwrap();
     let counter_id = view.component_id::<Counter>().unwrap();
@@ -245,7 +239,7 @@ fn deferred_runtime_ids_edit_existing_and_pending_entities() {
 
 #[test]
 fn deferred_runtime_ids_reject_mismatched_values() {
-    let mut world = registered(World::new());
+    let mut world = registered(World::new_custom::<1, 4>());
     let mut view = world.view(0);
     let health_id = view.component_id::<Health>().unwrap();
     let entity = view.spawn((Health(1),));
@@ -269,7 +263,7 @@ fn deferred_runtime_ids_reject_mismatched_values() {
 
 #[test]
 fn appended_query_commands_apply_in_query_order() {
-    let mut world = registered(World::new());
+    let mut world = registered(World::new_custom::<1, 4>());
     let mut view = world.view(0);
     let entity = view.spawn((Health(1),));
 
@@ -293,15 +287,15 @@ fn appended_query_commands_apply_in_query_order() {
 #[test]
 #[should_panic(expected = "cannot merge deferred buffers from different store instances")]
 fn appending_query_commands_from_a_different_world_panics() {
-    let mut first = registered(World::new());
-    let mut second = registered(World::new());
+    let mut first = registered(World::new_custom::<1, 4>());
+    let mut second = registered(World::new_custom::<1, 4>());
     let mut commands = first.view(0).query::<&Health>().each(|_, _, _| {});
     commands.append(second.view(0).query::<&Health>().each(|_, _, _| {}));
 }
 
 #[test]
 fn deferred_despawn_and_spawn() {
-    let mut world = registered(World::new());
+    let mut world = registered(World::new_custom::<1, 4>());
     let mut view = world.view(0);
     let victim = view.spawn((Health(1),));
     let seed = view.spawn(());
@@ -321,7 +315,7 @@ fn deferred_despawn_and_spawn() {
 
 #[test]
 fn pending_spawn_is_created_with_its_final_components() {
-    let mut world = registered(World::new_custom::<2, 0>());
+    let mut world = registered(World::new_custom::<2, 4>());
     let mut view = world.view(1);
     let seed = view.spawn((Seed(42),));
     let deferred = view.query::<&Seed>().each(|entity, seed, ctx| {
@@ -359,7 +353,7 @@ fn pending_spawn_is_created_with_its_final_components() {
 
 #[test]
 fn pending_spawn_without_components_creates_an_empty_entity() {
-    let mut world = registered(World::new());
+    let mut world = registered(World::new_custom::<1, 4>());
     let mut view = world.view(0);
     view.spawn((Seed(42),));
     let deferred = view.query::<&Seed>().each(|entity, _, ctx| {
@@ -381,7 +375,7 @@ fn pending_spawn_without_components_creates_an_empty_entity() {
 
 #[test]
 fn parallel_spawns_are_seed_ordered_and_deterministic() {
-    let mut world = registered(World::new());
+    let mut world = registered(World::new_custom::<1, 4>());
     let mut view = world.view(0);
     let seed_count = 64usize;
     view.spawn_many(seed_count, |i| (Seed(i as u32),));
@@ -427,7 +421,7 @@ fn parallel_spawns_are_seed_ordered_and_deterministic() {
 
 #[test]
 fn bulk_archetype_operations() {
-    let mut world = registered(World::new());
+    let mut world = registered(World::new_custom::<1, 4>());
     let mut view = world.view(0);
     let entities = view.spawn_many(500, |i| (Id(i as u32), Position { x: i as f32, y: 0.0 }));
     assert_eq!(view.entity_count(), 500);
@@ -458,7 +452,7 @@ fn bulk_archetype_operations() {
 
 #[test]
 fn multiple_stores_are_independent() {
-    let mut world = registered(World::new_custom::<2, 0>());
+    let mut world = registered(World::new_custom::<2, 4>());
 
     let e0 = world.view(0).spawn((Position { x: 1.0, y: 0.0 },));
     let e1 = world.view(1).spawn((Velocity { x: 2.0, y: 0.0 },));
@@ -492,7 +486,7 @@ fn clear_drops_values_and_compact_reclaims_memory() {
     }
 
     let drops = Arc::new(AtomicUsize::new(0));
-    let mut world = registered(World::new());
+    let mut world = registered(World::new_custom::<1, 4>());
     world.register::<DropCounter>();
     let mut view = world.view(0);
     let entities = view.spawn_many(128, |_| (DropCounter(drops.clone()),));
@@ -533,7 +527,7 @@ fn replacing_a_component_drops_the_old_value() {
     }
 
     let drops = Arc::new(AtomicUsize::new(0));
-    let mut world = registered(World::new());
+    let mut world = registered(World::new_custom::<1, 4>());
     world.register::<DropCounter>();
     let mut view = world.view(0);
     let entity = view.spawn((DropCounter(drops.clone()),));
@@ -555,7 +549,7 @@ fn dropping_a_world_drops_live_components() {
 
     let drops = Arc::new(AtomicUsize::new(0));
     {
-        let mut world = registered(World::new());
+        let mut world = registered(World::new_custom::<1, 4>());
         world.register::<Bound>();
         world.view(0).spawn_many(64, |_| (Bound(drops.clone()),));
         assert_eq!(drops.load(Ordering::SeqCst), 0);
@@ -565,7 +559,7 @@ fn dropping_a_world_drops_live_components() {
 
 #[test]
 fn deferred_can_be_applied_later() {
-    let mut world = registered(World::new());
+    let mut world = registered(World::new_custom::<1, 4>());
     let mut view = world.view(0);
     let entity = view.spawn((Health(1),));
     let deferred: Deferred = view.query::<&Health>().each(|entity, _, ctx| {
@@ -588,7 +582,7 @@ fn moving_a_component_does_not_drop_it() {
     }
 
     let drops = Arc::new(AtomicUsize::new(0));
-    let mut world = registered(World::new());
+    let mut world = registered(World::new_custom::<1, 4>());
     world.register::<DropCounter>();
     let mut view = world.view(0);
     let entity = view.spawn((DropCounter(drops.clone()), Health(1)));
@@ -613,7 +607,7 @@ fn randomized_transitions_preserve_values() {
         alive: bool,
     }
 
-    let mut world = registered(World::new());
+    let mut world = registered(World::new_custom::<1, 4>());
     let mut view = world.view(0);
     let entities = view.spawn_many(200, |i| (Id(i as u32),));
     let mut expected = vec![
@@ -704,7 +698,7 @@ fn world_can_move_between_threads() {
     fn assert_send<T: Send>() {}
     assert_send::<World>();
 
-    let world = registered(World::new());
+    let world = registered(World::new_custom::<1, 4>());
     let handle = std::thread::spawn(move || {
         let mut world = world;
         let mut view = world.view(0);
@@ -715,20 +709,19 @@ fn world_can_move_between_threads() {
 }
 
 #[test]
-fn per_component_and_entity_page_sizes() {
-    assert_eq!(Position::PAGE_SIZE, 0);
-    assert_eq!(Counter::PAGE_SIZE, 256);
-    assert_eq!(Entities::PAGE_SIZE, 128);
-
-    let mut world = registered(World::new_custom::<2, { Entities::PAGE_SIZE }>());
-    assert_eq!(world.entity_page_size(), 128);
-    assert_eq!(world.view(0).store().entity_page_size(), 128);
+fn rows_per_page_are_the_worlds() {
+    assert_eq!(World::new().page_rows(), ae_ecs::DEFAULT_PAGE_ROWS);
+    let mut world = registered(World::new_custom::<2, 128>());
+    assert_eq!(world.page_rows(), 128);
+    assert_eq!(world.view(0).store().page_rows(), 128);
 
     {
         let mut view = world.view(0);
         let entities = view.spawn_many(4096, |i| (Counter(i as u32),));
         let archetype = view.location(entities[0]).unwrap().archetype;
         assert_eq!(view.archetype(archetype).len(), 4096);
+        // Whole pages of 128 rows: exactly 4096 ids and 4096 counters.
+        assert_eq!(view.store().reserved_bytes(), 4096 * (8 + 4));
         for (i, entity) in entities.iter().enumerate() {
             assert_eq!(view.get::<Counter>(*entity), Some(&Counter(i as u32)));
         }
@@ -739,8 +732,8 @@ fn per_component_and_entity_page_sizes() {
 }
 
 #[test]
-fn serial_queries_cross_mixed_page_boundaries() {
-    #[ae_ecs::component(page_size = 64)]
+fn serial_queries_cross_page_boundaries() {
+    #[ae_ecs::component]
     struct SmallPage(u32);
 
     #[ae_ecs::component]
@@ -764,7 +757,7 @@ fn serial_queries_cross_mixed_page_boundaries() {
         }
     }
 
-    let mut world = registered(World::new_custom::<1, { Entities::PAGE_SIZE }>());
+    let mut world = registered(World::new_custom::<1, 64>());
     world.register::<SmallPage>();
     world.register::<Tag>();
     let mut view = world.view(0);
@@ -803,7 +796,7 @@ fn serial_queries_cross_mixed_page_boundaries() {
 
 #[test]
 fn query_cache_sees_archetypes_created_after_first_query() {
-    let mut world = registered(World::new());
+    let mut world = registered(World::new_custom::<1, 4>());
     let mut view = world.view(0);
 
     // Cache an empty match set before any matching archetype exists.
@@ -832,7 +825,7 @@ fn query_cache_sees_archetypes_created_after_first_query() {
 
 #[test]
 fn clear_does_not_revive_stale_handles() {
-    let mut world = registered(World::new());
+    let mut world = registered(World::new_custom::<1, 4>());
     let mut view = world.view(0);
 
     let first = view.spawn((Health(0),));
@@ -856,7 +849,7 @@ fn clear_does_not_revive_stale_handles() {
 #[test]
 #[should_panic(expected = "deferred buffer belongs to store")]
 fn applying_a_deferred_buffer_to_another_store_panics() {
-    let mut world = registered(World::new_custom::<2, 0>());
+    let mut world = registered(World::new_custom::<2, 4>());
     let _entity = world.view(0).spawn((Health(1),));
     let deferred = world
         .view(0)
@@ -866,7 +859,7 @@ fn applying_a_deferred_buffer_to_another_store_panics() {
 }
 
 fn parallel_spawned_order(threads: usize) -> Vec<(u32, u32)> {
-    let mut world = registered(World::new());
+    let mut world = registered(World::new_custom::<1, 4>());
     let mut view = world.view(0);
     let common_seed = view.spawn(());
     view.spawn_many(1024, |i| (Id(i as u32),));
@@ -896,7 +889,7 @@ fn parallel_spawn_order_is_independent_of_pool_size() {
 
 #[test]
 fn spawn_many_reuses_freed_indices_then_fresh_ones() {
-    let mut world = registered(World::new());
+    let mut world = registered(World::new_custom::<1, 4>());
     let mut view = world.view(0);
     let first = view.spawn_many(4, |i| (Health(i as i32),));
     assert!(view.despawn(first[1]));
@@ -916,7 +909,7 @@ fn spawn_many_reuses_freed_indices_then_fresh_ones() {
 
 #[test]
 fn spawn_many_factory_panic_leaves_no_partial_row() {
-    let mut world = registered(World::new());
+    let mut world = registered(World::new_custom::<1, 4>());
     let mut view = world.view(0);
 
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -955,7 +948,7 @@ fn panicking_bundle_rolls_back_the_row_and_entity() {
         }
     }
 
-    let mut world = registered(World::new());
+    let mut world = registered(World::new_custom::<1, 4>());
     let mut view = world.view(0);
 
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -978,9 +971,9 @@ fn panicking_bundle_rolls_back_the_row_and_entity() {
 
 #[test]
 fn deferred_query_commands_are_bound_to_the_original_world() {
-    let mut source = registered(World::new());
+    let mut source = registered(World::new_custom::<1, 4>());
     let source_entity = source.view(0).spawn((Health(1),));
-    let mut target = registered(World::new());
+    let mut target = registered(World::new_custom::<1, 4>());
     let target_entity = target.view(0).spawn((Health(2),));
     assert_eq!(source_entity, target_entity);
 
@@ -1013,7 +1006,7 @@ fn clear_and_archetype_despawn_finish_cleanup_after_a_drop_panic() {
         }
     }
 
-    #[ae_ecs::component(page_size = 2)]
+    #[ae_ecs::component]
     struct DropCounter(Arc<AtomicUsize>);
 
     impl Drop for DropCounter {
@@ -1024,7 +1017,8 @@ fn clear_and_archetype_despawn_finish_cleanup_after_a_drop_panic() {
 
     for full_clear in [false, true] {
         let drops = Arc::new(AtomicUsize::new(0));
-        let mut world = registered(World::new());
+        // Two rows per page: the three rows span two pages.
+        let mut world = registered(World::new_custom::<1, 2>());
         world.register::<PanicOnce>();
         world.register::<DropCounter>();
         let mut view = world.view(0);
@@ -1061,23 +1055,24 @@ fn clear_and_archetype_despawn_finish_cleanup_after_a_drop_panic() {
 
 #[test]
 fn failed_column_reservation_leaves_entity_metadata_unchanged() {
-    #[ae_ecs::component(page_size = 1usize << (usize::BITS - 1))]
-    struct UnallocatablePage(u16);
+    // A page of four rows (128 KiB) is more than the whole block.
+    #[ae_ecs::component]
+    struct UnallocatablePage([u64; 4096]);
 
-    let mut world = registered(World::new());
+    let mut world = registered(World::with_memory::<1, 4>(ae_ecs::PagePool::reserved(64 << 10)));
     world.register::<UnallocatablePage>();
     let mut view = world.view(0);
     let existing = view.spawn((Health(1),));
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        view.insert(existing, UnallocatablePage(1));
+        view.insert(existing, UnallocatablePage([1; 4096]));
     }));
     assert!(result.is_err());
     assert_eq!(view.get::<Health>(existing), Some(&Health(1)));
     assert!(view.query::<&UnallocatablePage>().is_empty());
 
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let value = UnallocatablePage(2);
-        assert_eq!(value.0, 2);
+        let value = UnallocatablePage([2; 4096]);
+        assert_eq!(value.0[0], 2);
         view.spawn((Health(2), value));
     }));
     assert!(result.is_err());
@@ -1090,7 +1085,7 @@ fn failed_column_reservation_leaves_entity_metadata_unchanged() {
 
 #[test]
 fn deferred_edits_skip_entities_despawned_earlier_in_the_buffer() {
-    let mut world = registered(World::new());
+    let mut world = registered(World::new_custom::<1, 4>());
     let mut view = world.view(0);
     let doomed = view.spawn((Seed(0),));
     let survivor = view.spawn((Seed(1),));
@@ -1114,7 +1109,7 @@ fn deferred_edits_skip_entities_despawned_earlier_in_the_buffer() {
 }
 
 fn spawned_order_after_swap_remove(parallel: bool) -> Vec<(u32, u32)> {
-    let mut world = registered(World::new());
+    let mut world = registered(World::new_custom::<1, 4>());
     let mut view = world.view(0);
     let seed = view.spawn((Seed(0),));
     let entities = view.spawn_many(4, |i| (Seed(i as u32 + 1),));
@@ -1153,7 +1148,7 @@ fn serial_and_parallel_queries_apply_commands_in_the_same_order() {
 
 #[test]
 fn parallel_query_visits_every_row_once_across_uneven_archetypes() {
-    let mut world = registered(World::new());
+    let mut world = registered(World::new_custom::<1, 4>());
     let mut view = world.view(0);
     // Archetypes far smaller than one task, a little over one task, and many
     // tasks, so some threads get no share and others get several.

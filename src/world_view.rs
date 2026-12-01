@@ -261,7 +261,7 @@ impl<'w> WorldView<'w> {
     }
 
     /// [`Self::spawn_bytes`], returning [`OutOfMemory`] instead of panicking
-    /// when the row does not fit in the world's memory block. Then nothing
+    /// when the world's page source has no room for the row. Then nothing
     /// changes: no entity id is taken and no row is added.
     ///
     /// # Panics
@@ -645,6 +645,22 @@ impl<'w> WorldView<'w> {
     /// shared allocator. See [`Store::compact`].
     pub fn compact(&mut self) {
         self.store_mut().compact();
+    }
+
+    // ------------------------------------------------------------------
+    // Shadows
+    // ------------------------------------------------------------------
+
+    /// Copy every component into its shadow. See [`Store::snapshot_shadows`].
+    pub fn snapshot_shadows(&mut self) {
+        self.store_mut().snapshot_shadows();
+    }
+
+    /// Make `entity`'s shadow of `component` equal to it. See
+    /// [`Store::sync_shadow`].
+    pub fn sync_shadow(&mut self, entity: Entity, component: ComponentId) -> bool {
+        let (store, registry) = self.parts();
+        store.sync_shadow(registry, entity, component)
     }
 }
 

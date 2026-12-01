@@ -111,15 +111,8 @@ unsafe fn build_segments(
     end: usize,
 ) -> Vec<Segment> {
     let columns = archetype.columns();
-    let selected = || positions.iter().map(|(_, position)| &columns[*position]);
-    // Page sizes are powers of two, so the smallest page's boundaries
-    // include every other column's.
-    let page = std::iter::once(archetype.entities())
-        .chain(selected())
-        .map(Column::page_size)
-        .filter(|size| *size > 0)
-        .min()
-        .unwrap_or(0);
+    // Every column has the same rows per page.
+    let page = archetype.page_rows();
     let span = |column: &Column, row: usize, rows: usize| RawSpan {
         // SAFETY: the caller guarantees the row is within capacity.
         ptr: NonNull::new(unsafe { column.ptr_unchecked(row) }).expect("column pointer"),
@@ -128,10 +121,7 @@ unsafe fn build_segments(
     let mut segments = Vec::new();
     let mut row = start;
     while row < end {
-        let stop = match row.checked_div(page) {
-            Some(page_index) => end.min((page_index + 1) * page),
-            None => end,
-        };
+        let stop = end.min((row / page + 1) * page);
         let rows = stop - row;
         segments.push(Segment {
             first_row: row,

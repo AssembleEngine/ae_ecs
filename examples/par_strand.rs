@@ -14,7 +14,7 @@ struct Position {
     y: f32,
 }
 
-#[ae_ecs::component(page_size = 256)]
+#[ae_ecs::component]
 #[derive(Default, Clone, Copy)]
 struct Velocity {
     x: f32,

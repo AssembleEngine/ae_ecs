@@ -46,6 +46,8 @@ pub struct Archetype {
     transitions: IdMap<ComponentId, ArchetypeId>,
     entities: Column,
     columns: Vec<Column>,
+    /// Column positions of each `(component, shadow)` pair in the signature.
+    shadow_pairs: Vec<(usize, usize)>,
     len: usize,
     // The smallest capacity across the entity and component columns.
     capacity: usize,
@@ -58,7 +60,7 @@ impl Archetype {
         registry: &ComponentRegistry,
         allocator: &Arc<ColumnAllocator>,
         entity_allocator: &Arc<ColumnAllocator>,
-        entity_page_size: usize,
+        page_rows: usize,
     ) -> Self {
         let mut component_ids = Vec::with_capacity(signature.len());
         let mut type_ids = Vec::with_capacity(signature.len());
@@ -67,14 +69,15 @@ impl Archetype {
             let info = registry.info(*component_id);
             component_ids.push(*component_id);
             type_ids.push(info.type_id);
-            columns.push(Column::new(allocator, info.layout, info.page_size, info.drop_fn));
+            columns.push(Column::new(allocator, info.layout, page_rows, info.drop_fn));
         }
-        let entities = Column::new(
-            entity_allocator,
-            std::alloc::Layout::new::<Entity>(),
-            entity_page_size,
-            None,
-        );
+        let entities = Column::new(entity_allocator, std::alloc::Layout::new::<Entity>(), page_rows, None);
+        let position = |id: ComponentId| component_ids.binary_search(&id).ok();
+        let shadow_pairs = registry
+            .shadows()
+            .iter()
+            .filter_map(|&(component, shadow)| Some((position(component)?, position(shadow)?)))
+            .collect();
         Self {
             id,
             signature,
@@ -83,6 +86,7 @@ impl Archetype {
             transitions: IdMap::default(),
             entities,
             columns,
+            shadow_pairs,
             len: 0,
             capacity: 0,
         }
@@ -173,16 +177,53 @@ impl Archetype {
         self.entities.element_size() + components
     }
 
-    /// The largest page size, in rows, across the entity and component
-    /// columns, or 0 if every column is a contiguous vector. Page sizes are
-    /// powers of two, so a row that is a multiple of this starts a page in
-    /// every paged column.
-    pub(crate) fn row_page_size(&self) -> usize {
-        std::iter::once(&self.entities)
-            .chain(&self.columns)
-            .map(Column::page_size)
-            .max()
-            .unwrap_or(0)
+    /// Rows per page, the same in every column: a row that is a multiple of
+    /// this starts a page in all of them.
+    pub fn page_rows(&self) -> usize {
+        self.entities.page_rows()
+    }
+
+    /// Copy each component that has a shadow into its shadow at `row`, which
+    /// may be past the length but must be below the capacity, for the pairs
+    /// whose shadow `fresh` accepts.
+    ///
+    /// # Safety
+    ///
+    /// The component columns of `row` must be written.
+    pub(crate) unsafe fn fill_shadows(&self, row: usize, mut fresh: impl FnMut(ComponentId) -> bool) {
+        for &(component, shadow) in &self.shadow_pairs {
+            if fresh(self.component_ids[shadow]) {
+                let (from, to) = (&self.columns[component], &self.columns[shadow]);
+                unsafe {
+                    ptr::copy_nonoverlapping(from.ptr_unchecked(row), to.ptr_unchecked(row), from.element_size())
+                };
+            }
+        }
+    }
+
+    /// Copy every component that has a shadow into its shadow, one copy per
+    /// page.
+    pub(crate) fn snapshot_shadows(&mut self) {
+        let len = self.len;
+        for &(component, shadow) in &self.shadow_pairs {
+            let (from, to) = (&self.columns[component], &self.columns[shadow]);
+            let (rows, size) = (from.page_rows(), from.element_size());
+            for (page, (src, dst)) in from.pages().iter().zip(to.pages()).enumerate() {
+                let first = page * rows;
+                if first >= len {
+                    break;
+                }
+                let n = (len - first).min(rows);
+                // SAFETY: both pages hold `rows` elements of `size` bytes, the
+                // first `n` rows are live, and the columns are distinct.
+                unsafe { ptr::copy_nonoverlapping(src.as_ptr(), dst.as_ptr(), n * size) };
+            }
+        }
+    }
+
+    /// Whether the archetype has shadow pairs.
+    pub fn has_shadows(&self) -> bool {
+        !self.shadow_pairs.is_empty()
     }
 
     #[inline]
@@ -506,7 +547,7 @@ pub struct Store {
     pub(crate) queries: QueryRepository,
     pub(crate) query_matches: QueryMatchCache,
     pub(crate) hierarchy: Hierarchy,
-    entity_page_size: usize,
+    page_rows: usize,
     // Declared last: columns free into them when the archetypes drop.
     allocator: Arc<ColumnAllocator>,
     entity_allocator: Arc<ColumnAllocator>,
@@ -515,14 +556,11 @@ pub struct Store {
 impl Store {
     pub(crate) fn new(
         id: StoreId,
-        entity_page_size: usize,
+        page_rows: usize,
         allocator: Arc<ColumnAllocator>,
         entity_allocator: Arc<ColumnAllocator>,
     ) -> Self {
-        assert!(
-            entity_page_size == 0 || entity_page_size.is_power_of_two(),
-            "entity store page size must be 0 or a power of two"
-        );
+        assert!(page_rows.is_power_of_two(), "rows per page must be a power of two");
         let mut entities = Vec::with_capacity(16);
         // Index 0 is reserved so Entity::NULL can never be a valid entity.
         entities.push(EntityMeta::dead(0));
@@ -542,7 +580,7 @@ impl Store {
             queries: QueryRepository::new(),
             query_matches: QueryMatchCache::default(),
             hierarchy: Hierarchy::new(),
-            entity_page_size,
+            page_rows,
             allocator,
             entity_allocator,
         }
@@ -553,9 +591,10 @@ impl Store {
         self.id
     }
 
+    /// Rows per page, the same in every column.
     #[inline]
-    pub fn entity_page_size(&self) -> usize {
-        self.entity_page_size
+    pub fn page_rows(&self) -> usize {
+        self.page_rows
     }
 
     /// Bytes of column memory held by this store's archetypes.
@@ -594,6 +633,8 @@ impl Store {
         signature: Signature,
         registry: &ComponentRegistry,
     ) -> ArchetypeId {
+        // An archetype with a component also has its shadow.
+        let signature = registry.with_shadows(signature);
         if let Some(id) = self.signature_map.get(&signature) {
             return *id;
         }
@@ -604,7 +645,7 @@ impl Store {
             registry,
             &self.allocator,
             &self.entity_allocator,
-            self.entity_page_size,
+            self.page_rows,
         );
         self.archetypes.push(archetype);
         self.signature_map.insert(signature, id);
@@ -629,7 +670,22 @@ impl Store {
         match change {
             ColumnChange::Add(position) => ids.insert(position, component),
             ColumnChange::Remove(position) => {
+                if let Some(owner) = registry.shadowed_by(component) {
+                    assert!(
+                        ids.binary_search(&owner).is_err(),
+                        "`{}` is the shadow of `{}`: remove that instead",
+                        registry.info(component).name,
+                        registry.info(owner).name
+                    );
+                }
                 ids.remove(position);
+                // Removing a component removes its shadow.
+                if let Some(at) = registry
+                    .shadow_of(component)
+                    .and_then(|shadow| ids.binary_search(&shadow).ok())
+                {
+                    ids.remove(at);
+                }
             }
         }
         // Inserting at the binary search position or removing an existing ID
@@ -769,6 +825,8 @@ impl Store {
         };
         guard.archetype.write_entity(row, entity);
         initialize(guard.archetype, row);
+        // A new row's shadows start as its components.
+        unsafe { guard.archetype.fill_shadows(row, |_| true) };
         guard.meta.location = Some(Location {
             archetype: archetype_id,
             row,
@@ -805,7 +863,10 @@ impl Store {
                 let row = archetype.len;
                 // SAFETY: capacity was reserved for every row; positions come
                 // from this archetype; `write_at` does not panic.
-                unsafe { bundle.write_at(archetype, &positions, row) };
+                unsafe {
+                    bundle.write_at(archetype, &positions, row);
+                    archetype.fill_shadows(row, |_| true);
+                }
                 let entity = self.alloc_entity();
                 let archetype = &mut self.archetypes[index];
                 unsafe {
@@ -899,6 +960,7 @@ impl Store {
             // archetype; `write_at` does not panic.
             unsafe {
                 bundle.write_at(commit.archetype, positions, row);
+                commit.archetype.fill_shadows(row, |_| true);
                 ptr::write(commit.archetype.entities.ptr_unchecked(row) as *mut Entity, entity);
             }
             metas.push(EntityMeta {
@@ -978,7 +1040,7 @@ impl Store {
         };
         let change = ColumnChange::Add(position);
         let target = self.transition_target(location.archetype, component_id, change, registry);
-        self.transition(entity, location, target, change, |ptr| unsafe {
+        self.transition(entity, location, target, change, component_id, |ptr| unsafe {
             ptr::write(ptr.cast::<T>(), value);
         })
         .unwrap_or_else(|error| panic!("{error}"));
@@ -996,7 +1058,7 @@ impl Store {
         };
         let change = ColumnChange::Remove(position);
         let target = self.transition_target(location.archetype, T::ID, change, registry);
-        self.transition(entity, location, target, change, |_| {})
+        self.transition(entity, location, target, change, T::ID, |_| {})
             .unwrap_or_else(|error| panic!("{error}"));
     }
 
@@ -1028,7 +1090,7 @@ impl Store {
         };
         let change = ColumnChange::Remove(position);
         let target = self.transition_target(location.archetype, component_id, change, registry);
-        self.transition(entity, location, target, change, |_| {})
+        self.transition(entity, location, target, change, component_id, |_| {})
     }
 
     pub fn has<T: Component>(&self, entity: Entity) -> bool {
@@ -1106,7 +1168,7 @@ impl Store {
         };
         let change = ColumnChange::Add(position);
         let target = self.transition_target(location.archetype, id, change, registry);
-        self.transition(entity, location, target, change, |ptr| unsafe {
+        self.transition(entity, location, target, change, id, |ptr| unsafe {
             copy_bytes(ptr, bytes);
         })
     }
@@ -1156,6 +1218,7 @@ impl Store {
         location: Location,
         target_id: ArchetypeId,
         change: ColumnChange,
+        component: ComponentId,
         init_added: impl FnOnce(*mut u8),
     ) -> Result<(), OutOfMemory> {
         let source_id = location.archetype;
@@ -1170,28 +1233,32 @@ impl Store {
         let target_row = target.push_reserved_row();
         target.write_entity(target_row, entity);
 
-        let (source_before, source_after, target_before, target_after, removed) = match change {
-            ColumnChange::Add(position) => {
-                let (before, after) = target.columns.split_at(position);
-                let (added, after) = after.split_first().expect("added column must exist");
-                init_added(unsafe { added.ptr(target_row) });
-                let (source_before, source_after) = source.columns.split_at(position);
-                (source_before, source_after, before, after, None)
+        // Columns both archetypes have move; the added component is
+        // initialized; a shadow that comes with it is filled from it.
+        let mut init_added = Some(init_added);
+        let mut from = 0;
+        for (position, id) in target.component_ids.iter().enumerate() {
+            while from < source.component_ids.len() && source.component_ids[from] < *id {
+                from += 1;
             }
-            ColumnChange::Remove(position) => {
-                let (before, after) = source.columns.split_at(position);
-                let (_, after) = after.split_first().expect("removed column must exist");
-                let (target_before, target_after) = target.columns.split_at(position);
-                (before, after, target_before, target_after, Some(position))
-            }
-        };
-        for (source_columns, target_columns) in [(source_before, target_before), (source_after, target_after)] {
-            for (source, target) in source_columns.iter().zip(target_columns) {
-                unsafe {
-                    crate::column::copy_element(source.ptr(source_row), target.ptr(target_row), source.element_size());
+            let to = unsafe { target.columns[position].ptr(target_row) };
+            if source.component_ids.get(from) == Some(id) {
+                let column = &source.columns[from];
+                unsafe { crate::column::copy_element(column.ptr(source_row), to, column.element_size()) };
+            } else if *id == component {
+                if let Some(init) = init_added.take() {
+                    init(to);
                 }
             }
         }
+        if target.has_shadows() {
+            // SAFETY: every component column of the row is written.
+            unsafe { target.fill_shadows(target_row, |shadow| source.position_of_id(shadow).is_none()) };
+        }
+        let removed = match change {
+            ColumnChange::Add(_) => None,
+            ColumnChange::Remove(position) => Some(position),
+        };
 
         // Detach the source row before running any destructor. The removed
         // row's bytes stay one past the new length, so common components that
@@ -1309,6 +1376,36 @@ impl Store {
             archetype.compact();
         }
         self.hierarchy.shrink();
+    }
+
+    /// Copy every component that has a shadow into its shadow, in every
+    /// archetype: one copy per page and pair. Call it where the shadows are
+    /// to hold the values as they are now (for example at the start of a
+    /// tick, so they hold the previous tick's at its end).
+    pub fn snapshot_shadows(&mut self) {
+        for archetype in &mut self.archetypes {
+            if archetype.has_shadows() {
+                archetype.snapshot_shadows();
+            }
+        }
+    }
+
+    /// Copy `entity`'s `component` into its shadow, so the two are equal (a
+    /// teleport: nothing to interpolate from). Returns false when the entity
+    /// is dead, lacks the component, or the component has no shadow.
+    pub fn sync_shadow(&mut self, registry: &ComponentRegistry, entity: Entity, component: ComponentId) -> bool {
+        let (Some(location), Some(shadow)) = (self.location(entity), registry.shadow_of(component)) else {
+            return false;
+        };
+        let archetype = &self.archetypes[location.archetype.0 as usize];
+        let (Some(from), Some(to)) = (archetype.position_of_id(component), archetype.position_of_id(shadow)) else {
+            return false;
+        };
+        let (from, to) = (archetype.column_at(from), archetype.column_at(to));
+        // SAFETY: the row is live in both columns, which are distinct and
+        // share a layout.
+        unsafe { ptr::copy_nonoverlapping(from.ptr(location.row), to.ptr(location.row), from.element_size()) };
+        true
     }
 
     pub(crate) fn id_source(&self) -> IdSource {

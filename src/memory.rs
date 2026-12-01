@@ -1,107 +1,328 @@
-//! Column memory: the global heap, or one caller-provided growable block.
+//! Column memory: the global heap, or pages from a [`PageSource`].
 //!
 //! A [`World`](crate::World) owns one [`ColumnAllocator`] that every store in it
-//! allocates entity and component columns from. With no [`MemoryBlock`] the
-//! allocator uses the Rust global heap. With a block, it runs a deterministic
-//! buddy allocator over that block:
+//! allocates entity and component columns from. With no page source the
+//! allocator uses the Rust global heap. With one, column memory comes from the
+//! source in whole pages:
 //!
-//! * Blocks are powers of two, from 16 bytes up, naturally aligned relative to
-//!   the first 4 KiB boundary of the block, so any alignment up to 4096 works.
-//! * Free blocks are kept on the host heap, one ordered set per size, and the
-//!   lowest address is reused first. Nothing is ever written into the block
-//!   except column data, because the block is shared with a WASM guest.
-//! * A freed block merges with its free buddy, and free blocks at the top are
-//!   given back to the unused tail, so freeing everything empties the block.
-//! * When the tail is too small, the allocator calls [`MemoryBlock::resize`]. If
-//!   that fails, the allocation fails with [`OutOfMemory`] and changes
-//!   nothing. The `try_` calls of [`WorldView`](crate::WorldView) return it;
-//!   every other call panics with its message.
+//! * A request of more than half a page takes whole pages, as many as it
+//!   needs, straight from the source; freeing it gives them back.
+//! * A smaller request (a column page of tiny elements, or few rows per page)
+//!   takes a block inside a page: blocks are powers of two from 16 bytes up,
+//!   split and merged buddy-style, and a page whose blocks are all free goes
+//!   back to the source. Free blocks are kept on the host heap.
+//! * Nothing is ever written into the pages except column data, because they
+//!   may be shared with a WASM guest.
+//! * When the source has no pages left, the allocation fails with
+//!   [`OutOfMemory`] and changes nothing. The `try_` calls of
+//!   [`WorldView`](crate::WorldView) return it; every other call panics with
+//!   its message.
+//!
+//! [`PagePool`] is a page source over one reserved range that is used, and
+//! grown, only as far as its pages need.
 
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::mem::MaybeUninit;
 use std::ptr::NonNull;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// One contiguous range of memory that grows at its end.
-///
-/// ae_ecs places every entity and component column of a world in it. Indices,
-/// archetype tables and other metadata stay on the host heap.
+/// Whole pages of memory for column data.
 ///
 /// # Safety
 ///
 /// Implementations promise that:
 ///
-/// * [`base`](Self::base) never changes;
-/// * the bytes `base .. base + len()` are valid for reads and writes, from any
-///   thread, and nothing but ae_ecs uses them while the world is alive;
-/// * after [`resize`](Self::resize) returns `true`, `len()` is the new length
-///   and the whole new range is valid on the same terms. Bytes that were
-///   already inside the range keep their contents.
-pub unsafe trait MemoryBlock: Send + 'static {
-    /// Start of the range. It never moves.
-    fn base(&self) -> NonNull<u8>;
-    /// Bytes currently usable from [`base`](Self::base).
-    fn len(&self) -> usize;
-    /// Grow (or shrink) the usable range to `new_len` bytes. Returns `false`
-    /// if that is not possible, in which case the range must stay as it was.
-    fn resize(&mut self, new_len: usize) -> bool;
-
-    fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
+/// * [`page_bytes`](Self::page_bytes) is a power of two of at least 4096 and
+///   never changes;
+/// * a pointer from [`alloc_pages`](Self::alloc_pages) is aligned to
+///   `page_bytes` and its `pages * page_bytes` bytes are valid for reads and
+///   writes from any thread, used by nothing else, until they are freed;
+/// * [`free_pages`](Self::free_pages) takes back exactly what one
+///   `alloc_pages` gave.
+pub unsafe trait PageSource: Send + Sync + 'static {
+    /// Bytes per page.
+    fn page_bytes(&self) -> usize;
+    /// `pages` contiguous pages, or `None` when there is no room.
+    fn alloc_pages(&self, pages: usize) -> Option<NonNull<u8>>;
+    /// Give back pages from [`PageSource::alloc_pages`].
+    ///
+    /// # Safety
+    ///
+    /// `ptr` and `pages` must be exactly what one `alloc_pages` call returned
+    /// and was asked for, not freed yet, and not used again.
+    unsafe fn free_pages(&self, ptr: NonNull<u8>, pages: usize);
 }
 
-/// A heap buffer reserved once, used as a growable [`MemoryBlock`].
+/// Grows the memory behind a [`PagePool`]: called with the number of bytes
+/// from the pool's base that must be usable; returns whether they are.
+pub type Grow = Box<dyn Fn(usize) -> bool + Send + Sync>;
+
+/// A [`PageSource`] over one reserved range of memory.
 ///
-/// It models a reserved address range that is committed on demand, as
-/// AssembleEngine does with WASM linear memory: `resize` succeeds up to the
-/// capacity given at construction and fails beyond it.
-pub struct ReservedBlock {
-    buffer: Box<[MaybeUninit<u8>]>,
+/// Pages are handed out from the lowest free run that fits, or from the top of
+/// the part used so far, which grows (through the [`Grow`] hook, when there is
+/// one) only as far as the top needs. Freed pages merge with free neighbours,
+/// and free pages at the top lower it again. Its bookkeeping lives on the host
+/// heap; nothing is written into the range.
+///
+/// Besides the [`PageSource`] interface for ae_ecs, [`PagePool::alloc`] and
+/// [`PagePool::free`] work in byte offsets from the base, for other users of
+/// the same range (such as a WASM guest's heap).
+pub struct PagePool {
+    base: NonNull<u8>,
+    capacity: usize,
+    page: usize,
+    grow: Option<Grow>,
+    state: Mutex<PoolState>,
+    // Keeps the memory alive: the boxed buffer of `PagePool::reserved`, or
+    // whatever the caller hands to `PagePool::new`.
+    _owner: Box<dyn Send + Sync>,
+}
+
+#[derive(Default)]
+struct PoolState {
+    /// End of the used part, in bytes from the base.
+    top: usize,
+    /// Bytes from the base known to be usable (grown).
     len: usize,
+    /// Free runs below the top: offset -> pages.
+    free: BTreeMap<usize, usize>,
+    /// Bytes in pages handed out.
+    used: usize,
+    /// Pages are refused past this many bytes from the base.
+    limit: usize,
 }
 
-impl ReservedBlock {
-    /// Reserve `capacity` bytes, of which none are usable yet.
-    pub fn new(capacity: usize) -> Self {
-        Self::with_len(capacity, 0)
-    }
+// SAFETY: `base` is an address into memory the pool owns or was promised;
+// the state is behind a lock and the hook is `Send + Sync`.
+unsafe impl Send for PagePool {}
+unsafe impl Sync for PagePool {}
 
-    /// Reserve `capacity` bytes, of which the first `len` are usable.
-    pub fn with_len(capacity: usize, len: usize) -> Self {
-        assert!(len <= capacity, "block length exceeds its capacity");
-        let mut buffer = Vec::with_capacity(capacity);
-        buffer.resize(capacity, MaybeUninit::uninit());
+/// Byte counts of a [`PagePool`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PoolStats {
+    /// Bytes in pages handed out.
+    pub used: usize,
+    /// End of the used part, free runs below it included.
+    pub top: usize,
+    /// Bytes from the base the memory has grown to.
+    pub len: usize,
+}
+
+impl PagePool {
+    /// A pool over `capacity` bytes from `base`, in pages of `page_bytes`.
+    /// The first `len` bytes are usable already; the rest become usable
+    /// through `grow` as the top passes them (with no hook, they never do).
+    ///
+    /// # Safety
+    ///
+    /// `base .. base + capacity` must be reserved for the pool alone and stay
+    /// so while `owner` lives, the bytes below `len` and those `grow` reports
+    /// usable must be valid for reads and writes from any thread, and `base`
+    /// must be aligned to `page_bytes`.
+    pub unsafe fn new(
+        base: NonNull<u8>,
+        capacity: usize,
+        page_bytes: usize,
+        len: usize,
+        grow: Option<Grow>,
+        owner: Box<dyn Send + Sync>,
+    ) -> Self {
+        assert!(
+            page_bytes.is_power_of_two() && page_bytes >= MAX_ALIGN,
+            "pages are a power of two of at least {MAX_ALIGN} bytes"
+        );
+        assert!(
+            (base.as_ptr() as usize).is_multiple_of(page_bytes),
+            "the pool's base is aligned to a page"
+        );
+        let capacity = capacity / page_bytes * page_bytes;
         Self {
-            buffer: buffer.into_boxed_slice(),
-            len,
+            base,
+            capacity,
+            page: page_bytes,
+            grow,
+            state: Mutex::new(PoolState {
+                len: len.min(capacity),
+                limit: capacity,
+                ..PoolState::default()
+            }),
+            _owner: owner,
         }
     }
 
+    /// A pool over a heap buffer of `capacity` bytes in 4 KiB pages, for
+    /// tests and tools.
+    pub fn reserved(capacity: usize) -> Self {
+        const PAGE: usize = 4096;
+        struct Buffer(NonNull<u8>, Layout);
+        // SAFETY: the buffer is plain memory the pool owns.
+        unsafe impl Send for Buffer {}
+        unsafe impl Sync for Buffer {}
+        impl Drop for Buffer {
+            fn drop(&mut self) {
+                if self.1.size() > 0 {
+                    unsafe { dealloc(self.0.as_ptr(), self.1) };
+                }
+            }
+        }
+        let capacity = capacity.next_multiple_of(PAGE);
+        let layout = Layout::from_size_align(capacity, PAGE).expect("pool layout");
+        let base = if capacity == 0 {
+            NonNull::new(PAGE as *mut u8).unwrap()
+        } else {
+            // SAFETY: the size is non-zero.
+            NonNull::new(unsafe { alloc(layout) }).unwrap_or_else(|| handle_alloc_error(layout))
+        };
+        // SAFETY: the buffer is the pool's alone and lives as long as it.
+        unsafe { Self::new(base, capacity, PAGE, capacity, None, Box::new(Buffer(base, layout))) }
+    }
+
+    pub fn base(&self) -> NonNull<u8> {
+        self.base
+    }
+
+    /// Bytes the pool spans from its base.
     pub fn capacity(&self) -> usize {
-        self.buffer.len()
+        self.capacity
+    }
+
+    /// Whether `ptr` is inside the pool's range.
+    pub fn contains(&self, ptr: *const u8) -> bool {
+        let (base, ptr) = (self.base.as_ptr() as usize, ptr as usize);
+        ptr >= base && ptr - base < self.capacity
+    }
+
+    /// Refuse pages past `bytes` from the base (as if the memory could not
+    /// grow there); pages already handed out stay. For tests of a full pool.
+    pub fn set_limit(&self, bytes: usize) {
+        self.lock().limit = bytes.min(self.capacity);
+    }
+
+    pub fn stats(&self) -> PoolStats {
+        let s = self.lock();
+        PoolStats {
+            used: s.used,
+            top: s.top,
+            len: s.len,
+        }
+    }
+
+    /// `bytes` rounded up to whole pages, at a page-aligned offset from the
+    /// base, or `None` when the pool has no room for them.
+    pub fn alloc(&self, bytes: usize) -> Option<usize> {
+        let size = bytes.max(1).checked_next_multiple_of(self.page)?;
+        let mut s = self.lock();
+        // The lowest free run that fits.
+        let run = s
+            .free
+            .iter()
+            .find(|(_, pages)| **pages * self.page >= size)
+            .map(|(o, p)| (*o, *p));
+        let offset = match run {
+            Some((offset, pages)) => {
+                s.free.remove(&offset);
+                let rest = pages - size / self.page;
+                if rest > 0 {
+                    s.free.insert(offset + size, rest);
+                }
+                offset
+            }
+            None => {
+                let offset = s.top;
+                let end = offset.checked_add(size)?;
+                if end > s.limit {
+                    return None;
+                }
+                if end > s.len {
+                    match &self.grow {
+                        Some(grow) if grow(end) => s.len = end,
+                        _ => return None,
+                    }
+                }
+                s.top = end;
+                offset
+            }
+        };
+        s.used += size;
+        Some(offset)
+    }
+
+    /// Give back `bytes` at `offset`, from [`PagePool::alloc`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the pages overlap free ones or lie past the top.
+    pub fn free(&self, offset: usize, bytes: usize) {
+        let size = bytes.max(1).next_multiple_of(self.page);
+        let mut s = self.lock();
+        assert!(
+            offset.is_multiple_of(self.page) && offset + size <= s.top,
+            "pages freed outside the pool's used part"
+        );
+        let below = s.free.range(..=offset).next_back().map(|(o, p)| (*o, *p));
+        let above = s.free.range(offset..).next().map(|(o, p)| (*o, *p));
+        assert!(
+            below.is_none_or(|(o, p)| o + p * self.page <= offset) && above.is_none_or(|(o, _)| o >= offset + size),
+            "pages freed twice"
+        );
+        s.used -= size;
+        let (mut start, mut end) = (offset, offset + size);
+        if let Some((o, _)) = below.filter(|(o, p)| o + p * self.page == offset) {
+            s.free.remove(&o);
+            start = o;
+        }
+        if let Some((o, p)) = above.filter(|(o, _)| *o == end) {
+            s.free.remove(&o);
+            end = o + p * self.page;
+        }
+        if end == s.top {
+            s.top = start;
+        } else {
+            s.free.insert(start, (end - start) / self.page);
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, PoolState> {
+        // Every change happens after the checks that can panic, so a poisoned
+        // lock still guards a consistent state.
+        self.state.lock().unwrap_or_else(|poison| poison.into_inner())
     }
 }
 
-// SAFETY: the buffer is owned, never reallocated, and only handed to ae_ecs.
-unsafe impl MemoryBlock for ReservedBlock {
-    fn base(&self) -> NonNull<u8> {
-        NonNull::new(self.buffer.as_ptr() as *mut u8).expect("boxed slice pointer is non-null")
+// SAFETY: pages come from the range the pool was promised, aligned to the
+// page size (the base is, and offsets are whole pages), each handed out once.
+unsafe impl PageSource for PagePool {
+    fn page_bytes(&self) -> usize {
+        self.page
     }
 
-    fn len(&self) -> usize {
-        self.len
+    fn alloc_pages(&self, pages: usize) -> Option<NonNull<u8>> {
+        let offset = self.alloc(pages.checked_mul(self.page)?)?;
+        // SAFETY: the offset is inside the range.
+        Some(unsafe { self.base.add(offset) })
     }
 
-    fn resize(&mut self, new_len: usize) -> bool {
-        if new_len > self.buffer.len() {
-            return false;
-        }
-        self.len = new_len;
-        true
+    unsafe fn free_pages(&self, ptr: NonNull<u8>, pages: usize) {
+        let offset = ptr.as_ptr() as usize - self.base.as_ptr() as usize;
+        self.free(offset, pages * self.page);
+    }
+}
+
+// SAFETY: forwards to the pool.
+unsafe impl<S: PageSource> PageSource for std::sync::Arc<S> {
+    fn page_bytes(&self) -> usize {
+        (**self).page_bytes()
+    }
+
+    fn alloc_pages(&self, pages: usize) -> Option<NonNull<u8>> {
+        (**self).alloc_pages(pages)
+    }
+
+    unsafe fn free_pages(&self, ptr: NonNull<u8>, pages: usize) {
+        unsafe { (**self).free_pages(ptr, pages) }
     }
 }
 
@@ -110,14 +331,12 @@ unsafe impl MemoryBlock for ReservedBlock {
 pub struct MemoryStats {
     /// Bytes in live column allocations, rounded up to their block sizes.
     pub used: usize,
-    /// Bytes of the memory block below its unused tail, free blocks included.
-    /// Always equal to `used` for the heap.
-    pub high_water: usize,
-    /// Current length of the memory block, or 0 for the heap.
-    pub block_len: usize,
+    /// Bytes of the pages the world holds from its page source, blocks free
+    /// inside them included. Equal to `used` for the heap.
+    pub held: usize,
 }
 
-/// A column allocation the world's memory block could not satisfy.
+/// A column allocation the world's page source could not satisfy.
 ///
 /// The allocation that failed changed nothing; the world stays usable, and a
 /// smaller request may still succeed.
@@ -129,32 +348,27 @@ pub struct OutOfMemory {
     pub align: usize,
     /// Bytes in live column allocations.
     pub used: usize,
-    /// Length of the block when the request failed.
-    pub block_len: usize,
-    /// Length the block would have needed, or `usize::MAX` when that
-    /// overflows.
-    pub needed: usize,
+    /// Bytes of pages the world held when the request failed.
+    pub held: usize,
 }
 
 impl fmt::Display for OutOfMemory {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "ae_ecs memory block exhausted: {} bytes (align {}) requested, {} bytes in use, \
-             block is {} bytes and could not grow to {}",
-            self.requested, self.align, self.used, self.block_len, self.needed
+            "ae_ecs column memory exhausted: {} bytes (align {}) requested, {} bytes in use, \
+             {} bytes of pages held, and the page source has no more",
+            self.requested, self.align, self.used, self.held
         )
     }
 }
 
 impl std::error::Error for OutOfMemory {}
 
-/// Smallest block, as a power of two: 16 bytes.
+/// Smallest block inside a page, as a power of two: 16 bytes.
 const MIN_SHIFT: u32 = 4;
-/// Alignment of the block origin; the largest alignment a column may ask for.
-const MAX_ALIGN: usize = 4096;
-/// Growth granule: one WASM page.
-const GROW_GRANULE: usize = 64 * 1024;
+/// The largest alignment a column may ask for, and the smallest page.
+pub(crate) const MAX_ALIGN: usize = 4096;
 
 /// The allocator shared by all stores of one world.
 pub(crate) struct ColumnAllocator {
@@ -163,7 +377,7 @@ pub(crate) struct ColumnAllocator {
 
 enum Kind {
     Heap { used: AtomicUsize },
-    Block(Mutex<BlockAllocator>),
+    Pages(Mutex<PageAllocator>),
 }
 
 impl ColumnAllocator {
@@ -175,19 +389,19 @@ impl ColumnAllocator {
         }
     }
 
-    pub(crate) fn block(block: Box<dyn MemoryBlock>) -> Self {
+    pub(crate) fn pages(source: Box<dyn PageSource>) -> Self {
         Self {
-            kind: Kind::Block(Mutex::new(BlockAllocator::new(block))),
+            kind: Kind::Pages(Mutex::new(PageAllocator::new(source))),
         }
     }
 
-    pub(crate) fn uses_block(&self) -> bool {
-        matches!(self.kind, Kind::Block(_))
+    pub(crate) fn uses_pages(&self) -> bool {
+        matches!(self.kind, Kind::Pages(_))
     }
 
     /// Allocate uninitialized memory for `layout`, which must have a non-zero
-    /// size. A full memory block is an error that changes nothing; the heap
-    /// aborts as the global allocator does.
+    /// size. An exhausted page source is an error that changes nothing; the
+    /// heap aborts as the global allocator does.
     pub(crate) fn try_alloc(&self, layout: Layout) -> Result<NonNull<u8>, OutOfMemory> {
         debug_assert!(layout.size() > 0);
         match &self.kind {
@@ -200,17 +414,19 @@ impl ColumnAllocator {
                 used.fetch_add(layout.size(), Ordering::Relaxed);
                 Ok(ptr)
             }
-            Kind::Block(block) => lock(block).alloc(layout),
+            Kind::Pages(pages) => lock(pages).alloc(layout),
         }
     }
 
-    /// [`ColumnAllocator::try_alloc`], panicking when the block is full.
+    /// [`ColumnAllocator::try_alloc`], panicking when the source is out of
+    /// pages.
     #[cfg(test)]
     pub(crate) fn alloc(&self, layout: Layout) -> NonNull<u8> {
         self.try_alloc(layout).unwrap_or_else(|error| panic!("{error}"))
     }
 
-    /// Free memory returned by [`ColumnAllocator::alloc`] with the same layout.
+    /// Free memory returned by [`ColumnAllocator::try_alloc`] with the same
+    /// layout.
     ///
     /// # Safety
     ///
@@ -221,7 +437,7 @@ impl ColumnAllocator {
                 used.fetch_sub(layout.size(), Ordering::Relaxed);
                 unsafe { dealloc(ptr.as_ptr(), layout) }
             }
-            Kind::Block(block) => lock(block).free(ptr, layout),
+            Kind::Pages(pages) => lock(pages).free(ptr, layout),
         }
     }
 
@@ -229,198 +445,136 @@ impl ColumnAllocator {
         match &self.kind {
             Kind::Heap { used } => {
                 let used = used.load(Ordering::Relaxed);
+                MemoryStats { used, held: used }
+            }
+            Kind::Pages(pages) => {
+                let pages = lock(pages);
                 MemoryStats {
-                    used,
-                    high_water: used,
-                    block_len: 0,
+                    used: pages.used,
+                    held: pages.held,
                 }
             }
-            Kind::Block(block) => {
-                let block = lock(block);
-                MemoryStats {
-                    used: block.used,
-                    high_water: block.origin + block.top,
-                    block_len: block.block.len(),
-                }
-            }
-        }
-    }
-
-    /// Run `f` on the memory block, if there is one.
-    pub(crate) fn with_block<R>(&self, f: impl FnOnce(&dyn MemoryBlock) -> R) -> Option<R> {
-        match &self.kind {
-            Kind::Heap { .. } => None,
-            Kind::Block(block) => Some(f(&*lock(block).block)),
         }
     }
 }
 
-fn lock(block: &Mutex<BlockAllocator>) -> std::sync::MutexGuard<'_, BlockAllocator> {
+fn lock(pages: &Mutex<PageAllocator>) -> std::sync::MutexGuard<'_, PageAllocator> {
     // A panic inside the allocator leaves its state consistent (it panics
     // before changing anything), so a poisoned lock is still usable.
-    block.lock().unwrap_or_else(|poison| poison.into_inner())
+    pages.lock().unwrap_or_else(|poison| poison.into_inner())
 }
 
-struct BlockAllocator {
-    block: Box<dyn MemoryBlock>,
-    base: NonNull<u8>,
-    /// Offset from `base` of its first 4 KiB-aligned address. Block offsets
-    /// below are relative to it.
-    origin: usize,
-    /// End of the used part, relative to `origin`.
-    top: usize,
-    /// Free block offsets per size class `MIN << class`.
+struct PageAllocator {
+    source: Box<dyn PageSource>,
+    page: usize,
+    /// Free block addresses per size class `MIN << class`, below a page.
     free: Vec<BTreeSet<usize>>,
     used: usize,
+    held: usize,
 }
 
-// SAFETY: the block is Send, and `base` is only an address into it.
-unsafe impl Send for BlockAllocator {}
-
-impl BlockAllocator {
-    fn new(block: Box<dyn MemoryBlock>) -> Self {
-        let base = block.base();
-        let addr = base.as_ptr() as usize;
-        let origin = addr.next_multiple_of(MAX_ALIGN) - addr;
+impl PageAllocator {
+    fn new(source: Box<dyn PageSource>) -> Self {
+        let page = source.page_bytes();
+        assert!(
+            page.is_power_of_two() && page >= MAX_ALIGN,
+            "pages are a power of two of at least {MAX_ALIGN} bytes"
+        );
+        let classes = page.trailing_zeros() - MIN_SHIFT;
         Self {
-            block,
-            base,
-            origin,
-            top: 0,
-            free: (0..usize::BITS - MIN_SHIFT).map(|_| BTreeSet::new()).collect(),
+            source,
+            page,
+            free: (0..classes).map(|_| BTreeSet::new()).collect(),
             used: 0,
+            held: 0,
         }
     }
 
-    /// The block size and size class for `layout`, or `None` when the size
-    /// overflows.
-    fn class_of(layout: Layout) -> Option<(usize, usize)> {
+    /// The block size and class of a request below half a page, or `None`
+    /// for one that takes whole pages.
+    fn class_of(&self, layout: Layout) -> Option<(usize, usize)> {
+        let size = layout
+            .size()
+            .max(layout.align())
+            .max(1 << MIN_SHIFT)
+            .next_power_of_two();
+        (size < self.page).then(|| (size, (size.trailing_zeros() - MIN_SHIFT) as usize))
+    }
+
+    fn out_of_memory(&self, layout: Layout) -> OutOfMemory {
+        OutOfMemory {
+            requested: layout.size(),
+            align: layout.align(),
+            used: self.used,
+            held: self.held,
+        }
+    }
+
+    fn alloc(&mut self, layout: Layout) -> Result<NonNull<u8>, OutOfMemory> {
         assert!(
             layout.align() <= MAX_ALIGN,
             "column alignment {} exceeds the supported {MAX_ALIGN}",
             layout.align()
         );
-        let size = layout
-            .size()
-            .max(layout.align())
-            .max(1 << MIN_SHIFT)
-            .checked_next_power_of_two()?;
-        Some((size, (size.trailing_zeros() - MIN_SHIFT) as usize))
-    }
-
-    fn out_of_memory(&self, layout: Layout, needed: usize) -> OutOfMemory {
-        OutOfMemory {
-            requested: layout.size(),
-            align: layout.align(),
-            used: self.used,
-            block_len: self.block.len(),
-            needed,
-        }
-    }
-
-    fn alloc(&mut self, layout: Layout) -> Result<NonNull<u8>, OutOfMemory> {
-        let Some((size, class)) = Self::class_of(layout) else {
-            return Err(self.out_of_memory(layout, usize::MAX));
+        let Some((size, class)) = self.class_of(layout) else {
+            let pages = layout.size().div_ceil(self.page);
+            let ptr = self
+                .source
+                .alloc_pages(pages)
+                .ok_or_else(|| self.out_of_memory(layout))?;
+            self.used += pages * self.page;
+            self.held += pages * self.page;
+            return Ok(ptr);
         };
-        let offset = match self.take_free(class) {
-            Some(offset) => offset,
-            None => self.bump(size, layout)?,
+        let addr = match (class..self.free.len()).find(|&c| !self.free[c].is_empty()) {
+            Some(source) => {
+                let addr = self.free[source].pop_first().expect("class is non-empty");
+                // Split down, keeping the lower half and freeing each upper half.
+                for lower in (class..source).rev() {
+                    self.free[lower].insert(addr + ((1 << MIN_SHIFT) << lower));
+                }
+                addr
+            }
+            None => {
+                let page = self.source.alloc_pages(1).ok_or_else(|| self.out_of_memory(layout))?;
+                self.held += self.page;
+                let addr = page.as_ptr() as usize;
+                for lower in (class..self.free.len()).rev() {
+                    self.free[lower].insert(addr + ((1 << MIN_SHIFT) << lower));
+                }
+                addr
+            }
         };
         self.used += size;
-        // SAFETY: the block covers `origin + offset .. + size`, checked when
-        // that range was first bumped.
-        Ok(unsafe { self.base.add(self.origin + offset) })
-    }
-
-    /// Pop the lowest free block of `class`, splitting a larger one if needed.
-    fn take_free(&mut self, class: usize) -> Option<usize> {
-        let source = (class..self.free.len()).find(|&c| !self.free[c].is_empty())?;
-        let offset = self.free[source].pop_first().expect("class is non-empty");
-        // Split down, keeping the lower half and freeing each upper half.
-        for lower in (class..source).rev() {
-            self.free[lower].insert(offset + ((1 << MIN_SHIFT) << lower));
-        }
-        Some(offset)
-    }
-
-    /// Take `size` bytes from the tail, growing the block if needed. Nothing
-    /// changes when that fails.
-    fn bump(&mut self, size: usize, layout: Layout) -> Result<usize, OutOfMemory> {
-        let end = self
-            .top
-            .checked_next_multiple_of(size)
-            .and_then(|offset| offset.checked_add(size))
-            .and_then(|end| end.checked_add(self.origin));
-        let Some(needed) = end else {
-            return Err(self.out_of_memory(layout, usize::MAX));
-        };
-        let offset = needed - self.origin - size;
-        self.ensure_len(needed, layout)?;
-        // The alignment gap becomes free blocks, each naturally aligned.
-        let mut gap = self.top;
-        while gap < offset {
-            let mut block = 1usize << gap.trailing_zeros().min(usize::BITS - 1);
-            while gap + block > offset {
-                block >>= 1;
-            }
-            self.free[(block.trailing_zeros() - MIN_SHIFT) as usize].insert(gap);
-            gap += block;
-        }
-        self.top = offset + size;
-        Ok(offset)
-    }
-
-    fn ensure_len(&mut self, needed: usize, layout: Layout) -> Result<(), OutOfMemory> {
-        let len = self.block.len();
-        if needed <= len {
-            return Ok(());
-        }
-        let round = |bytes: usize| bytes.checked_next_multiple_of(GROW_GRANULE).unwrap_or(bytes);
-        let wanted = round(needed.max(len.saturating_add(len / 2)));
-        let exact = round(needed);
-        let grown = self.block.resize(wanted) || (exact < wanted && self.block.resize(exact));
-        if !grown {
-            // `resize` failing leaves the block as it was.
-            return Err(self.out_of_memory(layout, exact));
-        }
-        assert_eq!(self.block.base(), self.base, "MemoryBlock::resize moved the block base");
-        assert!(
-            self.block.len() >= needed,
-            "MemoryBlock::resize reported success but is too short"
-        );
-        Ok(())
+        Ok(NonNull::new(addr as *mut u8).expect("a page address is non-null"))
     }
 
     fn free(&mut self, ptr: NonNull<u8>, layout: Layout) {
-        let (mut size, mut class) = Self::class_of(layout).expect("a freed block's size did not overflow");
-        let mut offset = ptr.as_ptr() as usize - self.base.as_ptr() as usize - self.origin;
-        debug_assert!(
-            offset.is_multiple_of(size) && offset + size <= self.top,
-            "foreign block freed"
-        );
+        let Some((mut size, mut class)) = self.class_of(layout) else {
+            let pages = layout.size().div_ceil(self.page);
+            self.used -= pages * self.page;
+            self.held -= pages * self.page;
+            // SAFETY: the pages came from `alloc_pages(pages)` for this layout.
+            unsafe { self.source.free_pages(ptr, pages) };
+            return;
+        };
         self.used -= size;
-        // Merge with free buddies.
-        while class + 1 < self.free.len() && self.free[class].remove(&(offset ^ size)) {
-            offset &= !size;
+        let mut addr = ptr.as_ptr() as usize;
+        // Merge with free buddies; a whole free page goes back.
+        while class < self.free.len() && self.free[class].remove(&(addr ^ size)) {
+            addr &= !size;
             size <<= 1;
             class += 1;
         }
-        if offset + size != self.top {
-            self.free[class].insert(offset);
-            return;
-        }
-        // The block is at the top: give it back to the tail, together with
-        // any free blocks that end up at the new top.
-        self.top = offset;
-        'trim: while self.top > 0 {
-            for class in 0..self.free.len() {
-                let size = (1usize << MIN_SHIFT) << class;
-                if size <= self.top && self.free[class].remove(&(self.top - size)) {
-                    self.top -= size;
-                    continue 'trim;
-                }
-            }
-            break;
+        if class == self.free.len() {
+            self.held -= self.page;
+            // SAFETY: the page came from `alloc_pages(1)` and is all free.
+            unsafe {
+                self.source
+                    .free_pages(NonNull::new(addr as *mut u8).expect("non-null"), 1)
+            };
+        } else {
+            self.free[class].insert(addr);
         }
     }
 }
@@ -428,62 +582,106 @@ impl BlockAllocator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
-    fn block(capacity: usize) -> ColumnAllocator {
-        ColumnAllocator::block(Box::new(ReservedBlock::new(capacity)))
+    fn pages(capacity: usize) -> (ColumnAllocator, Arc<PagePool>) {
+        let pool = Arc::new(PagePool::reserved(capacity));
+        (ColumnAllocator::pages(Box::new(pool.clone())), pool)
     }
 
     #[test]
-    fn freeing_everything_empties_the_block() {
-        let allocator = block(1 << 20);
+    fn freeing_everything_gives_every_page_back() {
+        let (allocator, pool) = pages(1 << 20);
         let layouts = [
             Layout::from_size_align(24, 8).unwrap(),
             Layout::from_size_align(4096, 16).unwrap(),
             Layout::from_size_align(100, 4).unwrap(),
-            Layout::from_size_align(16 * 1024, 64).unwrap(),
+            Layout::from_size_align(12 * 1024, 64).unwrap(),
         ];
         let ptrs: Vec<_> = layouts.iter().map(|l| allocator.alloc(*l)).collect();
         for (ptr, layout) in ptrs.iter().zip(&layouts) {
             assert_eq!(ptr.as_ptr() as usize % layout.align(), 0);
         }
-        assert!(allocator.stats().used > 0);
+        // 12 KiB takes three pages, not a power of two.
+        assert_eq!(pool.stats().used, (1 + 1 + 3) * 4096);
         for (ptr, layout) in ptrs.into_iter().zip(layouts).rev() {
             unsafe { allocator.free(ptr, layout) };
         }
-        let stats = allocator.stats();
-        assert_eq!((stats.used, stats.high_water - stats.high_water % MAX_ALIGN), (0, 0));
+        assert_eq!(allocator.stats(), MemoryStats::default());
+        assert_eq!((pool.stats().used, pool.stats().top), (0, 0));
     }
 
     #[test]
-    fn freed_blocks_are_reused_lowest_first() {
-        let allocator = block(1 << 20);
-        let layout = Layout::from_size_align(64, 8).unwrap();
-        let a = allocator.alloc(layout);
-        let b = allocator.alloc(layout);
-        let _c = allocator.alloc(layout);
+    fn freed_buddies_merge() {
+        let (allocator, pool) = pages(1 << 20);
+        let small = Layout::from_size_align(64, 8).unwrap();
+        let a = allocator.alloc(small);
+        let b = allocator.alloc(small);
+        let c = allocator.alloc(small);
+        assert_eq!(pool.stats().used, 4096, "one page holds all three");
         unsafe {
-            allocator.free(b, layout);
-            allocator.free(a, layout);
+            allocator.free(b, small);
+            allocator.free(a, small);
         }
-        // a and b merged into one 128-byte block, which is split again.
-        assert_eq!(allocator.alloc(layout), a);
-        assert_eq!(allocator.alloc(layout), b);
+        // a and b merged into one 128-byte block where a was.
+        assert_eq!(allocator.alloc(Layout::from_size_align(128, 8).unwrap()), a);
+        unsafe {
+            allocator.free(a, Layout::from_size_align(128, 8).unwrap());
+            allocator.free(c, small);
+        }
+        assert_eq!(pool.stats().used, 0, "the page went back once all of it was free");
     }
 
     #[test]
-    fn grows_through_resize_and_panics_when_it_fails() {
-        let allocator = block(256 * 1024);
+    fn an_exhausted_source_is_an_error_that_changes_nothing() {
+        let (allocator, _pool) = pages(256 * 1024);
         let layout = Layout::from_size_align(64 * 1024, 8).unwrap();
         let _a = allocator.alloc(layout);
-        assert!(allocator.stats().block_len >= 64 * 1024);
         let _b = allocator.alloc(layout);
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            allocator.alloc(Layout::from_size_align(512 * 1024, 8).unwrap())
-        }));
-        let message = result.unwrap_err();
-        let message = message.downcast_ref::<String>().unwrap();
-        assert!(message.contains("ae_ecs memory block exhausted"), "{message}");
+        let before = allocator.stats();
+        let error = allocator
+            .try_alloc(Layout::from_size_align(512 * 1024, 8).unwrap())
+            .unwrap_err();
+        assert!(error.to_string().contains("ae_ecs column memory exhausted"), "{error}");
+        assert_eq!(allocator.stats(), before);
         // The failed request left the allocator usable.
         let _c = allocator.alloc(layout);
+    }
+
+    #[test]
+    fn a_pool_reuses_the_lowest_run_and_lowers_its_top() {
+        let pool = PagePool::reserved(64 * 4096);
+        let a = pool.alloc(4096).unwrap();
+        let b = pool.alloc(3 * 4096).unwrap();
+        let c = pool.alloc(4096).unwrap();
+        assert_eq!((a, b, c), (0, 4096, 4 * 4096));
+        pool.free(a, 4096);
+        pool.free(b, 3 * 4096);
+        // a and b merged into four free pages at the bottom.
+        assert_eq!(pool.alloc(2 * 4096), Some(0));
+        assert_eq!(pool.alloc(2 * 4096), Some(2 * 4096));
+        pool.free(c, 4096);
+        assert_eq!(pool.stats().top, 4 * 4096, "the top fell back past the freed page");
+        pool.set_limit(5 * 4096);
+        assert_eq!(pool.alloc(2 * 4096), None, "past the limit");
+        assert_eq!(pool.alloc(4096), Some(4 * 4096));
+    }
+
+    #[test]
+    fn a_pool_grows_only_as_far_as_its_top() {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let log = asked.clone();
+        let buffer = PagePool::reserved(16 * 4096);
+        let base = buffer.base();
+        let grow: Grow = Box::new(move |len| {
+            log.lock().unwrap().push(len);
+            len <= 8 * 4096
+        });
+        let pool = unsafe { PagePool::new(base, 16 * 4096, 4096, 4096, Some(grow), Box::new(buffer)) };
+        assert_eq!(pool.alloc(4096), Some(0), "the usable part needs no growth");
+        assert_eq!(pool.alloc(2 * 4096), Some(4096));
+        assert_eq!(pool.alloc(8 * 4096), None, "refused by the hook");
+        assert_eq!(pool.stats().top, 3 * 4096, "a refusal changes nothing");
+        assert_eq!(*asked.lock().unwrap(), [3 * 4096, 11 * 4096]);
     }
 }

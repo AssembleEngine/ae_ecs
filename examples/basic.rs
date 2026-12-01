@@ -1,4 +1,4 @@
-use ae_ecs::{ReservedBlock, World};
+use ae_ecs::{PagePool, World};
 
 #[ae_ecs::component]
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
@@ -7,7 +7,7 @@ struct Position {
     y: f32,
 }
 
-#[ae_ecs::component(page_size = 256)]
+#[ae_ecs::component]
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
 struct Velocity {
     x: f32,
@@ -30,7 +30,7 @@ fn main() {
     // Entity and component columns of both stores live in one growable block,
     // shared through one allocator. `World::new_custom::<2, 2048>()` uses the
     // heap instead.
-    let mut world = World::with_memory::<2, 2048>(ReservedBlock::new(16 << 20));
+    let mut world = World::with_memory::<2, 2048>(PagePool::reserved(16 << 20));
 
     // Components are registered up front.
     world.register::<Position>();
