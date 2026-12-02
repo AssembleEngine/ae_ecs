@@ -633,10 +633,18 @@ impl Store {
         signature: Signature,
         registry: &ComponentRegistry,
     ) -> ArchetypeId {
-        // An archetype with a component also has its shadow.
-        let signature = registry.with_shadows(signature);
+        // An archetype with a component also has its shadow. It is also
+        // found under the signature asked for without the shadows (no
+        // archetype has that set of components), so a spawn finds it
+        // without making and hashing the longer one.
         if let Some(id) = self.signature_map.get(&signature) {
             return *id;
+        }
+        let asked = signature.clone();
+        let signature = registry.with_shadows(signature);
+        if let Some(&id) = self.signature_map.get(&signature) {
+            self.signature_map.insert(asked, id);
+            return id;
         }
         let id = ArchetypeId(self.archetypes.len() as u32);
         let archetype = Archetype::new(
@@ -648,6 +656,9 @@ impl Store {
             self.page_rows,
         );
         self.archetypes.push(archetype);
+        if asked != signature {
+            self.signature_map.insert(asked, id);
+        }
         self.signature_map.insert(signature, id);
         // A new archetype can match any cached query shape, so every cached
         // match set is stale. Rebuilding is cheap compared to missing rows.
