@@ -595,38 +595,47 @@ where
     F: FnMut(Option<&W>, &L, &mut W),
 {
     let mut visited = 0;
+    let len = scratch.len();
     let hierarchy = &store.hierarchy;
-    let order = &hierarchy.order[start..start + scratch.len()];
-    let parents = &hierarchy.parents[start..start + scratch.len()];
-    for (i, (entity, parent_slot)) in order.iter().zip(parents).enumerate() {
-        let parent = match *parent_slot {
+    let order = &hierarchy.order[start..start + len];
+    let parents = &hierarchy.parents[start..start + len];
+    // Copied out so they stay in registers rather than behind `pages`.
+    let (shift, mask, stride_shift) = (pages.shift, pages.mask, pages.stride_shift);
+    let pairs = pages.pairs.as_ptr();
+    let scratch = scratch.as_mut_ptr();
+    for i in 0..len {
+        // SAFETY: `i < len`, the length of `order`, `parents` and `scratch`;
+        // a parent's slot is below its child's and inside this whole number
+        // of trees, so `slot - start < i`.
+        let (entity, parent_slot) = (*order.get_unchecked(i), *parents.get_unchecked(i));
+        let parent = match parent_slot {
             NONE => 0,
-            slot => scratch[slot as usize - start],
+            slot => *scratch.add(slot as usize - start),
         };
-        scratch[i] = 0;
+        *scratch.add(i) = 0;
         let Some(location) = store.entities[entity.index() as usize].location else {
             continue;
         };
         let archetype = location.archetype.0 as usize;
-        let page = location.row >> pages.shift;
+        let page = location.row >> shift;
         let index = if DENSE {
-            (archetype << pages.stride_shift) + page
+            (archetype << stride_shift) + page
         } else {
             match pages.bases[archetype] {
                 NO_PAGES => continue,
                 base => base + page,
             }
         };
-        let [local, world] = *pages.pairs.get_unchecked(index);
+        let [local, world] = *pairs.add(index);
         if local == 0 {
             continue;
         }
-        let offset = location.row & pages.mask;
+        let offset = location.row & mask;
         let local = &*(local as *const L).add(offset);
         let world = (world as *mut W).add(offset);
         let parent = (parent != 0).then(|| &*(parent as *const W));
         f(parent, local, &mut *world);
-        scratch[i] = world as usize;
+        *scratch.add(i) = world as usize;
         visited += 1;
     }
     visited
