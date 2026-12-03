@@ -13,6 +13,10 @@ use crate::hierarchy::Hierarchy;
 use crate::memory::{ColumnAllocator, OutOfMemory};
 use crate::query::{QueryMatchCache, QueryRepository};
 
+/// Largest parallel task granule, in rows: 64 rows of any non-empty
+/// component span at least a cache line.
+const TASK_GRANULE_ROWS: usize = 64;
+
 static NEXT_STORAGE_INSTANCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -181,6 +185,14 @@ impl Archetype {
     /// this starts a page in all of them.
     pub fn page_rows(&self) -> usize {
         self.entities.page_rows()
+    }
+
+    /// Rows a parallel task's boundaries are multiples of: a page, or
+    /// [`TASK_GRANULE_ROWS`] when pages are larger. It divides the page
+    /// (both are powers of two), so a task's rows still run page by page,
+    /// and two tasks share at most the cache line their boundary falls in.
+    pub(crate) fn task_granule(&self) -> usize {
+        self.page_rows().min(TASK_GRANULE_ROWS)
     }
 
     /// Copy each component that has a shadow into its shadow at `row`, which
