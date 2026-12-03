@@ -164,10 +164,16 @@ one of three strategies each call and scores it by nanoseconds per row:
   sized by the measured time per row.
 
 Split and probe also learn their width: each starts as wide as the pool (and
-the number of page-sized chunks) allows, then tries one thread more and one
+the number of 64-row chunks) allows, then tries one thread more and one
 fewer than the best so far, so the width settles where the loop and the
 machine want it. Old results fade over about 512 calls, so it follows load and
 power-state changes. Queries that cannot be split skip the bandit.
+
+Each parallel play also records its overhead beyond the serial pace. While no
+measured width is predicted to beat serial at serial's latest cost, the loop
+only runs serially and explores nothing; once its work per row grows enough,
+parallel plays come back. A play counts as at most four times its choice's
+mean, so one preempted call does not unseat a good choice.
 
 It pays off for callbacks that do real work per row (2–3.6× faster than
 `each_par` on 1000–4000 heavy rows in `benches/par.rs`). On a trivial callback
