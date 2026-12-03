@@ -339,6 +339,18 @@ impl Archetype {
         }
     }
 
+    /// Address of `row` in column `position`.
+    ///
+    /// # Safety
+    ///
+    /// `position` must be a column of this archetype and `row` below the
+    /// capacity.
+    #[inline(always)]
+    pub(crate) unsafe fn column_ptr_unchecked(&self, position: usize, row: usize) -> *mut u8 {
+        debug_assert!(row < self.capacity);
+        unsafe { self.columns.get_unchecked(position).ptr_unchecked(row) }
+    }
+
     fn replace_component<T: Component>(&mut self, position: usize, row: usize, value: T) {
         debug_assert!(row < self.len);
         unsafe {
@@ -937,9 +949,14 @@ impl Store {
         B: Bundle,
         F: FnMut(usize) -> B,
     {
+        /// Commits the rows written so far, also when `make` panics: column
+        /// and archetype lengths, the entity metas and `out`, whose rows are
+        /// written into reserved capacity past their lengths.
         struct Commit<'s> {
             archetype: &'s mut Archetype,
             alive: &'s mut usize,
+            metas: &'s mut Vec<EntityMeta>,
+            out: &'s mut Vec<Entity>,
             written: usize,
         }
         impl Drop for Commit<'_> {
@@ -951,6 +968,11 @@ impl Store {
                 }
                 self.archetype.len += n;
                 *self.alive += n;
+                // SAFETY: the first `n` slots past each length were written.
+                unsafe {
+                    self.metas.set_len(self.metas.len() + n);
+                    self.out.set_len(self.out.len() + n);
+                }
             }
         }
 
@@ -967,35 +989,63 @@ impl Store {
             alive,
             ..
         } = self;
+        assert!(metas.capacity() - metas.len() >= count && out.capacity() - out.len() >= count);
         let archetype = &mut archetypes[archetype_id.0 as usize];
         let start_row = archetype.len;
         debug_assert!(start_row + count <= archetype.capacity);
+        let page_rows = archetype.page_rows();
+        let has_shadows = !archetype.shadow_pairs.is_empty();
+        let meta_ptr = unsafe { metas.as_mut_ptr().add(metas.len()) };
+        let out_ptr = unsafe { out.as_mut_ptr().add(out.len()) };
         let mut commit = Commit {
             archetype,
             alive,
+            metas,
+            out,
             written: 0,
         };
-        for (offset, i) in range.enumerate() {
-            let bundle = make(i);
-            let row = start_row + offset;
-            let entity = Entity::new((first + offset) as u32, generation);
-            // SAFETY: the row is reserved; positions come from this
-            // archetype; `write_at` does not panic.
-            unsafe {
-                bundle.write_at(commit.archetype, positions, row);
-                commit.archetype.fill_shadows(row, |_| true);
-                ptr::write(commit.archetype.entities.ptr_unchecked(row) as *mut Entity, entity);
+        // Page by page: each column's address is resolved once per page, and
+        // rows on it are written at offsets from it.
+        let mut done = 0;
+        while done < count {
+            let row = start_row + done;
+            let run = (page_rows - (row & (page_rows - 1))).min(count - done);
+            // SAFETY: rows `row..row + run` are reserved and on one page;
+            // positions come from this archetype.
+            let (ptrs, entity_ptr) = unsafe {
+                (
+                    B::page_ptrs(commit.archetype, positions, row),
+                    commit.archetype.entities.ptr_unchecked(row).cast::<Entity>(),
+                )
+            };
+            for offset in 0..run {
+                let index = done + offset;
+                let bundle = make(range.start + index);
+                let entity = Entity::new((first + index) as u32, generation);
+                // SAFETY: as above; meta and out slots up to `count` past
+                // their lengths are reserved.
+                unsafe {
+                    bundle.write_ptrs(&ptrs, offset);
+                    if has_shadows {
+                        commit.archetype.fill_shadows(row + offset, |_| true);
+                    }
+                    ptr::write(entity_ptr.add(offset), entity);
+                    ptr::write(
+                        meta_ptr.add(index),
+                        EntityMeta {
+                            generation,
+                            alive: true,
+                            location: Some(Location {
+                                archetype: archetype_id,
+                                row: row + offset,
+                            }),
+                        },
+                    );
+                    ptr::write(out_ptr.add(index), entity);
+                }
+                commit.written = index + 1;
             }
-            metas.push(EntityMeta {
-                generation,
-                alive: true,
-                location: Some(Location {
-                    archetype: archetype_id,
-                    row,
-                }),
-            });
-            out.push(entity);
-            commit.written += 1;
+            done += run;
         }
     }
 

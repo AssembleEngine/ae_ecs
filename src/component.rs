@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::mem;
+use std::ptr;
 
 use crate::entity::Entity;
 use crate::store::{Archetype, Store};
@@ -581,12 +582,43 @@ pub unsafe trait Bundle: Send + 'static {
     {
         unreachable!("write_at without positions")
     }
+
+    /// Addresses of `row` in each of the bundle's columns at `positions`, in
+    /// declaration order. Rows after it on the same page follow at
+    /// [`Bundle::write_ptrs`] offsets.
+    ///
+    /// # Safety
+    ///
+    /// As [`Bundle::write_at`].
+    #[doc(hidden)]
+    unsafe fn page_ptrs(_archetype: &Archetype, _positions: &BundlePositions, _row: usize) -> BundlePtrs {
+        unreachable!("page_ptrs without positions")
+    }
+
+    /// Write the bundle `offset` rows past the addresses from
+    /// [`Bundle::page_ptrs`].
+    ///
+    /// # Safety
+    ///
+    /// The row `offset` past the one `ptrs` came from must be reserved and
+    /// on the same page.
+    #[doc(hidden)]
+    unsafe fn write_ptrs(self, _ptrs: &BundlePtrs, _offset: usize)
+    where
+        Self: Sized,
+    {
+        unreachable!("write_ptrs without positions")
+    }
 }
 
 /// Column positions resolved by [`Bundle::positions`]: one per component, in
 /// declaration order. Tuples hold at most eight.
 #[doc(hidden)]
 pub type BundlePositions = [usize; 8];
+
+/// Column addresses of one row from [`Bundle::page_ptrs`].
+#[doc(hidden)]
+pub type BundlePtrs = [*mut u8; 8];
 
 // SAFETY: The empty bundle declares and writes no components.
 unsafe impl Bundle for () {
@@ -599,6 +631,12 @@ unsafe impl Bundle for () {
     }
 
     unsafe fn write_at(self, _archetype: &mut Archetype, _positions: &BundlePositions, _row: usize) {}
+
+    unsafe fn page_ptrs(_archetype: &Archetype, _positions: &BundlePositions, _row: usize) -> BundlePtrs {
+        [ptr::null_mut(); 8]
+    }
+
+    unsafe fn write_ptrs(self, _ptrs: &BundlePtrs, _offset: usize) {}
 }
 
 macro_rules! impl_bundle_tuple {
@@ -638,6 +676,28 @@ macro_rules! impl_bundle_tuple {
                     unsafe {
                         archetype.write_component_unchecked::<$name>(positions[slot], row, $name);
                     }
+                    slot += 1;
+                )+
+                let _ = slot;
+            }
+
+            #[inline(always)]
+            unsafe fn page_ptrs(archetype: &Archetype, positions: &BundlePositions, row: usize) -> BundlePtrs {
+                const COUNT: usize = [$(stringify!($name)),+].len();
+                let mut ptrs = [ptr::null_mut(); 8];
+                for slot in 0..COUNT {
+                    ptrs[slot] = unsafe { archetype.column_ptr_unchecked(positions[slot], row) };
+                }
+                ptrs
+            }
+
+            #[allow(non_snake_case)]
+            #[inline(always)]
+            unsafe fn write_ptrs(self, ptrs: &BundlePtrs, offset: usize) {
+                let ($($name,)+) = self;
+                let mut slot = 0;
+                $(
+                    unsafe { ptr::write(ptrs[slot].cast::<$name>().add(offset), $name) };
                     slot += 1;
                 )+
                 let _ = slot;

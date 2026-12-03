@@ -934,6 +934,70 @@ fn spawn_many_factory_panic_leaves_no_partial_row() {
 }
 
 #[test]
+fn spawn_many_from_mid_page_across_pages() {
+    let mut world = registered(World::new_custom::<1, 4>());
+    let mut view = world.view(0);
+    let first = view.spawn_many(3, |i| {
+        (Position { x: i as f32, y: 0.0 }, Velocity { x: 0.0, y: i as f32 })
+    });
+    let second = view.spawn_many(11, |i| {
+        (
+            Position {
+                x: (100 + i) as f32,
+                y: 1.0,
+            },
+            Velocity { x: 2.0, y: i as f32 },
+        )
+    });
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        view.spawn_many(9, |i| {
+            if i == 6 {
+                panic!("factory panic");
+            }
+            (
+                Position {
+                    x: (200 + i) as f32,
+                    y: 2.0,
+                },
+                Velocity { x: 3.0, y: i as f32 },
+            )
+        });
+    }));
+    assert!(result.is_err());
+
+    assert_eq!(view.entity_count(), 3 + 11 + 6);
+    for (i, entity) in first.iter().enumerate() {
+        assert_eq!(view.get::<Position>(*entity), Some(&Position { x: i as f32, y: 0.0 }));
+    }
+    for (i, entity) in second.iter().enumerate() {
+        assert_eq!(entity.index() as usize, 4 + i);
+        assert_eq!(
+            view.get::<Position>(*entity),
+            Some(&Position {
+                x: (100 + i) as f32,
+                y: 1.0
+            })
+        );
+        assert_eq!(view.get::<Velocity>(*entity), Some(&Velocity { x: 2.0, y: i as f32 }));
+    }
+    let mut rows = Vec::new();
+    let deferred = view
+        .query::<(Entity, &Position, &Velocity)>()
+        .each(|_, (entity, p, v), _| {
+            rows.push((entity.index(), p.x, v.y));
+        });
+    view.apply(deferred);
+    rows.sort_by_key(|row| row.0);
+    let partial: Vec<_> = rows[14..].to_vec();
+    assert_eq!(
+        partial,
+        (0..6).map(|i| (15 + i, (200 + i) as f32, i as f32)).collect::<Vec<_>>()
+    );
+    let next = view.spawn_many(2, |_| (Position::default(), Velocity::default()));
+    assert_eq!(next[0].index(), 21);
+}
+
+#[test]
 fn panicking_bundle_rolls_back_the_row_and_entity() {
     struct PanickingBundle;
 
