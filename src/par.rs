@@ -466,12 +466,19 @@ pub(crate) struct Choice {
 struct Stat {
     sum: f64,
     plays: f64,
+    /// Parallel plays only: what each cost beyond the serial pace spread
+    /// over the width, `cost - serial / width`, at the time it was played.
+    overhead_sum: f64,
     tried: bool,
 }
 
 impl Stat {
     fn mean(&self) -> f64 {
         self.sum / self.plays.max(f64::MIN_POSITIVE)
+    }
+
+    fn overhead(&self) -> f64 {
+        self.overhead_sum / self.plays.max(f64::MIN_POSITIVE)
     }
 }
 
@@ -493,10 +500,20 @@ impl Stat {
 /// Unlike a sliding window, a dominated choice is never forgotten outright:
 /// its discounted plays shrink until the bonus beats its gap, so a choice
 /// that lost badly is retried rarely and a near tie often.
+///
+/// A loop too small to gain from threads is not explored at all: each
+/// parallel play also records its overhead over the serial pace, and while
+/// no measured width is predicted to beat serial at serial's latest cost
+/// (`serial / width + overhead`), only serial is played. Serial's cost keeps
+/// being measured, so once the work per row grows enough the prediction
+/// lets parallel plays back in.
 #[derive(Debug)]
 struct Bandit {
     gamma: f64,
     serial: Stat,
+    /// Cost of the latest serial play: while only serial is played, the
+    /// current pace, where the discounted mean would lag a drifting loop.
+    serial_last: f64,
     /// Index `w - 2` holds width `w`.
     split: Vec<Stat>,
     probe: Vec<Stat>,
@@ -511,6 +528,7 @@ impl Bandit {
         Self {
             gamma: 1.0 - 1.0 / f64::from(horizon.max(2)),
             serial: Stat::default(),
+            serial_last: 0.0,
             split: vec![Stat::default(); widths],
             probe: vec![Stat::default(); widths],
         }
@@ -527,6 +545,9 @@ impl Bandit {
             return serial;
         }
         let limit = limit.min(self.split.len() + 1);
+        if self.serial_always_wins(limit) {
+            return serial;
+        }
         // Serial plus up to three widths per strategy, without allocating.
         let mut candidates = [(serial, self.serial); 7];
         let mut count = 1;
@@ -566,14 +587,43 @@ impl Bandit {
             .map_or(serial, |(choice, _)| *choice)
     }
 
+    /// True when some width of `limit` or less has been measured and none
+    /// is predicted to beat serial at its current cost.
+    fn serial_always_wins(&self, limit: usize) -> bool {
+        let serial = self.serial_last;
+        let mut measured = false;
+        for stats in [&self.split, &self.probe] {
+            for (i, stat) in stats[..limit.saturating_sub(1)].iter().enumerate() {
+                if !stat.tried {
+                    continue;
+                }
+                measured = true;
+                if serial / (i + 2) as f64 + stat.overhead() < serial {
+                    return false;
+                }
+            }
+        }
+        measured
+    }
+
     fn record(&mut self, choice: Choice, cost: f64) {
         let gamma = self.gamma;
+        let serial = self.serial.tried.then_some(self.serial_last);
         for stat in std::iter::once(&mut self.serial)
             .chain(&mut self.split)
             .chain(&mut self.probe)
         {
             stat.sum *= gamma;
             stat.plays *= gamma;
+            stat.overhead_sum *= gamma;
+        }
+        if let (Arm::Split | Arm::Probe, Some(serial)) = (choice.arm, serial) {
+            let overhead = (cost - serial / choice.width as f64).max(0.0);
+            let stat = match choice.arm {
+                Arm::Split => &mut self.split[choice.width - 2],
+                _ => &mut self.probe[choice.width - 2],
+            };
+            stat.overhead_sum += overhead;
         }
         let stat = match choice.arm {
             Arm::Serial => &mut self.serial,
@@ -583,6 +633,9 @@ impl Bandit {
         stat.sum += cost;
         stat.plays += 1.0;
         stat.tried = true;
+        if choice.arm == Arm::Serial {
+            self.serial_last = cost;
+        }
     }
 }
 
@@ -622,6 +675,42 @@ mod tests {
                 width: 12
             }
         );
+    }
+
+    /// Parallel costs serial's share plus a fixed overhead per row.
+    fn overhead_cost(serial: f64, overhead: f64) -> impl Fn(Choice) -> f64 {
+        move |c: Choice| match c.arm {
+            Arm::Serial => serial,
+            _ => serial / c.width as f64 + overhead,
+        }
+    }
+
+    #[test]
+    fn a_loop_too_small_to_gain_stays_serial() {
+        // Overhead 2 against a serial cost of 1: no width can win.
+        let choices = play(overhead_cost(1.0, 2.0), 8, 5_000);
+        let parallel = choices.iter().filter(|c| c.arm != Arm::Serial).count();
+        // Serial first, then one split at full width measures the overhead.
+        assert_eq!(parallel, 1, "{parallel} parallel plays");
+    }
+
+    #[test]
+    fn heavier_rows_let_parallel_back_in() {
+        let mut bandit = Bandit::new(512, 8);
+        for _ in 0..1_000 {
+            let c = bandit.choose(8);
+            bandit.record(c, overhead_cost(1.0, 2.0)(c));
+        }
+        // The same loop with 10x the work per row: threads now pay.
+        let mut late = 0;
+        for i in 0..2_000 {
+            let c = bandit.choose(8);
+            bandit.record(c, overhead_cost(10.0, 2.0)(c));
+            if i >= 1_000 && c.arm != Arm::Serial {
+                late += 1;
+            }
+        }
+        assert!(late > 900, "{late} of 1000 parallel");
     }
 
     #[test]
