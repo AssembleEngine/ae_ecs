@@ -454,17 +454,21 @@ impl RowFilter<'_> {
         let range = low_bits(hi + 1) & !low_bits(lo);
         let (some, every) = self.summary(level, w);
         let mut entries = some & range;
+        let every = every & entries;
         let block_shift = self.block_rows.trailing_zeros();
         while entries != 0 {
             let e = entries.trailing_zeros() as usize;
-            entries &= entries - 1;
             let entry = base + e;
             let keep_going = if every >> e & 1 != 0 {
+                // Consecutive entries where every row passes: one span.
+                let n = (!(every >> e)).trailing_zeros() as usize;
+                entries &= !(low_bits(n) << e);
                 let rows_shift = span_shift + block_shift;
                 let lo = (entry << rows_shift).max(start);
-                let hi = ((entry + 1) << rows_shift).min(end);
+                let hi = ((entry + n) << rows_shift).min(end);
                 emit(Span::Rows(lo, hi))
             } else if level == 1 {
+                entries &= entries - 1;
                 let block = entry << block_shift;
                 let mut mask = self.mask(block) & low_bits(self.block_rows);
                 if block < start {
@@ -486,6 +490,7 @@ impl RowFilter<'_> {
                     }
                 }
             } else {
+                entries &= entries - 1;
                 self.walk_word(level - 1, entry, first, last, start, end, emit)
             };
             if !keep_going {
