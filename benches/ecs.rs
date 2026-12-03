@@ -77,6 +77,17 @@ macro_rules! mix_tags {
 mix_tags!(M0, M1, M2, M3, M4, M5, M6, M7, M8, M9);
 const MIX_TAGS: usize = 10;
 
+/// One-byte components that split archetypes, for `tag_archetypes`.
+macro_rules! kinds {
+    ($($name:ident),*) => {$(
+        #[ae_ecs::component]
+        #[derive(Default, Clone, Copy, Debug, PartialEq)]
+        struct $name(u8);
+    )*};
+}
+kinds!(K0, K1, K2, K3, K4, K5, K6, K7);
+const KINDS: usize = 8;
+
 const COUNTS: [usize; 3] = [1_000, 10_000, 100_000];
 
 /// Rows of the tag query benches, and the share of them tagged, in percent.
@@ -103,6 +114,14 @@ fn ae_ecs_world() -> World {
     world.register::<M7>();
     world.register::<M8>();
     world.register::<M9>();
+    world.register::<K0>();
+    world.register::<K1>();
+    world.register::<K2>();
+    world.register::<K3>();
+    world.register::<K4>();
+    world.register::<K5>();
+    world.register::<K6>();
+    world.register::<K7>();
     world
 }
 
@@ -397,7 +416,16 @@ mod query_iteration {
 
     #[divan::bench(name = "flecs", args = COUNTS)]
     fn flecs(bencher: divan::Bencher, count: usize) {
-        let (mut world, _) = FlecsWorld::with_positions_velocities(count);
+        flecs_cached(bencher, count, true);
+    }
+
+    #[divan::bench(name = "flecs_uncached", args = COUNTS)]
+    fn flecs_uncached(bencher: divan::Bencher, count: usize) {
+        flecs_cached(bencher, count, false);
+    }
+
+    fn flecs_cached(bencher: divan::Bencher, count: usize, cached: bool) {
+        let (mut world, _) = FlecsWorld::with_positions_velocities_cached(count, cached);
         bencher.bench_local(|| divan::black_box(world.query_sum()));
     }
 }
@@ -428,8 +456,8 @@ fn ae_ecs_tagged_world(percent: usize) -> World {
     world
 }
 
-fn flecs_tagged_world(percent: usize, dont_fragment: bool) -> FlecsWorld {
-    let (mut world, entities) = FlecsWorld::with_positions_velocities(TAG_ROWS);
+fn flecs_tagged_world(percent: usize, dont_fragment: bool, cached: bool) -> FlecsWorld {
+    let (mut world, entities) = FlecsWorld::with_positions_velocities_cached(TAG_ROWS, cached);
     let tagged: Vec<u64> = entities
         .iter()
         .enumerate()
@@ -531,7 +559,16 @@ macro_rules! tag_benches {
 
             #[divan::bench(name = "flecs", args = TAG_PERCENTS)]
             fn flecs(bencher: divan::Bencher, percent: usize) {
-                let mut world = flecs_tagged_world(percent, $dont_fragment);
+                flecs_cached(bencher, percent, true);
+            }
+
+            #[divan::bench(name = "flecs_uncached", args = TAG_PERCENTS)]
+            fn flecs_uncached(bencher: divan::Bencher, percent: usize) {
+                flecs_cached(bencher, percent, false);
+            }
+
+            fn flecs_cached(bencher: divan::Bencher, percent: usize, cached: bool) {
+                let mut world = flecs_tagged_world(percent, $dont_fragment, cached);
                 assert_eq!(
                     world.tag_query_sum($dont_fragment, false),
                     tag_sum(percent, false)
@@ -562,7 +599,16 @@ macro_rules! tag_benches {
 
             #[divan::bench(name = "flecs", args = TAG_PERCENTS)]
             fn flecs(bencher: divan::Bencher, percent: usize) {
-                let mut world = flecs_tagged_world(percent, $dont_fragment);
+                flecs_cached(bencher, percent, true);
+            }
+
+            #[divan::bench(name = "flecs_uncached", args = TAG_PERCENTS)]
+            fn flecs_uncached(bencher: divan::Bencher, percent: usize) {
+                flecs_cached(bencher, percent, false);
+            }
+
+            fn flecs_cached(bencher: divan::Bencher, percent: usize, cached: bool) {
+                let mut world = flecs_tagged_world(percent, $dont_fragment, cached);
                 assert_eq!(world.tag_query_sum($dont_fragment, true), tag_sum(percent, true));
                 bencher.bench_local(|| divan::black_box(world.tag_query_sum($dont_fragment, true)));
             }
@@ -717,8 +763,8 @@ fn ae_ecs_mix_bench(bencher: divan::Bencher, shape: &str, runs: bool) {
     }
 }
 
-fn flecs_mix_bench(bencher: divan::Bencher, shape: &str, runs: bool) {
-    let (mut world, entities) = FlecsWorld::with_positions_velocities(MIX_ROWS);
+fn flecs_mix_bench(bencher: divan::Bencher, shape: &str, runs: bool, cached: bool) {
+    let (mut world, entities) = FlecsWorld::with_positions_velocities_cached(MIX_ROWS, cached);
     for k in 0..MIX_TAGS {
         let tagged: Vec<u64> = entities
             .iter()
@@ -749,7 +795,16 @@ mod tag_mix_scattered {
 
     #[divan::bench(name = "flecs", args = MIX_SHAPES)]
     fn flecs(bencher: divan::Bencher, shape: &str) {
-        flecs_mix_bench(bencher, shape, false);
+        flecs_cached(bencher, shape, true);
+    }
+
+    #[divan::bench(name = "flecs_uncached", args = MIX_SHAPES)]
+    fn flecs_uncached(bencher: divan::Bencher, shape: &str) {
+        flecs_cached(bencher, shape, false);
+    }
+
+    fn flecs_cached(bencher: divan::Bencher, shape: &str, cached: bool) {
+        flecs_mix_bench(bencher, shape, false, cached);
     }
 }
 
@@ -766,7 +821,304 @@ mod tag_mix_runs {
 
     #[divan::bench(name = "flecs", args = MIX_SHAPES)]
     fn flecs(bencher: divan::Bencher, shape: &str) {
-        flecs_mix_bench(bencher, shape, true);
+        flecs_cached(bencher, shape, true);
+    }
+
+    #[divan::bench(name = "flecs_uncached", args = MIX_SHAPES)]
+    fn flecs_uncached(bencher: divan::Bencher, shape: &str) {
+        flecs_cached(bencher, shape, false);
+    }
+
+    fn flecs_cached(bencher: divan::Bencher, shape: &str, cached: bool) {
+        flecs_mix_bench(bencher, shape, true, cached);
+    }
+}
+
+/// Mean run lengths of `tag_clusters`.
+const CLUSTER_RUNS: [usize; 5] = [2, 8, 32, 128, 512];
+
+/// Rows of `TAG_ROWS` with the tag in runs: each row flips the state of the
+/// previous one with probability `1 / mean_run`, so tagged and untagged
+/// runs average `mean_run` rows and about half the rows carry the tag.
+fn clustered(mean_run: usize) -> Vec<bool> {
+    let mut on = false;
+    (0..TAG_ROWS)
+        .map(|i| {
+            if mix_hash(i ^ 0x5bd1_e995).is_multiple_of(mean_run as u64) {
+                on = !on;
+            }
+            on
+        })
+        .collect()
+}
+
+fn ae_ecs_tagged_by(tagged: &[bool]) -> (World, Vec<Entity>) {
+    let (mut world, entities) = ae_ecs_world_with_positions_velocities(tagged.len());
+    let mut view = world.view(0);
+    for (&entity, &on) in entities.iter().zip(tagged) {
+        if on {
+            view.add::<Marked>(entity);
+        }
+    }
+    (world, entities)
+}
+
+fn flecs_tagged_by(tagged: &[bool], dont_fragment: bool, cached: bool) -> (FlecsWorld, Vec<u64>) {
+    let (mut world, entities) = FlecsWorld::with_positions_velocities_cached(tagged.len(), cached);
+    let on: Vec<u64> = entities
+        .iter()
+        .zip(tagged)
+        .filter(|(_, on)| **on)
+        .map(|(e, _)| *e)
+        .collect();
+    world.add_tag(&on, dont_fragment);
+    (world, entities)
+}
+
+/// `position.x + velocity.x` over the tagged rows, as the queries sum it.
+fn tagged_sum(tagged: &[bool]) -> f64 {
+    tagged
+        .iter()
+        .enumerate()
+        .filter(|(_, on)| **on)
+        .map(|(i, _)| f64::from(i as f32) + 1.0)
+        .sum()
+}
+
+/// `(&Position, &Velocity)` with `With<Marked>` over `TAG_ROWS` rows, half
+/// tagged, in runs averaging the argument's length: from nearly per row to
+/// several pages.
+#[divan::bench_group]
+mod tag_clusters {
+    use super::*;
+
+    #[divan::bench(name = "ae_ecs", args = CLUSTER_RUNS)]
+    fn ae_ecs(bencher: divan::Bencher, mean_run: usize) {
+        let tagged = clustered(mean_run);
+        let (mut world, _) = ae_ecs_tagged_by(&tagged);
+        let mut view = world.view(0);
+        let mut query = view.query::<(&Position, &Velocity, With<Marked>)>();
+        let mut run = || {
+            let mut sum = 0.0_f64;
+            query.each_ref(|_, (position, velocity, ()), _| {
+                sum += f64::from(position.x) + f64::from(velocity.x);
+            });
+            sum
+        };
+        assert_eq!(run(), tagged_sum(&tagged));
+        bencher.bench_local(|| divan::black_box(run()));
+    }
+
+    #[divan::bench(name = "flecs", args = CLUSTER_RUNS)]
+    fn flecs(bencher: divan::Bencher, mean_run: usize) {
+        flecs_cached(bencher, mean_run, true);
+    }
+
+    #[divan::bench(name = "flecs_uncached", args = CLUSTER_RUNS)]
+    fn flecs_uncached(bencher: divan::Bencher, mean_run: usize) {
+        flecs_cached(bencher, mean_run, false);
+    }
+
+    fn flecs_cached(bencher: divan::Bencher, mean_run: usize, cached: bool) {
+        let tagged = clustered(mean_run);
+        let (mut world, _) = flecs_tagged_by(&tagged, false, cached);
+        assert_eq!(world.tag_query_sum(false, false), tagged_sum(&tagged));
+        bencher.bench_local(|| divan::black_box(world.tag_query_sum(false, false)));
+    }
+}
+
+/// `position.x += velocity.x` on the tagged rows of `TAG_ROWS`, the
+/// argument's percentage tagged, spread evenly: a query that writes.
+#[divan::bench_group]
+mod tag_write {
+    use super::*;
+
+    #[divan::bench(name = "ae_ecs", args = TAG_PERCENTS)]
+    fn ae_ecs(bencher: divan::Bencher, percent: usize) {
+        let mut world = ae_ecs_tagged_world(percent);
+        let mut view = world.view(0);
+        let mut query = view.query::<(&mut Position, &Velocity, With<Marked>)>();
+        let mut run = || {
+            let mut sum = 0.0_f64;
+            query.each_ref(|_, (position, velocity, ()), _| {
+                position.x += velocity.x;
+                sum += f64::from(position.x);
+            });
+            sum
+        };
+        // The first update adds 1 to each `x`: the read benches' sum.
+        assert_eq!(run(), tag_sum(percent, false));
+        bencher.bench_local(|| divan::black_box(run()));
+    }
+
+    #[divan::bench(name = "flecs", args = TAG_PERCENTS)]
+    fn flecs(bencher: divan::Bencher, percent: usize) {
+        flecs_cached(bencher, percent, true);
+    }
+
+    #[divan::bench(name = "flecs_uncached", args = TAG_PERCENTS)]
+    fn flecs_uncached(bencher: divan::Bencher, percent: usize) {
+        flecs_cached(bencher, percent, false);
+    }
+
+    fn flecs_cached(bencher: divan::Bencher, percent: usize, cached: bool) {
+        let mut world = flecs_tagged_world(percent, false, cached);
+        assert_eq!(world.tag_update_sum(false), tag_sum(percent, false));
+        bencher.bench_local(|| divan::black_box(world.tag_update_sum(false)));
+    }
+}
+
+/// Entities whose tag `tag_churn` flips in frame `frame`: `toggles` rows
+/// spread evenly over `TAG_ROWS`, a different set each frame.
+fn churn_rows(frame: usize, toggles: usize) -> impl Iterator<Item = usize> {
+    let stride = TAG_ROWS / toggles;
+    (0..toggles).map(move |k| (k * stride + frame % stride) % TAG_ROWS)
+}
+
+/// Tags flipped per frame in `tag_churn`.
+const CHURN_TOGGLES: [usize; 3] = [100, 1_000, 10_000];
+
+/// A frame of a game loop: flip the tag on the argument's number of
+/// entities, then run `With<Marked>` over `TAG_ROWS` rows, about half
+/// tagged. Flecs moves each flipped entity between tables (plain tag) or
+/// records it outside them (`DontFragment`); ae_ecs flips bits.
+macro_rules! churn_benches {
+    ($dont_fragment:expr, $group:ident) => {
+        #[divan::bench_group]
+        mod $group {
+            use super::*;
+
+            #[divan::bench(name = "ae_ecs", args = CHURN_TOGGLES)]
+            fn ae_ecs(bencher: divan::Bencher, toggles: usize) {
+                let mut tagged: Vec<bool> = (0..TAG_ROWS).map(|i| mix_hash(i) & 1 != 0).collect();
+                let (mut world, entities) = ae_ecs_tagged_by(&tagged);
+                let mut frame = 0;
+                let mut step = |world: &mut World, tagged: &mut Vec<bool>| {
+                    let mut view = world.view(0);
+                    for i in churn_rows(frame, toggles) {
+                        if tagged[i] {
+                            view.remove::<Marked>(entities[i]);
+                        } else {
+                            view.add::<Marked>(entities[i]);
+                        }
+                        tagged[i] = !tagged[i];
+                    }
+                    frame += 1;
+                    let mut sum = 0.0_f64;
+                    view.query::<(&Position, &Velocity, With<Marked>)>()
+                        .each_ref(|_, (position, velocity, ()), _| {
+                            sum += f64::from(position.x) + f64::from(velocity.x);
+                        });
+                    sum
+                };
+                assert_eq!(step(&mut world, &mut tagged), tagged_sum(&tagged));
+                bencher.bench_local(|| divan::black_box(step(&mut world, &mut tagged)));
+            }
+
+            #[divan::bench(name = "flecs", args = CHURN_TOGGLES)]
+            fn flecs(bencher: divan::Bencher, toggles: usize) {
+                flecs_cached(bencher, toggles, true);
+            }
+
+            #[divan::bench(name = "flecs_uncached", args = CHURN_TOGGLES)]
+            fn flecs_uncached(bencher: divan::Bencher, toggles: usize) {
+                flecs_cached(bencher, toggles, false);
+            }
+
+            fn flecs_cached(bencher: divan::Bencher, toggles: usize, cached: bool) {
+                let mut tagged: Vec<bool> = (0..TAG_ROWS).map(|i| mix_hash(i) & 1 != 0).collect();
+                let (mut world, entities) = flecs_tagged_by(&tagged, $dont_fragment, cached);
+                let (mut adds, mut removes) = (Vec::new(), Vec::new());
+                let mut frame = 0;
+                let mut step = |world: &mut FlecsWorld, tagged: &mut Vec<bool>| {
+                    adds.clear();
+                    removes.clear();
+                    for i in churn_rows(frame, toggles) {
+                        if tagged[i] {
+                            removes.push(entities[i])
+                        } else {
+                            adds.push(entities[i])
+                        }
+                        tagged[i] = !tagged[i];
+                    }
+                    frame += 1;
+                    world.remove_tag(&removes, $dont_fragment);
+                    world.add_tag(&adds, $dont_fragment);
+                    world.tag_query_sum($dont_fragment, false)
+                };
+                assert_eq!(step(&mut world, &mut tagged), tagged_sum(&tagged));
+                bencher.bench_local(|| divan::black_box(step(&mut world, &mut tagged)));
+            }
+        }
+    };
+}
+
+churn_benches!(false, tag_churn);
+churn_benches!(true, tag_churn_dont_fragment);
+
+/// `With<Marked>` over `TAG_ROWS` rows spread over `KINDS` archetypes by a
+/// one-byte component (row `i` has kind `i % KINDS`), the argument's
+/// percentage tagged: many archetypes, each with its own bits. Flecs has
+/// twice as many tables (kind, and tag or not).
+#[divan::bench_group]
+mod tag_archetypes {
+    use super::*;
+
+    #[divan::bench(name = "ae_ecs", args = TAG_PERCENTS)]
+    fn ae_ecs(bencher: divan::Bencher, percent: usize) {
+        let (mut world, entities) = ae_ecs_world_with_positions_velocities(TAG_ROWS);
+        let mut view = world.view(0);
+        for (i, &entity) in entities.iter().enumerate() {
+            match i % KINDS {
+                0 => view.add::<K0>(entity),
+                1 => view.add::<K1>(entity),
+                2 => view.add::<K2>(entity),
+                3 => view.add::<K3>(entity),
+                4 => view.add::<K4>(entity),
+                5 => view.add::<K5>(entity),
+                6 => view.add::<K6>(entity),
+                _ => view.add::<K7>(entity),
+            }
+            if tagged(i, percent) {
+                view.add::<Marked>(entity);
+            }
+        }
+        let mut query = view.query::<(&Position, &Velocity, With<Marked>)>();
+        let mut run = || {
+            let mut sum = 0.0_f64;
+            query.each_ref(|_, (position, velocity, ()), _| {
+                sum += f64::from(position.x) + f64::from(velocity.x);
+            });
+            sum
+        };
+        assert_eq!(run(), tag_sum(percent, false));
+        bencher.bench_local(|| divan::black_box(run()));
+    }
+
+    #[divan::bench(name = "flecs", args = TAG_PERCENTS)]
+    fn flecs(bencher: divan::Bencher, percent: usize) {
+        flecs_cached(bencher, percent, true);
+    }
+
+    #[divan::bench(name = "flecs_uncached", args = TAG_PERCENTS)]
+    fn flecs_uncached(bencher: divan::Bencher, percent: usize) {
+        flecs_cached(bencher, percent, false);
+    }
+
+    fn flecs_cached(bencher: divan::Bencher, percent: usize, cached: bool) {
+        let (mut world, entities) = FlecsWorld::with_positions_velocities_cached(TAG_ROWS, cached);
+        for kind in 0..KINDS {
+            let rows: Vec<u64> = entities.iter().skip(kind).step_by(KINDS).copied().collect();
+            // Mix tags past the ten of `tag_mix_*`, as table-splitting kinds.
+            world.add_mix_tag(&rows, MIX_TAGS + kind);
+        }
+        let on: Vec<u64> = (0..TAG_ROWS)
+            .filter(|&i| tagged(i, percent))
+            .map(|i| entities[i])
+            .collect();
+        world.add_tag(&on, false);
+        assert_eq!(world.tag_query_sum(false, false), tag_sum(percent, false));
+        bencher.bench_local(|| divan::black_box(world.tag_query_sum(false, false)));
     }
 }
 
@@ -1313,10 +1665,12 @@ fn comparison_table(output: &str) -> Option<String> {
 
     for row in parse_rows(output) {
         let components: Vec<&str> = row.path.split('/').collect();
-        let Some(implementation_index) = components
-            .iter()
-            .position(|part| matches!(*part, "ae_ecs" | "flecs" | "ae_ecs_rayon" | "ae_ecs_adaptive"))
-        else {
+        let Some(implementation_index) = components.iter().position(|part| {
+            matches!(
+                *part,
+                "ae_ecs" | "flecs" | "flecs_uncached" | "ae_ecs_rayon" | "ae_ecs_adaptive"
+            )
+        }) else {
             continue;
         };
         let implementation = components[implementation_index];
@@ -1331,6 +1685,7 @@ fn comparison_table(output: &str) -> Option<String> {
                 test,
                 ae_ecs: None,
                 flecs: None,
+                flecs_uncached: None,
             });
             tests.len() - 1
         };
@@ -1338,6 +1693,8 @@ fn comparison_table(output: &str) -> Option<String> {
         let slot = &mut tests[index];
         if implementation == "flecs" {
             slot.flecs = Some(row.median);
+        } else if implementation == "flecs_uncached" {
+            slot.flecs_uncached = Some(row.median);
         } else {
             slot.ae_ecs = Some(row.median);
         }
@@ -1347,19 +1704,24 @@ fn comparison_table(output: &str) -> Option<String> {
         return None;
     }
 
+    // "flecs" is Flecs with cached queries (or systems); "flecs uncached"
+    // the same query built without a cache, where a bench has one.
     let headers: &[&[&str]] = &[
-        &["", "ae_ecs", "flecs", "ae_ecs"],
-        &["test", "median", "median", "speedup"],
+        &["", "ae_ecs", "flecs", "flecs", "ae_ecs speedup", "ae_ecs speedup"],
+        &["test", "median", "median", "uncached", "vs flecs", "vs uncached"],
     ];
     let rows: Vec<Vec<String>> = tests
         .into_iter()
         .map(|row| {
-            let speedup = speedup(row.ae_ecs.as_deref(), row.flecs.as_deref());
+            let speedup_cached = speedup(row.ae_ecs.as_deref(), row.flecs.as_deref());
+            let speedup_uncached = speedup(row.ae_ecs.as_deref(), row.flecs_uncached.as_deref());
             vec![
                 row.test,
                 row.ae_ecs.unwrap_or_else(|| "-".to_string()),
                 row.flecs.unwrap_or_else(|| "-".to_string()),
-                speedup,
+                row.flecs_uncached.unwrap_or_else(|| "-".to_string()),
+                speedup_cached,
+                speedup_uncached,
             ]
         })
         .collect();
@@ -1406,6 +1768,7 @@ struct ComparisonRow {
     test: String,
     ae_ecs: Option<String>,
     flecs: Option<String>,
+    flecs_uncached: Option<String>,
 }
 
 fn tree_glyph(line: &str) -> Option<(&'static str, usize)> {

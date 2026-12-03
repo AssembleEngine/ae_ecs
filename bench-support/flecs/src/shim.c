@@ -37,7 +37,7 @@ typedef struct {
     char pad[64 - sizeof(double)];
 } PaddedSum;
 
-#define FB_MIX_TAGS 16
+#define FB_MIX_TAGS 32
 #define FB_MIX_QUERIES 16
 
 typedef struct BenchWorld {
@@ -62,17 +62,27 @@ typedef struct BenchWorld {
     /* tag_queries[dont_fragment][without]: (Position, Velocity) with or
      * without the tag, created on first use. */
     ecs_query_t *tag_queries[2][2];
+    /* tag_write_queries[dont_fragment]: (Position inout, Velocity, tag). */
+    ecs_query_t *tag_write_queries[2];
+    /* Cache kind of the queries below the systems: the plain, tag, write
+     * and mix queries. */
+    ecs_query_cache_kind_t cache_kind;
     /* Plain tags for the tag-mix benches, and the queries made over them. */
     ecs_entity_t mix_tags[FB_MIX_TAGS];
     ecs_query_t *mix_queries[FB_MIX_QUERIES];
     int32_t mix_query_count;
 } BenchWorld;
 
-BenchWorld *fb_world_new(void) {
+/* A world whose benchmark queries are cached (EcsQueryCacheAuto, as Flecs
+ * picks for queries owned by an entity, such as systems) or not
+ * (EcsQueryCacheNone, what ecs_query_init picks for a query with no
+ * entity). */
+BenchWorld *fb_world_new_cached(bool cached) {
     BenchWorld *bw = (BenchWorld *)calloc(1, sizeof(BenchWorld));
     if (!bw) {
         return NULL;
     }
+    bw->cache_kind = cached ? EcsQueryCacheAuto : EcsQueryCacheNone;
 
     bw->world = ecs_init();
     if (!bw->world) {
@@ -102,6 +112,7 @@ BenchWorld *fb_world_new(void) {
     });
 
     ecs_query_desc_t desc = {0};
+    desc.cache_kind = bw->cache_kind;
     desc.terms[0].id = bw->position;
     desc.terms[1].id = bw->velocity;
     desc.terms[0].inout = EcsIn;
@@ -114,6 +125,10 @@ BenchWorld *fb_world_new(void) {
     }
 
     return bw;
+}
+
+BenchWorld *fb_world_new(void) {
+    return fb_world_new_cached(true);
 }
 
 void fb_world_free(BenchWorld *bw) {
@@ -137,6 +152,11 @@ void fb_world_free(BenchWorld *bw) {
             if (bw->tag_queries[i][j]) {
                 ecs_query_fini(bw->tag_queries[i][j]);
             }
+        }
+    }
+    for (int i = 0; i < 2; i++) {
+        if (bw->tag_write_queries[i]) {
+            ecs_query_fini(bw->tag_write_queries[i]);
         }
     }
     for (int32_t i = 0; i < bw->mix_query_count; i++) {
@@ -257,6 +277,7 @@ double fb_tag_query_sum(BenchWorld *bw, bool dont_fragment, bool without) {
     ecs_query_t **slot = &bw->tag_queries[dont_fragment][without];
     if (!*slot) {
         ecs_query_desc_t desc = {0};
+        desc.cache_kind = bw->cache_kind;
         desc.terms[0].id = bw->position;
         desc.terms[0].inout = EcsIn;
         desc.terms[1].id = bw->velocity;
@@ -282,6 +303,38 @@ double fb_tag_query_sum(BenchWorld *bw, bool dont_fragment, bool without) {
     return sum;
 }
 
+/* position.x += velocity.x on the rows with the tag; returns the sum of the
+ * new position.x values. */
+double fb_tag_update_sum(BenchWorld *bw, bool dont_fragment) {
+    ecs_query_t **slot = &bw->tag_write_queries[dont_fragment];
+    if (!*slot) {
+        ecs_query_desc_t desc = {0};
+        desc.cache_kind = bw->cache_kind;
+        desc.terms[0].id = bw->position;
+        desc.terms[0].inout = EcsInOut;
+        desc.terms[1].id = bw->velocity;
+        desc.terms[1].inout = EcsIn;
+        desc.terms[2].id = bw->tags[dont_fragment];
+        desc.terms[2].inout = EcsInOutNone;
+        *slot = ecs_query_init(bw->world, &desc);
+        if (!*slot) {
+            return -1.0;
+        }
+    }
+
+    double sum = 0.0;
+    ecs_iter_t it = ecs_query_iter(bw->world, *slot);
+    while (ecs_query_next(&it)) {
+        Position *positions = ecs_field(&it, Position, 0);
+        Velocity *velocities = ecs_field(&it, Velocity, 1);
+        for (int32_t i = 0; i < it.count; i++) {
+            positions[i].x += velocities[i].x;
+            sum += (double)positions[i].x;
+        }
+    }
+    return sum;
+}
+
 void fb_add_mix_tag(BenchWorld *bw, const uint64_t *entities, int32_t count, int32_t tag) {
     ecs_entity_t id = bw->mix_tags[tag];
     for (int32_t i = 0; i < count; i++) {
@@ -297,6 +350,7 @@ int32_t fb_mix_query(BenchWorld *bw, uint32_t with, uint32_t without) {
         return -1;
     }
     ecs_query_desc_t desc = {0};
+    desc.cache_kind = bw->cache_kind;
     int32_t term = 0;
     desc.terms[term].id = bw->position;
     desc.terms[term++].inout = EcsIn;

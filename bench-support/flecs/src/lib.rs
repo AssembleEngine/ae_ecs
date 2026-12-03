@@ -11,6 +11,7 @@ struct BenchWorld {
 
 extern "C" {
     fn fb_world_new() -> *mut BenchWorld;
+    fn fb_world_new_cached(cached: bool) -> *mut BenchWorld;
     fn fb_world_free(world: *mut BenchWorld);
 
     fn fb_spawn_individual(world: *mut BenchWorld, count: i32, out: *mut u64);
@@ -27,6 +28,7 @@ extern "C" {
     fn fb_remove_tag(world: *mut BenchWorld, entities: *const u64, count: i32, dont_fragment: bool);
     fn fb_tag_query_sum(world: *mut BenchWorld, dont_fragment: bool, without: bool) -> f64;
 
+    fn fb_tag_update_sum(world: *mut BenchWorld, dont_fragment: bool) -> f64;
     fn fb_add_mix_tag(world: *mut BenchWorld, entities: *const u64, count: i32, tag: i32);
     fn fb_mix_query(world: *mut BenchWorld, with: u32, without: u32) -> i32;
     fn fb_mix_query_sum(world: *mut BenchWorld, index: i32) -> f64;
@@ -53,6 +55,26 @@ impl FlecsWorld {
         let ptr = unsafe { fb_world_new() };
         assert!(!ptr.is_null(), "failed to create Flecs world");
         Self { ptr }
+    }
+
+    /// A world whose benchmark queries (`query_sum`, the tag, write and mix
+    /// queries) are cached or not. [`Self::new`] caches them; systems and
+    /// the hierarchy queries are always cached.
+    pub fn new_cached(cached: bool) -> Self {
+        // SAFETY: the C shim returns a valid world or NULL.
+        let ptr = unsafe { fb_world_new_cached(cached) };
+        assert!(!ptr.is_null(), "failed to create Flecs world");
+        Self { ptr }
+    }
+
+    /// [`Self::with_positions_velocities`] in a [`Self::new_cached`] world.
+    pub fn with_positions_velocities_cached(count: usize, cached: bool) -> (Self, Vec<u64>) {
+        let world = Self::new_cached(cached);
+        let mut entities = vec![0; count];
+        unsafe {
+            fb_spawn_positions_velocities(world.ptr, count as i32, entities.as_mut_ptr());
+        }
+        (world, entities)
     }
 
     pub fn with_positions(count: usize) -> (Self, Vec<u64>) {
@@ -137,8 +159,16 @@ impl FlecsWorld {
         sum
     }
 
+    /// `position.x += velocity.x` on the rows with the tag of
+    /// [`Self::add_tag`]; returns the sum of the new `position.x` values.
+    pub fn tag_update_sum(&mut self, dont_fragment: bool) -> f64 {
+        let sum = unsafe { fb_tag_update_sum(self.ptr, dont_fragment) };
+        assert!(sum >= 0.0, "failed to create Flecs tag write query");
+        sum
+    }
+
     /// Plain (table-splitting) tags for the tag-mix benches.
-    pub const MIX_TAGS: usize = 16;
+    pub const MIX_TAGS: usize = 32;
 
     /// Add mix tag `tag` (below [`Self::MIX_TAGS`]) to each entity.
     pub fn add_mix_tag(&mut self, entities: &[u64], tag: usize) {

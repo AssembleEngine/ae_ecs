@@ -432,6 +432,12 @@ time and a value below `x1.00` means ae_ecs is slower. The release
 build disables Flecs debug checks. Structural benchmarks time operations on
 fresh inputs and exclude world construction and teardown. Both serial query
 benchmarks reuse their query and accumulate the same values in 64-bit floats.
+The `flecs` column is Flecs with cached queries (`EcsQueryCacheAuto`, which
+Flecs picks for a query owned by an entity, such as a system); where a bench
+also runs the query uncached (`EcsQueryCacheNone`, what `ecs_query_init`
+picks for a query with no entity), the `flecs uncached` column shows it, with
+a second speedup. The cache keeps the list of matching tables, so it matters
+for queries over many tables (`tag_mix_*`), hardly over one or two.
 Use `--rows` for the detailed per-implementation table (fastest/slowest/median/
 mean/samples/iters), or `--tree` for Divan's original tree. Filters and
 `--test`/`--list` are handled by Divan itself.
@@ -457,6 +463,10 @@ Scenarios:
 | `query_with_tag`, `query_without_tag` | Iterate `(&Position, &Velocity)` over 100k rows with `With<Marked>` or `Without<Marked>`, the tag on 1, 10, 50 or 100% of the rows, spread evenly. Flecs: a plain tag, so tagged rows sit in their own table |
 | `*_dont_fragment` | The four above against a Flecs `DontFragment` tag, kept outside tables like an ae_ecs tag |
 | `tag_mix_scattered`, `tag_mix_runs` | 100k rows of `Position` + `Velocity` with ten tags, each on about half the rows in random combinations, so Flecs spreads them over up to 1024 tables (plain tags) and ae_ecs keeps one archetype. Queries: `all` (no tag), `with_1`, `with_3`, `with_6`, `with_2_without_2` and `without_3`, matching from 100% to about 1.6% of rows. `scattered` draws each row's combination; `runs` gives one combination to each 256 consecutive rows |
+| `tag_clusters` | `With<Marked>` over 100k rows, half tagged in runs averaging 2 to 512 rows (each row flips the state with probability 1/run). Flecs: a plain tag |
+| `tag_write` | `position.x += velocity.x` on the tagged rows, 1 to 100% of 100k spread evenly: a query that writes |
+| `tag_churn`, `tag_churn_dont_fragment` | One frame: flip the tag on 100, 1k or 10k of 100k entities, then `With<Marked>` over them (about half tagged). Flecs: a plain tag (each flip moves the entity) or a `DontFragment` one |
+| `tag_archetypes` | `With<Marked>` over 100k rows in 8 archetypes (a one-byte kind component, kind = row % 8), 1 to 100% tagged. Flecs: 16 tables |
 
 Sizes are `1k`, `10k`, and `100k` entities, except for the `drifting_*`
 cycles, which set their own, the tag queries, whose argument is the
