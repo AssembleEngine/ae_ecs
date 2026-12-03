@@ -23,6 +23,14 @@ extern "C" {
 
     fn fb_query_sum(world: *mut BenchWorld) -> f64;
 
+    fn fb_add_tag(world: *mut BenchWorld, entities: *const u64, count: i32, dont_fragment: bool);
+    fn fb_remove_tag(world: *mut BenchWorld, entities: *const u64, count: i32, dont_fragment: bool);
+    fn fb_tag_query_sum(world: *mut BenchWorld, dont_fragment: bool, without: bool) -> f64;
+
+    fn fb_add_mix_tag(world: *mut BenchWorld, entities: *const u64, count: i32, tag: i32);
+    fn fb_mix_query(world: *mut BenchWorld, with: u32, without: u32) -> i32;
+    fn fb_mix_query_sum(world: *mut BenchWorld, index: i32) -> f64;
+
     fn fb_enable_parallel(world: *mut BenchWorld, threads: i32) -> bool;
     fn fb_run_parallel(world: *mut BenchWorld) -> f64;
 
@@ -105,6 +113,55 @@ impl FlecsWorld {
         unsafe { fb_query_sum(self.ptr) }
     }
 
+    /// Add a tag to each entity: a plain Flecs tag, which moves the entity
+    /// to another table, or with `dont_fragment` one kept outside tables.
+    pub fn add_tag(&mut self, entities: &[u64], dont_fragment: bool) {
+        unsafe {
+            fb_add_tag(self.ptr, entities.as_ptr(), entities.len() as i32, dont_fragment);
+        }
+    }
+
+    /// Remove the tag [`Self::add_tag`] adds.
+    pub fn remove_tag(&mut self, entities: &[u64], dont_fragment: bool) {
+        unsafe {
+            fb_remove_tag(self.ptr, entities.as_ptr(), entities.len() as i32, dont_fragment);
+        }
+    }
+
+    /// Sum of `position.x + velocity.x` over the `(Position, Velocity)` rows
+    /// that have the tag, or with `without` that lack it. The query is
+    /// created on the first call and cached.
+    pub fn tag_query_sum(&mut self, dont_fragment: bool, without: bool) -> f64 {
+        let sum = unsafe { fb_tag_query_sum(self.ptr, dont_fragment, without) };
+        assert!(sum >= 0.0, "failed to create Flecs tag query");
+        sum
+    }
+
+    /// Plain (table-splitting) tags for the tag-mix benches.
+    pub const MIX_TAGS: usize = 16;
+
+    /// Add mix tag `tag` (below [`Self::MIX_TAGS`]) to each entity.
+    pub fn add_mix_tag(&mut self, entities: &[u64], tag: usize) {
+        assert!(tag < Self::MIX_TAGS);
+        unsafe {
+            fb_add_mix_tag(self.ptr, entities.as_ptr(), entities.len() as i32, tag as i32);
+        }
+    }
+
+    /// Create a `(Position, Velocity)` query requiring the mix tags whose
+    /// bits are set in `with` and excluding those in `without`. The world
+    /// owns it; pass the returned handle to [`Self::mix_query_sum`].
+    pub fn mix_query(&mut self, with: u32, without: u32) -> MixQuery {
+        let index = unsafe { fb_mix_query(self.ptr, with, without) };
+        assert!(index >= 0, "failed to create Flecs mix query");
+        MixQuery(index)
+    }
+
+    /// Sum of `position.x + velocity.x` over the rows `query` matches.
+    pub fn mix_query_sum(&mut self, query: MixQuery) -> f64 {
+        unsafe { fb_mix_query_sum(self.ptr, query.0) }
+    }
+
     /// Registers a multi-threaded `(Position, Velocity)` system and starts
     /// `threads` Flecs worker threads. Call once per world.
     pub fn enable_parallel(&mut self, threads: usize) {
@@ -136,6 +193,10 @@ impl FlecsWorld {
         unsafe { fb_run_spin(self.ptr, iterations) }
     }
 }
+
+/// A query made by [`FlecsWorld::mix_query`], valid for that world.
+#[derive(Clone, Copy)]
+pub struct MixQuery(i32);
 
 /// Which Flecs hierarchy storage to use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -37,6 +37,9 @@ typedef struct {
     char pad[64 - sizeof(double)];
 } PaddedSum;
 
+#define FB_MIX_TAGS 16
+#define FB_MIX_QUERIES 16
+
 typedef struct BenchWorld {
     ecs_world_t *world;
     ecs_entity_t position;
@@ -53,6 +56,16 @@ typedef struct BenchWorld {
     ecs_query_t *q_parent;
     ecs_entity_t spin_system;
     uint32_t spin_iterations;
+    /* tags[0]: a plain tag, which splits tables; tags[1]: a DontFragment
+     * tag, kept outside tables. */
+    ecs_entity_t tags[2];
+    /* tag_queries[dont_fragment][without]: (Position, Velocity) with or
+     * without the tag, created on first use. */
+    ecs_query_t *tag_queries[2][2];
+    /* Plain tags for the tag-mix benches, and the queries made over them. */
+    ecs_entity_t mix_tags[FB_MIX_TAGS];
+    ecs_query_t *mix_queries[FB_MIX_QUERIES];
+    int32_t mix_query_count;
 } BenchWorld;
 
 BenchWorld *fb_world_new(void) {
@@ -78,6 +91,12 @@ BenchWorld *fb_world_new(void) {
     bw->position = ecs_id(Position);
     bw->velocity = ecs_id(Velocity);
     bw->health = ecs_id(Health);
+    bw->tags[0] = ecs_new(bw->world);
+    bw->tags[1] = ecs_new(bw->world);
+    ecs_add_id(bw->world, bw->tags[1], EcsDontFragment);
+    for (int i = 0; i < FB_MIX_TAGS; i++) {
+        bw->mix_tags[i] = ecs_new(bw->world);
+    }
     ecs_set_hooks_id(bw->world, bw->health, &(ecs_type_hooks_t){
         .ctor = flecs_default_ctor
     });
@@ -112,6 +131,16 @@ void fb_world_free(BenchWorld *bw) {
     }
     if (bw->q_parent) {
         ecs_query_fini(bw->q_parent);
+    }
+    for (int i = 0; i < 2; i++) {
+        for (int j = 0; j < 2; j++) {
+            if (bw->tag_queries[i][j]) {
+                ecs_query_fini(bw->tag_queries[i][j]);
+            }
+        }
+    }
+    for (int32_t i = 0; i < bw->mix_query_count; i++) {
+        ecs_query_fini(bw->mix_queries[i]);
     }
     if (bw->world) {
         ecs_fini(bw->world);
@@ -207,6 +236,101 @@ void fb_delete_entities(BenchWorld *bw, const uint64_t *entities, int32_t count)
     for (int32_t i = 0; i < count; i++) {
         ecs_delete(bw->world, (ecs_entity_t)entities[i]);
     }
+}
+
+void fb_add_tag(BenchWorld *bw, const uint64_t *entities, int32_t count, bool dont_fragment) {
+    ecs_entity_t tag = bw->tags[dont_fragment];
+    for (int32_t i = 0; i < count; i++) {
+        ecs_add_id(bw->world, (ecs_entity_t)entities[i], tag);
+    }
+}
+
+void fb_remove_tag(BenchWorld *bw, const uint64_t *entities, int32_t count, bool dont_fragment) {
+    ecs_entity_t tag = bw->tags[dont_fragment];
+    for (int32_t i = 0; i < count; i++) {
+        ecs_remove_id(bw->world, (ecs_entity_t)entities[i], tag);
+    }
+}
+
+/* Sum of position.x + velocity.x over the rows with (or without) the tag. */
+double fb_tag_query_sum(BenchWorld *bw, bool dont_fragment, bool without) {
+    ecs_query_t **slot = &bw->tag_queries[dont_fragment][without];
+    if (!*slot) {
+        ecs_query_desc_t desc = {0};
+        desc.terms[0].id = bw->position;
+        desc.terms[0].inout = EcsIn;
+        desc.terms[1].id = bw->velocity;
+        desc.terms[1].inout = EcsIn;
+        desc.terms[2].id = bw->tags[dont_fragment];
+        desc.terms[2].inout = EcsInOutNone;
+        desc.terms[2].oper = without ? EcsNot : EcsAnd;
+        *slot = ecs_query_init(bw->world, &desc);
+        if (!*slot) {
+            return -1.0;
+        }
+    }
+
+    double sum = 0.0;
+    ecs_iter_t it = ecs_query_iter(bw->world, *slot);
+    while (ecs_query_next(&it)) {
+        Position *positions = ecs_field(&it, Position, 0);
+        Velocity *velocities = ecs_field(&it, Velocity, 1);
+        for (int32_t i = 0; i < it.count; i++) {
+            sum += (double)positions[i].x + (double)velocities[i].x;
+        }
+    }
+    return sum;
+}
+
+void fb_add_mix_tag(BenchWorld *bw, const uint64_t *entities, int32_t count, int32_t tag) {
+    ecs_entity_t id = bw->mix_tags[tag];
+    for (int32_t i = 0; i < count; i++) {
+        ecs_add_id(bw->world, (ecs_entity_t)entities[i], id);
+    }
+}
+
+/* A (Position, Velocity) query with the mix tags in `with` (bit k: tag k)
+ * and none of those in `without`. Returns its index for fb_mix_query_sum,
+ * or -1 on failure. */
+int32_t fb_mix_query(BenchWorld *bw, uint32_t with, uint32_t without) {
+    if (bw->mix_query_count >= FB_MIX_QUERIES) {
+        return -1;
+    }
+    ecs_query_desc_t desc = {0};
+    int32_t term = 0;
+    desc.terms[term].id = bw->position;
+    desc.terms[term++].inout = EcsIn;
+    desc.terms[term].id = bw->velocity;
+    desc.terms[term++].inout = EcsIn;
+    for (int32_t k = 0; k < FB_MIX_TAGS; k++) {
+        if ((with | without) & (1u << k)) {
+            if (term >= FLECS_TERM_COUNT_MAX) {
+                return -1;
+            }
+            desc.terms[term].id = bw->mix_tags[k];
+            desc.terms[term].inout = EcsInOutNone;
+            desc.terms[term++].oper = (without & (1u << k)) ? EcsNot : EcsAnd;
+        }
+    }
+    ecs_query_t *query = ecs_query_init(bw->world, &desc);
+    if (!query) {
+        return -1;
+    }
+    bw->mix_queries[bw->mix_query_count] = query;
+    return bw->mix_query_count++;
+}
+
+double fb_mix_query_sum(BenchWorld *bw, int32_t index) {
+    double sum = 0.0;
+    ecs_iter_t it = ecs_query_iter(bw->world, bw->mix_queries[index]);
+    while (ecs_query_next(&it)) {
+        Position *positions = ecs_field(&it, Position, 0);
+        Velocity *velocities = ecs_field(&it, Velocity, 1);
+        for (int32_t i = 0; i < it.count; i++) {
+            sum += (double)positions[i].x + (double)velocities[i].x;
+        }
+    }
+    return sum;
 }
 
 double fb_query_sum(BenchWorld *bw) {

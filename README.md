@@ -453,9 +453,14 @@ Scenarios:
 | `hierarchy_reparent_propagate` | Per frame, move the first level-1 subtree of every 100th tree between depth 1 and depth 3, then propagate. Flecs `Parent` storage |
 | `drifting_work_per_row` | One 512-frame cycle of a heavy `(&mut Position, &Velocity)` loop on 4 threads over 2048 rows, per-row work drifting from 1 to 128 iterations of float math: `for_each_par_adaptive` vs. a `multi_threaded` Flecs system |
 | `drifting_row_count` | Same loop at 32 iterations per row while the row count drifts from 256 to 8192 and back through spawns and despawns between frames |
+| `add_tag`, `remove_tag` | Set or clear a tag (`Marked`, zero-sized) on every entity of `Position` + `Velocity`. Flecs: a plain tag, which moves each entity to another table |
+| `query_with_tag`, `query_without_tag` | Iterate `(&Position, &Velocity)` over 100k rows with `With<Marked>` or `Without<Marked>`, the tag on 1, 10, 50 or 100% of the rows, spread evenly. Flecs: a plain tag, so tagged rows sit in their own table |
+| `*_dont_fragment` | The four above against a Flecs `DontFragment` tag, kept outside tables like an ae_ecs tag |
+| `tag_mix_scattered`, `tag_mix_runs` | 100k rows of `Position` + `Velocity` with ten tags, each on about half the rows in random combinations, so Flecs spreads them over up to 1024 tables (plain tags) and ae_ecs keeps one archetype. Queries: `all` (no tag), `with_1`, `with_3`, `with_6`, `with_2_without_2` and `without_3`, matching from 100% to about 1.6% of rows. `scattered` draws each row's combination; `runs` gives one combination to each 256 consecutive rows |
 
 Sizes are `1k`, `10k`, and `100k` entities, except for the `drifting_*`
-cycles, which set their own.  In the parallel scenario each
+cycles, which set their own, the tag queries, whose argument is the
+tagged percentage, and the tag mixes, whose argument is the query shape.  In the parallel scenario each
 Flecs sample is one pipeline frame on worker threads started with
 `ecs_set_threads`, including the sync point; the ae_ecs sample likewise includes
 applying the (empty) deferred buffer.

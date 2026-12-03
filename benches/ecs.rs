@@ -24,8 +24,8 @@
 use std::ffi::OsString;
 use std::process::{Command, ExitCode};
 
-use ae_ecs::{Entity, World};
-use flecs_bench::{FlecsHierarchy, FlecsWorld, HierarchyStorage};
+use ae_ecs::{Entity, QueryData, With, Without, World};
+use flecs_bench::{FlecsHierarchy, FlecsWorld, HierarchyStorage, MixQuery};
 
 #[ae_ecs::component]
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
@@ -61,7 +61,27 @@ struct WorldPos {
     y: f32,
 }
 
+/// A tag: a zero-sized component, kept as one bit per row.
+#[ae_ecs::component]
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+struct Marked;
+
+/// The tags of the tag-mix benches: each row carries a combination of them.
+macro_rules! mix_tags {
+    ($($name:ident),*) => {$(
+        #[ae_ecs::component]
+        #[derive(Default, Clone, Copy, Debug, PartialEq)]
+        struct $name;
+    )*};
+}
+mix_tags!(M0, M1, M2, M3, M4, M5, M6, M7, M8, M9);
+const MIX_TAGS: usize = 10;
+
 const COUNTS: [usize; 3] = [1_000, 10_000, 100_000];
+
+/// Rows of the tag query benches, and the share of them tagged, in percent.
+const TAG_ROWS: usize = 100_000;
+const TAG_PERCENTS: [usize; 4] = [1, 10, 50, 100];
 
 /// Threads working on `query_iteration_parallel`, including the calling
 /// thread, for both sides (Flecs `ecs_set_threads`, ae_ecs pool + caller).
@@ -72,6 +92,17 @@ fn ae_ecs_world() -> World {
     world.register::<Position>();
     world.register::<Velocity>();
     world.register::<Health>();
+    world.register::<Marked>();
+    world.register::<M0>();
+    world.register::<M1>();
+    world.register::<M2>();
+    world.register::<M3>();
+    world.register::<M4>();
+    world.register::<M5>();
+    world.register::<M6>();
+    world.register::<M7>();
+    world.register::<M8>();
+    world.register::<M9>();
     world
 }
 
@@ -368,6 +399,374 @@ mod query_iteration {
     fn flecs(bencher: divan::Bencher, count: usize) {
         let (mut world, _) = FlecsWorld::with_positions_velocities(count);
         bencher.bench_local(|| divan::black_box(world.query_sum()));
+    }
+}
+
+/// Whether row `i` of a tag bench carries the tag: `percent` of the rows,
+/// spread evenly (every 100th row at 1%, every other row at 50%).
+fn tagged(i: usize, percent: usize) -> bool {
+    (i * percent) % 100 < percent
+}
+
+/// The sum the tag query benches compute: `position.x + velocity.x` over the
+/// rows with the tag, or with `without` over those without it.
+fn tag_sum(percent: usize, without: bool) -> f64 {
+    (0..TAG_ROWS)
+        .filter(|&i| tagged(i, percent) != without)
+        .map(|i| f64::from(i as f32) + 1.0)
+        .sum()
+}
+
+fn ae_ecs_tagged_world(percent: usize) -> World {
+    let (mut world, entities) = ae_ecs_world_with_positions_velocities(TAG_ROWS);
+    let mut view = world.view(0);
+    for (i, &entity) in entities.iter().enumerate() {
+        if tagged(i, percent) {
+            view.add::<Marked>(entity);
+        }
+    }
+    world
+}
+
+fn flecs_tagged_world(percent: usize, dont_fragment: bool) -> FlecsWorld {
+    let (mut world, entities) = FlecsWorld::with_positions_velocities(TAG_ROWS);
+    let tagged: Vec<u64> = entities
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| tagged(i, percent))
+        .map(|(_, &entity)| entity)
+        .collect();
+    world.add_tag(&tagged, dont_fragment);
+    world
+}
+
+/// The tag scenarios, once per kind of Flecs tag. ae_ecs runs the same code
+/// in both groups: its tags never split archetypes.
+///
+/// - `add_tag`, `remove_tag`: set or clear the tag on every entity. A plain
+///   Flecs tag moves each entity to another table; ae_ecs and a Flecs
+///   `DontFragment` tag only record it.
+/// - `query_with_tag`, `query_without_tag`: sum `(Position, Velocity)` over
+///   `TAG_ROWS` rows of which the argument's percentage carry the tag.
+macro_rules! tag_benches {
+    ($dont_fragment:expr, $add:ident, $remove:ident, $with:ident, $without:ident) => {
+        #[divan::bench_group]
+        mod $add {
+            use super::*;
+
+            #[divan::bench(name = "ae_ecs", args = COUNTS)]
+            fn ae_ecs(bencher: divan::Bencher, count: usize) {
+                bencher
+                    .with_inputs(|| ae_ecs_world_with_positions_velocities(count))
+                    .bench_refs(|(world, entities)| {
+                        let mut view = world.view(0);
+                        for entity in entities.iter() {
+                            view.add::<Marked>(*entity);
+                        }
+                    });
+            }
+
+            #[divan::bench(name = "flecs", args = COUNTS)]
+            fn flecs(bencher: divan::Bencher, count: usize) {
+                bencher
+                    .with_inputs(|| FlecsWorld::with_positions_velocities(count))
+                    .bench_refs(|(world, entities)| world.add_tag(entities, $dont_fragment));
+            }
+        }
+
+        #[divan::bench_group]
+        mod $remove {
+            use super::*;
+
+            #[divan::bench(name = "ae_ecs", args = COUNTS)]
+            fn ae_ecs(bencher: divan::Bencher, count: usize) {
+                bencher
+                    .with_inputs(|| {
+                        let (mut world, entities) = ae_ecs_world_with_positions_velocities(count);
+                        let mut view = world.view(0);
+                        for entity in entities.iter() {
+                            view.add::<Marked>(*entity);
+                        }
+                        (world, entities)
+                    })
+                    .bench_refs(|(world, entities)| {
+                        let mut view = world.view(0);
+                        for entity in entities.iter() {
+                            view.remove::<Marked>(*entity);
+                        }
+                    });
+            }
+
+            #[divan::bench(name = "flecs", args = COUNTS)]
+            fn flecs(bencher: divan::Bencher, count: usize) {
+                bencher
+                    .with_inputs(|| {
+                        let (mut world, entities) = FlecsWorld::with_positions_velocities(count);
+                        world.add_tag(&entities, $dont_fragment);
+                        (world, entities)
+                    })
+                    .bench_refs(|(world, entities)| world.remove_tag(entities, $dont_fragment));
+            }
+        }
+
+        #[divan::bench_group]
+        mod $with {
+            use super::*;
+
+            #[divan::bench(name = "ae_ecs", args = TAG_PERCENTS)]
+            fn ae_ecs(bencher: divan::Bencher, percent: usize) {
+                let mut world = ae_ecs_tagged_world(percent);
+                let mut view = world.view(0);
+                let mut query = view.query::<(&Position, &Velocity, With<Marked>)>();
+                let mut run = || {
+                    let mut sum = 0.0_f64;
+                    query.each_ref(|_, (position, velocity, ()), _| {
+                        sum += f64::from(position.x) + f64::from(velocity.x);
+                    });
+                    sum
+                };
+                assert_eq!(run(), tag_sum(percent, false));
+                bencher.bench_local(|| divan::black_box(run()));
+            }
+
+            #[divan::bench(name = "flecs", args = TAG_PERCENTS)]
+            fn flecs(bencher: divan::Bencher, percent: usize) {
+                let mut world = flecs_tagged_world(percent, $dont_fragment);
+                assert_eq!(
+                    world.tag_query_sum($dont_fragment, false),
+                    tag_sum(percent, false)
+                );
+                bencher.bench_local(|| divan::black_box(world.tag_query_sum($dont_fragment, false)));
+            }
+        }
+
+        #[divan::bench_group]
+        mod $without {
+            use super::*;
+
+            #[divan::bench(name = "ae_ecs", args = TAG_PERCENTS)]
+            fn ae_ecs(bencher: divan::Bencher, percent: usize) {
+                let mut world = ae_ecs_tagged_world(percent);
+                let mut view = world.view(0);
+                let mut query = view.query::<(&Position, &Velocity, Without<Marked>)>();
+                let mut run = || {
+                    let mut sum = 0.0_f64;
+                    query.each_ref(|_, (position, velocity, ()), _| {
+                        sum += f64::from(position.x) + f64::from(velocity.x);
+                    });
+                    sum
+                };
+                assert_eq!(run(), tag_sum(percent, true));
+                bencher.bench_local(|| divan::black_box(run()));
+            }
+
+            #[divan::bench(name = "flecs", args = TAG_PERCENTS)]
+            fn flecs(bencher: divan::Bencher, percent: usize) {
+                let mut world = flecs_tagged_world(percent, $dont_fragment);
+                assert_eq!(world.tag_query_sum($dont_fragment, true), tag_sum(percent, true));
+                bencher.bench_local(|| divan::black_box(world.tag_query_sum($dont_fragment, true)));
+            }
+        }
+    };
+}
+
+// Against a plain Flecs tag, which splits tables.
+tag_benches!(false, add_tag, remove_tag, query_with_tag, query_without_tag);
+// Against a Flecs `DontFragment` tag, which does not.
+tag_benches!(
+    true,
+    add_tag_dont_fragment,
+    remove_tag_dont_fragment,
+    query_with_tag_dont_fragment,
+    query_without_tag_dont_fragment
+);
+
+/// Rows of the tag-mix benches.
+const MIX_ROWS: usize = 100_000;
+
+/// Rows sharing one combination in the `runs` layout.
+const MIX_RUN: usize = 256;
+
+/// Query shapes of the tag-mix benches: name, tags required, tags excluded
+/// (bit `k`: tag `Mk`). Each tag is on about half the rows, so a shape
+/// matches about `2^-(required + excluded)` of them.
+const MIX_SHAPES: [&str; 6] = ["all", "with_1", "with_3", "with_6", "with_2_without_2", "without_3"];
+
+fn mix_masks(shape: &str) -> (u32, u32) {
+    match shape {
+        "all" => (0, 0),
+        "with_1" => (0b1, 0),
+        "with_3" => (0b111, 0),
+        "with_6" => (0b11_1111, 0),
+        "with_2_without_2" => (0b11, 0b1100),
+        "without_3" => (0, 0b111),
+        _ => unreachable!("unknown shape {shape}"),
+    }
+}
+
+/// A fixed mix of 64 bits, for tag combinations.
+fn mix_hash(x: usize) -> u64 {
+    let mut z = (x as u64).wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// The tags of row `i`: random per row (`runs == false`) or per run of
+/// `MIX_RUN` rows. Up to 1024 combinations, so up to 1024 Flecs tables.
+fn mix_combination(i: usize, runs: bool) -> u32 {
+    let key = if runs { i / MIX_RUN } else { i };
+    (mix_hash(key) & ((1 << MIX_TAGS) - 1)) as u32
+}
+
+fn mix_sum(shape: &str, runs: bool) -> f64 {
+    let (with, without) = mix_masks(shape);
+    (0..MIX_ROWS)
+        .filter(|&i| {
+            let tags = mix_combination(i, runs);
+            tags & with == with && tags & without == 0
+        })
+        .map(|i| f64::from(i as f32) + 1.0)
+        .sum()
+}
+
+fn ae_ecs_mix_world(runs: bool) -> World {
+    let (mut world, entities) = ae_ecs_world_with_positions_velocities(MIX_ROWS);
+    let mut view = world.view(0);
+    for (i, &entity) in entities.iter().enumerate() {
+        let tags = mix_combination(i, runs);
+        let add = |k: usize| tags & (1 << k) != 0;
+        if add(0) {
+            view.add::<M0>(entity);
+        }
+        if add(1) {
+            view.add::<M1>(entity);
+        }
+        if add(2) {
+            view.add::<M2>(entity);
+        }
+        if add(3) {
+            view.add::<M3>(entity);
+        }
+        if add(4) {
+            view.add::<M4>(entity);
+        }
+        if add(5) {
+            view.add::<M5>(entity);
+        }
+        if add(6) {
+            view.add::<M6>(entity);
+        }
+        if add(7) {
+            view.add::<M7>(entity);
+        }
+        if add(8) {
+            view.add::<M8>(entity);
+        }
+        if add(9) {
+            view.add::<M9>(entity);
+        }
+    }
+    world
+}
+
+/// Time `((&Position, &Velocity), F)` over `world`, after checking its sum.
+fn ae_ecs_mix_query<F: QueryData>(bencher: divan::Bencher, world: &mut World, expected: f64) {
+    let mut view = world.view(0);
+    let mut query = view.query::<((&Position, &Velocity), F)>();
+    let mut run = || {
+        let mut sum = 0.0_f64;
+        query.each_ref(|_, ((position, velocity), _), _| {
+            sum += f64::from(position.x) + f64::from(velocity.x);
+        });
+        sum
+    };
+    assert_eq!(run(), expected);
+    bencher.bench_local(|| divan::black_box(run()));
+}
+
+fn ae_ecs_mix_bench(bencher: divan::Bencher, shape: &str, runs: bool) {
+    let mut world = ae_ecs_mix_world(runs);
+    let expected = mix_sum(shape, runs);
+    let world = &mut world;
+    match shape {
+        "all" => {
+            // No filter: the plain query.
+            let mut view = world.view(0);
+            let mut query = view.query::<(&Position, &Velocity)>();
+            let mut run = || {
+                let mut sum = 0.0_f64;
+                query.each_ref(|_, (position, velocity), _| {
+                    sum += f64::from(position.x) + f64::from(velocity.x);
+                });
+                sum
+            };
+            assert_eq!(run(), expected);
+            bencher.bench_local(|| divan::black_box(run()));
+        }
+        "with_1" => ae_ecs_mix_query::<With<M0>>(bencher, world, expected),
+        "with_3" => ae_ecs_mix_query::<(With<M0>, With<M1>, With<M2>)>(bencher, world, expected),
+        "with_6" => {
+            ae_ecs_mix_query::<(With<M0>, With<M1>, With<M2>, With<M3>, With<M4>, With<M5>)>(bencher, world, expected)
+        }
+        "with_2_without_2" => {
+            ae_ecs_mix_query::<(With<M0>, With<M1>, Without<M2>, Without<M3>)>(bencher, world, expected)
+        }
+        "without_3" => ae_ecs_mix_query::<(Without<M0>, Without<M1>, Without<M2>)>(bencher, world, expected),
+        _ => unreachable!("unknown shape {shape}"),
+    }
+}
+
+fn flecs_mix_bench(bencher: divan::Bencher, shape: &str, runs: bool) {
+    let (mut world, entities) = FlecsWorld::with_positions_velocities(MIX_ROWS);
+    for k in 0..MIX_TAGS {
+        let tagged: Vec<u64> = entities
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| mix_combination(i, runs) & (1 << k) != 0)
+            .map(|(_, &entity)| entity)
+            .collect();
+        world.add_mix_tag(&tagged, k);
+    }
+    let (with, without) = mix_masks(shape);
+    let query: MixQuery = world.mix_query(with, without);
+    assert_eq!(world.mix_query_sum(query), mix_sum(shape, runs));
+    bencher.bench_local(|| divan::black_box(world.mix_query_sum(query)));
+}
+
+/// Ten tags, each on about half of `MIX_ROWS` rows, in random combinations:
+/// Flecs splits the rows over up to 1024 tables and picks the matching
+/// ones; ae_ecs keeps one archetype and masks each 64-row word. Each row has
+/// its own combination.
+#[divan::bench_group]
+mod tag_mix_scattered {
+    use super::*;
+
+    #[divan::bench(name = "ae_ecs", args = MIX_SHAPES)]
+    fn ae_ecs(bencher: divan::Bencher, shape: &str) {
+        ae_ecs_mix_bench(bencher, shape, false);
+    }
+
+    #[divan::bench(name = "flecs", args = MIX_SHAPES)]
+    fn flecs(bencher: divan::Bencher, shape: &str) {
+        flecs_mix_bench(bencher, shape, false);
+    }
+}
+
+/// As `tag_mix_scattered`, with each combination on a run of `MIX_RUN`
+/// consecutive rows, as when a group of units spawns together.
+#[divan::bench_group]
+mod tag_mix_runs {
+    use super::*;
+
+    #[divan::bench(name = "ae_ecs", args = MIX_SHAPES)]
+    fn ae_ecs(bencher: divan::Bencher, shape: &str) {
+        ae_ecs_mix_bench(bencher, shape, true);
+    }
+
+    #[divan::bench(name = "flecs", args = MIX_SHAPES)]
+    fn flecs(bencher: divan::Bencher, shape: &str) {
+        flecs_mix_bench(bencher, shape, true);
     }
 }
 
