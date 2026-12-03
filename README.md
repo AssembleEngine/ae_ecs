@@ -1,8 +1,13 @@
 # ae_ecs
 
-A minimal Rust archetype ECS scaffold modeled after Flecs 4.2.  The goal of this
-first version is to establish the storage and mutation architecture, not to
-reimplement the full Flecs feature surface.
+**Early prototype.** An archetype ECS in Rust, modeled after Flecs 4.2 and
+built for [AssembleEngine](https://github.com/AssembleEngine/AssembleEngine),
+which uses it for its deterministic sim and its render world. The API changes
+with the engine's needs, and it does not try to reimplement the full Flecs
+feature surface.
+
+The licence is not decided yet. Flecs, vendored under `vendor/flecs` for the
+comparison benchmarks only, keeps its own (`vendor/flecs/LICENSE`).
 
 ```bash
 cargo test
@@ -457,7 +462,7 @@ World
 | multiple worlds | multiple stores in one `World`; each store exposed as a `WorldView` |
 | `Parent` / `ChildOf` hierarchies, `cascade` | per-store forest outside the archetypes; `propagate` |
 
-## Deliberate prototype omissions
+## Not implemented
 
 * Relationships, pairs, wildcards, `IsA`, prefabs. Hierarchies exist, but as
   a store-side forest rather than `ChildOf` pairs, so queries cannot filter by

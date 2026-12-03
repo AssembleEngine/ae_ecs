@@ -2,8 +2,7 @@
 name = "ae_ecs"
 version = "0.1.0"
 edition = "2021"
-description = "A minimal archetype ECS scaffold in Rust, modeled after Flecs"
-license = "MIT OR Apache-2.0"
+description = "An early-prototype archetype ECS in Rust, modeled after Flecs"
 
 [workspace]
 members = ["macros", "bench-support/flecs"]
