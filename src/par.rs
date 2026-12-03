@@ -606,7 +606,25 @@ impl Bandit {
         measured
     }
 
+    /// A play counts as at most this many times its choice's mean: one
+    /// preempted thread can stretch a call by milliseconds, and an uncapped
+    /// sample would hold a good choice's mean up for hundreds of calls.
+    const MAX_SAMPLE_RATIO: f64 = 4.0;
+
     fn record(&mut self, choice: Choice, cost: f64) {
+        if choice.arm == Arm::Serial {
+            self.serial_last = cost;
+        }
+        let played = match choice.arm {
+            Arm::Serial => &self.serial,
+            Arm::Split => &self.split[choice.width - 2],
+            Arm::Probe => &self.probe[choice.width - 2],
+        };
+        let cost = if played.tried {
+            cost.min(Self::MAX_SAMPLE_RATIO * played.mean())
+        } else {
+            cost
+        };
         let gamma = self.gamma;
         let serial = self.serial.tried.then_some(self.serial_last);
         for stat in std::iter::once(&mut self.serial)
@@ -633,9 +651,6 @@ impl Bandit {
         stat.sum += cost;
         stat.plays += 1.0;
         stat.tried = true;
-        if choice.arm == Arm::Serial {
-            self.serial_last = cost;
-        }
     }
 }
 
@@ -711,6 +726,33 @@ mod tests {
             }
         }
         assert!(late > 900, "{late} of 1000 parallel");
+    }
+
+    #[test]
+    fn one_stalled_call_does_not_unseat_the_best_choice() {
+        let mut bandit = Bandit::new(512, 4);
+        let cost = |c: Choice| match c.arm {
+            Arm::Serial => 4.0,
+            Arm::Split => 1.0 + (c.width as f64 - 4.0).abs(),
+            Arm::Probe => 2.0,
+        };
+        for _ in 0..1_000 {
+            let c = bandit.choose(4);
+            bandit.record(c, cost(c));
+        }
+        // A call of the best choice is preempted and takes 1000x as long.
+        let best = Choice {
+            arm: Arm::Split,
+            width: 4,
+        };
+        bandit.record(best, 1_000.0);
+        let mut at_best = 0;
+        for _ in 0..100 {
+            let c = bandit.choose(4);
+            bandit.record(c, cost(c));
+            at_best += usize::from(c == best);
+        }
+        assert!(at_best > 80, "{at_best} of 100 at the best choice");
     }
 
     #[test]
