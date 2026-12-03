@@ -24,9 +24,10 @@ The workspace contains the `ae_ecs` library and the `ae_ecs_macros` proc-macro c
 | Column layout | Paged: every column of a world has the same rows per page (1024 by default, set per world) |
 | Entity ids | 64-bit handles with 32-bit index and 32-bit generation; index recycling |
 | Components | Registered up front; name = bare struct name, stable `ComponentId` = FNV-1a 64 of the name (overridable), opaque `views` bitmask, runtime registration by name and layout |
+| Tags | Zero-sized components: one bit per row in bitset pages of the world's rows per page, outside the signature, with `any`/`all` summary levels 64 entries to a word; setting or clearing one never moves the entity |
 | Column memory | One allocator per world, shared by all stores: the heap, or pages from a `PageSource` (such as a `PagePool`), split buddy-style for small columns |
 | Multiple stores | `World::view(i)` / `World::write(i)` give a writable `WorldView`, `World::read(i)` a `ReadView`; different stores can be used from different threads at once |
-| Queries | Typed `QueryData` for `Entity`, `&T`, `&mut T`, and tuples up to 8; world-level query handles; untyped "all / any of" queries |
+| Queries | Typed `QueryData` for `Entity`, `&T`, `&mut T`, `With<T>`, `Without<T>`, and tuples up to 8; world-level query handles; untyped "all / any / none of" queries; tag terms filter rows through the bit summaries |
 | Query caches | Per-store match lists for ad-hoc and world-level queries |
 | Bulk lifecycle | `spawn_many`, `despawn_archetype`, `add_archetype_default`, `remove_archetype_component` |
 | Streaming | Raw page-split `Segment`s of plain-data columns; `ensure_capacity` / `reserve` / `commit` writes rows with external entity ids |
@@ -314,6 +315,67 @@ let mut world = World::with_memory::<3, 1024>(PagePool::reserved(64 << 20));
 - The entity index, archetype tables and query caches stay on the Rust heap.
 - `clear` keeps capacity; `compact` (per store or world) gives it back.
 
+### Tags
+
+A zero-sized component is a tag. It has no column and is in no archetype
+signature: each archetype keeps, per tag ever set on one of its rows, a list
+of bitset pages of one bit per row, so bitset page `k` covers the rows of
+page `k` of every other column (`rows / 8` bytes a page: 128 bytes at the
+default 1024 rows; pages of fewer than 64 rows take one 64-bit word).
+
+```rust
+#[ae_ecs::component]
+struct Selected;
+
+world.register::<Selected>();
+let mut view = world.view(0);
+let unit = view.spawn((Position::default(), Selected));    // a bundle may hold tags
+view.remove::<Selected>(unit);                             // clears a bit; the row stays put
+view.insert(unit, Selected);
+assert!(view.has::<Selected>(unit));
+
+view.query::<(&mut Position, With<Selected>)>().for_each(|_, (position, ())| position.x += 1.0);
+view.query::<(&Position, Without<Selected>)>().for_each(|_, _| {});
+```
+
+- Every path that adds or removes a component takes tags too: spawn, bulk
+  spawn, insert/remove, deferred commands, the by-id calls, and the byte
+  calls with an empty value (`set_bytes(entity, tag, &[])`). A tag registered
+  at runtime is one with a zero-sized layout.
+- A row's bits follow it: swap-removes move the last row's bits into the
+  hole, and moving to another archetype carries them. No bit is set at or
+  past an archetype's length, so new and streamed rows start untagged.
+- Bit pages are allocated from the world's column allocator on the first
+  bit set in them, zeroed then; `clear` zeroes them and `compact` frees those
+  past the last row.
+- Above the bits sit summary levels, 64 entries to a 64-bit word. Level 1
+  holds two bits per 64-row word (or per page, when pages are smaller):
+  `any` (some row set) and `all` (every row set). Level `n + 1` summarises
+  the words of level `n` the same way, up to a level of one word: one word
+  covers 4,096 rows at level 1, 262,144 at level 2 and 16.7 M at level 3.
+  Setting or clearing a bit updates the levels above it only while a word
+  turns empty, non-empty, full or not full.
+- The summaries are heap `Vec`s, about 1/32 the size of the bit pages. They
+  are not taken from the column allocator or a `PagePool` and are not in
+  `reserved_bytes`. Their growth is not fallible: when memory runs out, the
+  `try_*` calls change nothing on the bit pages only.
+- `&T`, `&mut T` and `With<T>` of a tag visit only rows with the bit set,
+  `Without<T>` only rows with it clear (`Without<T>` of a component excludes
+  archetypes). Queries still match archetypes by components. In each
+  archetype the loop walks the tags' summaries from the top: it skips
+  entries where a required tag has no bit or an excluded tag has every bit,
+  hands entries where every row passes to the plain row loop as one run, and
+  for mixed 64-row words ANDs the tags' words and visits the set bits. Rows
+  come in row order, so parallel splits and determinism are unchanged.
+- In a `QueryDesc`, a tag in `all` or `none` filters rows when the query is
+  run typed (`query_with`, `each`); `matches` and `segments` list archetypes
+  and rows without looking at tags. A tag in `any` panics.
+- A tag is never part of a signature: `find_or_create_archetype` with one, or
+  a hand-written `Bundle` that declares one without `HAS_TAGS`, panics.
+  `segments` with one panics (no column), and `components_with_views` leaves
+  tags out.
+- A tag cannot have a destructor or a shadow.
+
 ### Shadow pairs
 
 `world.register_shadow(component, shadow)` pairs a component with another of
@@ -433,8 +495,10 @@ World
     └── QueryMatchCache        heap: world-level query -> matching archetype ids
 ```
 
-* **Archetype** = one sorted `Signature` plus one `Column` per component and one
-  column for `Entity`. A row is the same index in every column.
+* **Archetype** = one sorted `Signature` plus one `Column` per component, one
+  column for `Entity`, and one bit column (with summary levels) per tag set on
+  its rows. A row is the
+  same index in every column.
 * **Transition** between archetypes moves common component bytes, initializes
   added components, drops removed components, and swap-removes the source row.
   Moving the last row into the hole updates that entity's stored location.
@@ -474,13 +538,16 @@ World
   a store-side forest rather than `ChildOf` pairs, so queries cannot filter by
   parent.
 * Observers, systems, pipelines, scheduling, change detection.
-* Sparse/non-fragmenting storage, toggles, names/paths.
+* Sparse storage, names/paths. Tags are the only non-fragmenting terms.
+* Tags in streaming: segments and `reserve` / `commit` carry no tag bits, so
+  a render world fed by streaming does not see the sim's tags.
 * Real copy-on-write store swapping. Switching stores means opening a view for
   another index; there is no cloning of one store into another. The intended
   read/write pattern is to build both stores explicitly and switch views when
   the write store is ready.
 * Query matching supports "all of", "any of" and "none of" components
-  (`QueryDesc`), but not `Optional`, wildcards or relationship traversal.
+  (`QueryDesc`), and "with" and "without" tags, but not `Optional`, wildcards
+  or relationship traversal.
 
 These are the natural next layers; the storage primitives are already shaped
 for them.

@@ -12,6 +12,7 @@ use crate::entity::{Entity, EntityMeta, Location};
 use crate::hierarchy::Hierarchy;
 use crate::memory::{ColumnAllocator, OutOfMemory};
 use crate::query::{QueryMatchCache, QueryRepository};
+use crate::tag::{TagColumn, TagView};
 
 /// Largest parallel task granule, in rows: 64 rows of any non-empty
 /// component span at least a cache line.
@@ -52,6 +53,9 @@ pub struct Archetype {
     columns: Vec<Column>,
     /// Column positions of each `(component, shadow)` pair in the signature.
     shadow_pairs: Vec<(usize, usize)>,
+    /// One bit column per tag ever set on a row here, sorted by id.
+    tags: Vec<TagColumn>,
+    allocator: Arc<ColumnAllocator>,
     len: usize,
     // The smallest capacity across the entity and component columns.
     capacity: usize,
@@ -91,6 +95,8 @@ impl Archetype {
             entities,
             columns,
             shadow_pairs,
+            tags: Vec::new(),
+            allocator: allocator.clone(),
             len: 0,
             capacity: 0,
         }
@@ -151,12 +157,98 @@ impl Archetype {
         self.capacity
     }
 
-    /// Bytes of column memory held by this archetype.
+    /// Bytes of column memory held by this archetype, tag bits included.
     pub fn reserved_bytes(&self) -> usize {
-        std::iter::once(&self.entities)
+        let columns: usize = std::iter::once(&self.entities)
             .chain(&self.columns)
             .map(Column::reserved_bytes)
-            .sum()
+            .sum();
+        columns + self.tags.iter().map(TagColumn::reserved_bytes).sum::<usize>()
+    }
+
+    /// The tags with a bit column here, sorted: those ever set on one of the
+    /// archetype's rows. A row may hold none of them.
+    pub fn tag_ids(&self) -> impl Iterator<Item = ComponentId> + '_ {
+        self.tags.iter().map(TagColumn::id)
+    }
+
+    /// Whether `row` has tag `id`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `row` is out of bounds.
+    pub fn has_tag(&self, id: ComponentId, row: usize) -> bool {
+        assert!(row < self.len, "archetype row {row} out of bounds");
+        self.tag(id).is_some_and(|tag| tag.get(row))
+    }
+
+    #[inline]
+    fn tag_position(&self, id: ComponentId) -> Result<usize, usize> {
+        self.tags.binary_search_by_key(&id, TagColumn::id)
+    }
+
+    #[inline]
+    fn tag(&self, id: ComponentId) -> Option<&TagColumn> {
+        self.tag_position(id).ok().map(|position| &self.tags[position])
+    }
+
+    /// Read view of tag `id`'s bits, if any row here ever had it.
+    #[inline]
+    pub(crate) fn tag_view(&self, id: ComponentId) -> Option<TagView<'_>> {
+        self.tag(id).map(TagColumn::view)
+    }
+
+    /// Make room for tag `id`'s bits of rows below `rows` and return its
+    /// column's position. On failure no bit changes.
+    fn try_reserve_tag(&mut self, id: ComponentId, rows: usize) -> Result<usize, OutOfMemory> {
+        let position = match self.tag_position(id) {
+            Ok(position) => position,
+            Err(at) => {
+                let page_rows = self.page_rows();
+                self.tags.insert(at, TagColumn::new(id, &self.allocator, page_rows));
+                at
+            }
+        };
+        self.tags[position].try_ensure_rows(rows)?;
+        Ok(position)
+    }
+
+    /// Set tag `id` on live `row`. When its bit page cannot be allocated,
+    /// nothing changes.
+    pub(crate) fn try_set_tag(&mut self, id: ComponentId, row: usize) -> Result<(), OutOfMemory> {
+        debug_assert!(row < self.len);
+        let position = self.try_reserve_tag(id, row + 1)?;
+        self.tags[position].set(row);
+        Ok(())
+    }
+
+    /// Clear tag `id` on `row`; returns whether it was set.
+    pub(crate) fn clear_tag(&mut self, id: ComponentId, row: usize) -> bool {
+        let Ok(position) = self.tag_position(id) else {
+            return false;
+        };
+        let tag = &mut self.tags[position];
+        let was = tag.get(row);
+        tag.clear(row);
+        was
+    }
+
+    /// Allocate the bit pages of `tags` for rows below `rows`, so setting
+    /// them cannot fail. On failure no bit changes.
+    pub(crate) fn try_reserve_tags(&mut self, tags: &[ComponentId], rows: usize) -> Result<(), OutOfMemory> {
+        for &id in tags {
+            self.try_reserve_tag(id, rows)?;
+        }
+        Ok(())
+    }
+
+    /// Set `tags` on rows `start..end`, reserved with
+    /// [`Archetype::try_reserve_tags`].
+    pub(crate) fn set_tags_range(&mut self, tags: &[ComponentId], start: usize, end: usize) {
+        for &id in tags {
+            let position = self.tag_position(id).expect("tag reserved");
+            self.tags[position].set_range(start, end);
+        }
     }
 
     #[inline]
@@ -391,6 +483,9 @@ impl Archetype {
     pub(crate) fn swap_remove_row_no_drop(&mut self, row: usize) -> (Option<Entity>, usize) {
         let last = self.len - 1;
         let moved_entity = if row != last { Some(self.entity(last)) } else { None };
+        for tag in &mut self.tags {
+            tag.move_bit(last, row);
+        }
         unsafe {
             self.entities.swap_rows_truncate(row, last);
             for column in &mut self.columns {
@@ -416,6 +511,9 @@ impl Archetype {
         }
 
         self.len = 0;
+        for tag in &mut self.tags {
+            tag.clear_all();
+        }
         self.entities.clear();
         let mut pending = PendingColumns {
             columns: &mut self.columns,
@@ -442,6 +540,9 @@ impl Archetype {
 
     /// Shrink every column's capacity to the archetype's length.
     pub(crate) fn compact(&mut self) {
+        for tag in &mut self.tags {
+            tag.compact(self.len);
+        }
         self.entities.compact();
         let mut capacity = self.entities.capacity();
         for column in &mut self.columns {
@@ -664,6 +765,12 @@ impl Store {
         if let Some(id) = self.signature_map.get(&signature) {
             return *id;
         }
+        if let Some(tag) = signature.ids().iter().find(|id| registry.is_tag(**id)) {
+            panic!(
+                "tag `{}` is in no archetype signature: set it on rows instead",
+                registry.info(*tag).name
+            );
+        }
         let asked = signature.clone();
         let signature = registry.with_shadows(signature);
         if let Some(&id) = self.signature_map.get(&signature) {
@@ -789,30 +896,70 @@ impl Store {
         Entity::new(index, meta.generation)
     }
 
-    fn signature_for_bundle<B: Bundle>(registry: &ComponentRegistry) -> Signature {
+    /// The signature of `B`'s components and the sorted tags it sets.
+    fn signature_for_bundle<B: Bundle>(registry: &ComponentRegistry) -> (Signature, Vec<ComponentId>) {
         let mut ids = Vec::new();
         B::component_ids(registry, &mut ids);
-        Signature::from_ids(ids)
+        Self::split_tags(registry, ids, B::HAS_TAGS)
+    }
+
+    /// Split `ids` into a signature of components and sorted tags.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an id appears twice.
+    fn split_tags(
+        registry: &ComponentRegistry,
+        mut ids: Vec<ComponentId>,
+        may_have_tags: bool,
+    ) -> (Signature, Vec<ComponentId>) {
+        let tags = if may_have_tags {
+            Signature::from_ids(registry.take_tags(&mut ids)).0
+        } else {
+            Vec::new()
+        };
+        (Signature::from_ids(ids), tags)
     }
 
     pub(crate) fn spawn_bundle<B: Bundle>(&mut self, registry: &ComponentRegistry, bundle: B) -> Entity {
-        let signature = Self::signature_for_bundle::<B>(registry);
+        let (signature, tags) = Self::signature_for_bundle::<B>(registry);
         let archetype_id = self.get_or_create_archetype(signature, registry);
-        self.spawn_bundle_at(archetype_id, bundle)
+        if tags.is_empty() {
+            return self.spawn_bundle_at(archetype_id, bundle);
+        }
+        let row = self.reserve_tag_rows(archetype_id, &tags, 1);
+        let entity = self.spawn_bundle_at(archetype_id, bundle);
+        self.archetypes[archetype_id.0 as usize].set_tags_range(&tags, row, row + 1);
+        entity
+    }
+
+    /// Allocate `tags`' bit pages for the next `count` rows of the
+    /// archetype and return the first of those rows.
+    fn reserve_tag_rows(&mut self, archetype_id: ArchetypeId, tags: &[ComponentId], count: usize) -> usize {
+        let archetype = &mut self.archetypes[archetype_id.0 as usize];
+        let row = archetype.len;
+        archetype
+            .try_reserve_tags(tags, row + count)
+            .unwrap_or_else(|error| panic!("{error}"));
+        row
     }
 
     pub(crate) fn spawn_pending(&mut self, registry: &ComponentRegistry, components: Vec<ComponentValue>) -> Entity {
-        let ids = components.iter().map(|value| value.id(registry));
-        let signature = Signature::from_ids(ids.collect());
+        let ids = components.iter().map(|value| value.id(registry)).collect();
+        let (signature, tags) = Self::split_tags(registry, ids, true);
         let archetype_id = self.get_or_create_archetype(signature, registry);
-        // SAFETY: The signature contains exactly the types the values write.
-        unsafe {
+        let row = self.reserve_tag_rows(archetype_id, &tags, 1);
+        // SAFETY: The signature contains exactly the types the values write;
+        // tag values write nothing.
+        let entity = unsafe {
             self.spawn_at(archetype_id, |archetype, row| {
                 for value in components {
                     value.write(archetype, row);
                 }
             })
-        }
+        };
+        self.archetypes[archetype_id.0 as usize].set_tags_range(&tags, row, row + 1);
+        entity
     }
 
     #[inline]
@@ -872,13 +1019,33 @@ impl Store {
         entity
     }
 
-    pub(crate) fn spawn_many<B, F>(&mut self, registry: &ComponentRegistry, count: usize, mut make: F) -> Vec<Entity>
+    pub(crate) fn spawn_many<B, F>(&mut self, registry: &ComponentRegistry, count: usize, make: F) -> Vec<Entity>
     where
         B: Bundle,
         F: FnMut(usize) -> B,
     {
-        let signature = Self::signature_for_bundle::<B>(registry);
+        let (signature, tags) = Self::signature_for_bundle::<B>(registry);
         let archetype_id = self.get_or_create_archetype(signature, registry);
+        if tags.is_empty() || count == 0 {
+            return self.spawn_many_rows(archetype_id, count, make);
+        }
+        // The rows are appended in one run; their tag bits are set once
+        // after it, also for the rows committed before a panic in `make`.
+        let start = self.reserve_tag_rows(archetype_id, &tags, count);
+        let spawned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.spawn_many_rows(archetype_id, count, make)
+        }));
+        let archetype = &mut self.archetypes[archetype_id.0 as usize];
+        let end = archetype.len;
+        archetype.set_tags_range(&tags, start, end);
+        spawned.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    }
+
+    fn spawn_many_rows<B, F>(&mut self, archetype_id: ArchetypeId, count: usize, mut make: F) -> Vec<Entity>
+    where
+        B: Bundle,
+        F: FnMut(usize) -> B,
+    {
         let mut out = Vec::with_capacity(count);
         if count == 0 {
             return out;
@@ -1103,6 +1270,14 @@ impl Store {
         let Some(location) = self.location(entity) else {
             panic!("cannot insert into a dead entity {entity:?}");
         };
+        if size_of::<T>() == 0 {
+            // A tag: set its bit; the value carries nothing.
+            let _ = value;
+            self.archetypes[location.archetype.0 as usize]
+                .try_set_tag(component_id, location.row)
+                .unwrap_or_else(|error| panic!("{error}"));
+            return;
+        }
         let archetype = &mut self.archetypes[location.archetype.0 as usize];
         let position = match archetype.component_ids.binary_search(&component_id) {
             Ok(position) => {
@@ -1126,6 +1301,10 @@ impl Store {
         let Some(location) = self.location(entity) else {
             return;
         };
+        if size_of::<T>() == 0 {
+            self.archetypes[location.archetype.0 as usize].clear_tag(T::ID, location.row);
+            return;
+        }
         let Some(position) = self.archetypes[location.archetype.0 as usize].position_of::<T>() else {
             return;
         };
@@ -1157,6 +1336,10 @@ impl Store {
         let Some(location) = self.location(entity) else {
             return Ok(());
         };
+        if registry.get(component_id).is_some_and(|info| info.is_tag()) {
+            self.archetypes[location.archetype.0 as usize].clear_tag(component_id, location.row);
+            return Ok(());
+        }
         let archetype = &self.archetypes[location.archetype.0 as usize];
         let Some(position) = archetype.position_of_id(component_id) else {
             return Ok(());
@@ -1168,13 +1351,24 @@ impl Store {
 
     pub fn has<T: Component>(&self, entity: Entity) -> bool {
         self.location(entity).is_some_and(|location| {
-            self.archetypes[location.archetype.0 as usize]
-                .position_of::<T>()
-                .is_some()
+            let archetype = &self.archetypes[location.archetype.0 as usize];
+            if size_of::<T>() == 0 {
+                archetype.tag(T::ID).is_some_and(|tag| tag.get(location.row))
+            } else {
+                archetype.position_of::<T>().is_some()
+            }
         })
     }
 
+    /// `entity`'s `T`. For a tag, a reference to the zero-sized value when
+    /// the entity has the tag.
     pub fn get<T: Component>(&self, entity: Entity) -> Option<&T> {
+        if size_of::<T>() == 0 {
+            // SAFETY: a dangling, aligned pointer is a valid zero-sized value.
+            return self
+                .has::<T>(entity)
+                .then(|| unsafe { &*ptr::NonNull::<T>::dangling().as_ptr() });
+        }
         let location = self.location(entity)?;
         let archetype = &self.archetypes[location.archetype.0 as usize];
         let position = archetype.position_of::<T>()?;
@@ -1182,27 +1376,39 @@ impl Store {
     }
 
     pub fn get_mut<T: Component>(&mut self, entity: Entity) -> Option<&mut T> {
+        if size_of::<T>() == 0 {
+            // SAFETY: as in `get`; zero-sized references never alias memory.
+            return self
+                .has::<T>(entity)
+                .then(|| unsafe { &mut *ptr::NonNull::<T>::dangling().as_ptr() });
+        }
         let location = self.location(entity)?;
         let archetype = &mut self.archetypes[location.archetype.0 as usize];
         let position = archetype.position_of::<T>()?;
         unsafe { Some(&mut *(archetype.column_at(position).ptr(location.row) as *mut T)) }
     }
 
+    /// Whether `entity` has component or tag `id`.
     pub fn has_by_id(&self, entity: Entity, id: ComponentId) -> bool {
         self.location(entity).is_some_and(|location| {
-            self.archetypes[location.archetype.0 as usize]
-                .position_of_id(id)
-                .is_some()
+            let archetype = &self.archetypes[location.archetype.0 as usize];
+            archetype.position_of_id(id).is_some() || archetype.tag(id).is_some_and(|tag| tag.get(location.row))
         })
     }
 
     /// A pointer to `entity`'s value of component `id`, or `None` if the
     /// entity is not alive or lacks the component. It stays valid until the
-    /// next structural change in this store.
+    /// next structural change in this store. For a tag the entity has, the
+    /// pointer is dangling: a tag has no bytes.
     pub fn get_ptr_by_id(&self, entity: Entity, id: ComponentId) -> Option<*const u8> {
         let location = self.location(entity)?;
         let archetype = &self.archetypes[location.archetype.0 as usize];
-        let position = archetype.position_of_id(id)?;
+        let Some(position) = archetype.position_of_id(id) else {
+            return archetype
+                .tag(id)
+                .is_some_and(|tag| tag.get(location.row))
+                .then(|| ptr::NonNull::<u8>::dangling().as_ptr().cast_const());
+        };
         Some(unsafe { archetype.column_at(position).ptr(location.row) as *const u8 })
     }
 
@@ -1231,6 +1437,10 @@ impl Store {
             panic!("cannot set a component on a dead entity {entity:?}");
         };
         let archetype = &mut self.archetypes[location.archetype.0 as usize];
+        // Checked above: only a tag's value has no bytes.
+        if bytes.is_empty() {
+            return archetype.try_set_tag(id, location.row);
+        }
         let position = match archetype.component_ids.binary_search(&id) {
             Ok(position) => {
                 // SAFETY: plain data, size checked; the row is live.
@@ -1268,18 +1478,32 @@ impl Store {
         for (id, bytes) in components {
             check_plain_bytes(registry, *id, bytes);
         }
-        let signature = Signature::from_ids(components.iter().map(|(id, _)| *id).collect());
+        // Checked above: only a tag's value has no bytes.
+        let mut ids = Vec::with_capacity(components.len());
+        let mut tags = Vec::new();
+        for (id, bytes) in components {
+            if bytes.is_empty() { &mut tags } else { &mut ids }.push(*id);
+        }
+        let (signature, tags) = (Signature::from_ids(ids), Signature::from_ids(tags).0);
         let archetype_id = self.get_or_create_archetype(signature, registry);
-        // SAFETY: the signature is exactly `components`, so each column of the
-        // row is written once; validation above means nothing here panics.
-        unsafe {
+        let archetype = &mut self.archetypes[archetype_id.0 as usize];
+        let row = archetype.len;
+        archetype.try_reserve_tags(&tags, row + 1)?;
+        // SAFETY: the signature is exactly the components that are not tags,
+        // so each column of the row is written once; validation above means
+        // nothing here panics.
+        let entity = unsafe {
             self.try_spawn_at(archetype_id, |archetype, row| {
                 for (id, bytes) in components {
-                    let position = archetype.position_of_id(*id).expect("component in signature");
-                    copy_bytes(archetype.column_at(position).ptr(row), bytes);
+                    // A tag has no column (and no bytes).
+                    if let Some(position) = archetype.position_of_id(*id) {
+                        copy_bytes(archetype.column_at(position).ptr(row), bytes);
+                    }
                 }
             })
-        }
+        }?;
+        self.archetypes[archetype_id.0 as usize].set_tags_range(&tags, row, row + 1);
+        Ok(entity)
     }
 
     /// Move `entity` from its archetype to `target_id`. When the target has
@@ -1302,9 +1526,28 @@ impl Store {
         let source = unsafe { &mut *base.add(source_id.0 as usize) };
         let target = unsafe { &mut *base.add(target_id.0 as usize) };
 
+        // The row's tags move with it: their bit pages in the target are
+        // allocated before anything changes.
+        let target_row = target.len;
+        let carries_tags = source.tags.iter().any(|tag| tag.get(source_row));
+        if carries_tags {
+            for tag in source.tags.iter().filter(|tag| tag.get(source_row)) {
+                target.try_reserve_tag(tag.id(), target_row + 1)?;
+            }
+        }
         target.try_reserve_rows(1)?;
-        let target_row = target.push_reserved_row();
+        let target_row = {
+            let row = target.push_reserved_row();
+            debug_assert_eq!(row, target_row);
+            row
+        };
         target.write_entity(target_row, entity);
+        if carries_tags {
+            for tag in source.tags.iter().filter(|tag| tag.get(source_row)) {
+                let position = target.tag_position(tag.id()).expect("tag reserved");
+                target.tags[position].set(target_row);
+            }
+        }
 
         // Columns both archetypes have move; the added component is
         // initialized; a shadow that comes with it is filled from it.

@@ -48,6 +48,22 @@ pub struct ColumnView<'a> {
 }
 
 impl<'a> ColumnView<'a> {
+    /// A view whose every row is the dangling address of a zero-sized `T`:
+    /// what a tag's rows read as.
+    #[inline]
+    pub(crate) fn zero_sized<T>() -> Self {
+        debug_assert_eq!(std::mem::size_of::<T>(), 0);
+        Self {
+            base: NonNull::<T>::dangling().as_ptr().cast::<u8>(),
+            pages: std::ptr::null(),
+            stride: 0,
+            page_shift: 0,
+            page_mask: 0,
+            paged: false,
+            marker: std::marker::PhantomData,
+        }
+    }
+
     /// Rebase to a contiguous run, shortening its length at a page boundary.
     ///
     /// # Safety

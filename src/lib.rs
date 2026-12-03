@@ -10,6 +10,10 @@
 //!   page ([`ComponentRegistry::register_shadow`]).
 //! * Components registered up front, with stable FNV-1a 64 ids from their
 //!   names and an opaque views bitmask.
+//! * Tags (zero-sized components) kept as one bit per row in bitset pages of
+//!   the world's rows per page, outside the archetype signature, with
+//!   `any`/`all` summaries 64 to a word that let queries ([`With`],
+//!   [`Without`], `&Tag`) skip or take whole runs of rows.
 //! * Several stores per world, used through writable [`WorldView`]s and
 //!   read-only [`ReadView`]s, from different threads at once.
 //! * World-level queries created and deleted from any thread.
@@ -35,6 +39,7 @@ mod par;
 mod query;
 mod store;
 mod stream;
+mod tag;
 mod world;
 mod world_view;
 
@@ -48,7 +53,8 @@ pub use hierarchy::Children;
 pub use memory::{Grow, MemoryStats, OutOfMemory, PagePool, PageSource, PoolStats};
 pub use par::{Arm, ParOptions, ParTuner, Schedule};
 pub use query::{
-    ArchetypeMatch, Query, QueryData, QueryDesc, QueryHandle, QueryId, QueryRepository, ReadOnlyQueryData,
+    ArchetypeMatch, Query, QueryData, QueryDesc, QueryHandle, QueryId, QueryRepository, ReadOnlyQueryData, With,
+    Without,
 };
 pub use store::{Archetype, ArchetypeId, Store, StoreId};
 pub use stream::{ColumnSpan, CommitError, RawSpan, Reservation, Segment};

@@ -5,6 +5,9 @@
 //! name, the same as AssembleEngine's `ae_abi::name_id`, unless overridden. The
 //! same component therefore has the same id in every world, so a sim world and
 //! a render world can match archetypes by id alone.
+//!
+//! A zero-sized component is a *tag*: it is kept as one bit per row beside the
+//! archetype, not in its signature (see [`ComponentInfo::is_tag`]).
 
 use std::alloc::Layout;
 use std::any::TypeId;
@@ -120,6 +123,14 @@ impl ComponentInfo {
     pub fn is_plain_data(&self) -> bool {
         self.drop_fn.is_none()
     }
+
+    /// Whether the component is a tag: it is zero-sized, so it carries no
+    /// value and is stored as one bit per row in bitset pages of the world's
+    /// rows per page. A tag is in no archetype signature; adding or removing
+    /// it never moves the entity.
+    pub fn is_tag(&self) -> bool {
+        self.layout.size() == 0
+    }
 }
 
 /// An owned component value that can be passed through a runtime-ID API.
@@ -174,7 +185,10 @@ impl<T: Component> ErasedComponent for T {
     }
 
     fn write(self: Box<Self>, archetype: &mut Archetype, row: usize) {
-        archetype.write_component(row, *self);
+        // A tag has no column: the store sets its bit.
+        if mem::size_of::<T>() != 0 {
+            archetype.write_component(row, *self);
+        }
     }
 
     fn insert(self: Box<Self>, store: &mut Store, registry: &ComponentRegistry, entity: Entity) {
@@ -289,6 +303,11 @@ impl ComponentRegistry {
         if let Some(id) = self.by_type.get(&TypeId::of::<T>()) {
             return (*id, Registered::Existing);
         }
+        assert!(
+            mem::size_of::<T>() != 0 || !mem::needs_drop::<T>(),
+            "tag `{}` (a zero-sized component) cannot have a destructor",
+            T::NAME
+        );
         unsafe fn drop_ptr<T>(ptr: *mut u8) {
             unsafe { std::ptr::drop_in_place(ptr as *mut T) };
         }
@@ -429,6 +448,12 @@ impl ComponentRegistry {
         let (a, b) = (self.info(component), self.info(shadow));
         assert!(component != shadow, "component `{}` cannot be its own shadow", a.name);
         assert!(
+            !a.is_tag() && !b.is_tag(),
+            "tags have no values to shadow: `{}` or `{}` is a tag",
+            a.name,
+            b.name
+        );
+        assert!(
             a.layout == b.layout,
             "shadow `{}` must have the layout of `{}`",
             b.name,
@@ -508,12 +533,33 @@ impl ComponentRegistry {
         self.info(id).type_id
     }
 
+    /// Whether `id` is a tag (see [`ComponentInfo::is_tag`]).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `id` was never registered.
+    #[inline]
+    pub fn is_tag(&self, id: ComponentId) -> bool {
+        self.info(id).is_tag()
+    }
+
+    /// Move the tags out of `ids` (keeping both lists in their order) and
+    /// return them.
+    pub(crate) fn take_tags(&self, ids: &mut Vec<ComponentId>) -> Vec<ComponentId> {
+        if !ids.iter().any(|id| self.is_tag(*id)) {
+            return Vec::new();
+        }
+        let tags = ids.iter().copied().filter(|id| self.is_tag(*id)).collect();
+        ids.retain(|id| !self.is_tag(*id));
+        tags
+    }
+
     /// Components whose views mask shares a bit with `mask`, in registration
-    /// order.
+    /// order. Tags are left out: they have no column to stream.
     pub fn with_views(&self, mask: u32) -> Vec<ComponentId> {
         self.infos
             .iter()
-            .filter(|info| info.views & mask != 0)
+            .filter(|info| info.views & mask != 0 && !info.is_tag())
             .map(|info| info.id)
             .collect()
     }
@@ -549,6 +595,11 @@ fn unregistered(name: &str) -> ! {
 /// the supplied row. On unwind, the storage may discard partial values without
 /// dropping them. Implementations must leave every other row unchanged.
 pub unsafe trait Bundle: Send + 'static {
+    /// Whether the bundle holds a tag (a zero-sized component), so spawns
+    /// look for tags only when there may be some.
+    #[doc(hidden)]
+    const HAS_TAGS: bool = false;
+
     /// Push the id of every component in the bundle. Panics if one was never
     /// registered.
     fn component_ids(registry: &ComponentRegistry, out: &mut Vec<ComponentId>);
@@ -644,23 +695,35 @@ macro_rules! impl_bundle_tuple {
         // SAFETY: Each declared component is written once. Store rejects
         // duplicate types before reserving a row.
         unsafe impl<$($name: Component),+> Bundle for ($($name,)+) {
+            const HAS_TAGS: bool = $(mem::size_of::<$name>() == 0)||+;
+
             fn component_ids(registry: &ComponentRegistry, out: &mut Vec<ComponentId>) {
                 $(out.push(registry.expect_id::<$name>());)+
             }
 
+            // Tags (zero-sized) have no column: their values are not
+            // written, and the store sets their bits.
             #[allow(non_snake_case)]
             unsafe fn write(self, archetype: &mut Archetype, row: usize) {
                 let ($($name,)+) = self;
-                $(archetype.write_component::<$name>(row, $name);)+
+                $(
+                    if mem::size_of::<$name>() != 0 {
+                        archetype.write_component::<$name>(row, $name);
+                    }
+                )+
             }
 
             fn positions(archetype: &Archetype) -> Option<BundlePositions> {
                 let mut positions = [0; 8];
                 let mut slot = 0;
                 $(
-                    positions[slot] = archetype.position_of::<$name>().unwrap_or_else(|| {
-                        panic!("archetype does not contain `{}`", $name::NAME)
-                    });
+                    positions[slot] = if mem::size_of::<$name>() == 0 {
+                        usize::MAX
+                    } else {
+                        archetype.position_of::<$name>().unwrap_or_else(|| {
+                            panic!("archetype does not contain `{}`", $name::NAME)
+                        })
+                    };
                     slot += 1;
                 )+
                 let _ = slot;
@@ -673,8 +736,10 @@ macro_rules! impl_bundle_tuple {
                 let ($($name,)+) = self;
                 let mut slot = 0;
                 $(
-                    unsafe {
-                        archetype.write_component_unchecked::<$name>(positions[slot], row, $name);
+                    if mem::size_of::<$name>() != 0 {
+                        unsafe {
+                            archetype.write_component_unchecked::<$name>(positions[slot], row, $name);
+                        }
                     }
                     slot += 1;
                 )+
@@ -683,11 +748,17 @@ macro_rules! impl_bundle_tuple {
 
             #[inline(always)]
             unsafe fn page_ptrs(archetype: &Archetype, positions: &BundlePositions, row: usize) -> BundlePtrs {
-                const COUNT: usize = [$(stringify!($name)),+].len();
                 let mut ptrs = [ptr::null_mut(); 8];
-                for slot in 0..COUNT {
-                    ptrs[slot] = unsafe { archetype.column_ptr_unchecked(positions[slot], row) };
-                }
+                let mut slot = 0;
+                $(
+                    ptrs[slot] = if mem::size_of::<$name>() == 0 {
+                        ptr::NonNull::<$name>::dangling().as_ptr().cast()
+                    } else {
+                        unsafe { archetype.column_ptr_unchecked(positions[slot], row) }
+                    };
+                    slot += 1;
+                )+
+                let _ = slot;
                 ptrs
             }
 

@@ -15,12 +15,17 @@ use crate::deferred::Deferred;
 use crate::entity::Entity;
 use crate::par::{Arm, BanditKey, ParOptions, Schedule, SiteRef};
 use crate::store::{Archetype, ArchetypeId, Store, StoreId};
+use crate::tag::{TagView, block_rows, low_bits};
 
 /// Describes the component access shape of a query.
 ///
 /// `&T` is read-only, `&mut T` is writable, and tuples combine shapes. A
 /// query with writable access borrows its store exclusively, so writable
 /// access is safe even though iteration fetches rows through raw pointers.
+/// [`With<T>`] requires `T` without fetching it and [`Without<T>`] excludes
+/// it. For a tag `T` (a zero-sized component), `&T`, `&mut T` and `With<T>`
+/// visit only the rows whose bit is set and `Without<T>` only those whose bit
+/// is clear.
 ///
 /// `Fields` is resolved once per archetype.  Iteration then only does pointer
 /// arithmetic per row instead of re-scanning the archetype signature for every
@@ -39,6 +44,10 @@ pub unsafe trait QueryData {
     /// Push the id of every component accessed. Panics if one was never
     /// registered.
     fn component_ids(registry: &ComponentRegistry, out: &mut Vec<ComponentId>);
+
+    /// Push the id of every component or tag the shape excludes.
+    #[doc(hidden)]
+    fn without_ids(_registry: &ComponentRegistry, _out: &mut Vec<ComponentId>) {}
 
     fn resolve<'a>(archetype: &'a Archetype) -> Self::Fields<'a>;
 
@@ -108,6 +117,10 @@ unsafe impl<T: Component> QueryData for &T {
     }
 
     fn resolve<'a>(archetype: &'a Archetype) -> Self::Fields<'a> {
+        if std::mem::size_of::<T>() == 0 {
+            // A tag: no column; the query visits only rows with its bit set.
+            return ColumnView::zero_sized::<T>();
+        }
         archetype.column_for_type::<T>().view()
     }
 
@@ -136,6 +149,10 @@ unsafe impl<T: Component> QueryData for &mut T {
     }
 
     fn resolve<'a>(archetype: &'a Archetype) -> Self::Fields<'a> {
+        if std::mem::size_of::<T>() == 0 {
+            // A tag: no column; the query visits only rows with its bit set.
+            return ColumnView::zero_sized::<T>();
+        }
         archetype.column_for_type::<T>().view()
     }
 
@@ -164,6 +181,10 @@ macro_rules! impl_query_tuple {
 
             fn component_ids(registry: &ComponentRegistry, out: &mut Vec<ComponentId>) {
                 $($name::component_ids(registry, out);)+
+            }
+
+            fn without_ids(registry: &ComponentRegistry, out: &mut Vec<ComponentId>) {
+                $($name::without_ids(registry, out);)+
             }
 
             fn resolve<'a>(archetype: &'a Archetype) -> Self::Fields<'a> {
@@ -197,6 +218,60 @@ macro_rules! impl_query_tuple {
     };
 }
 
+/// A query term that requires `T` (a component or a tag) without fetching
+/// it. Its item is `()`.
+pub struct With<T>(PhantomData<fn() -> T>);
+
+/// A query term that excludes `T`: archetypes holding the component, or rows
+/// with the tag set. Its item is `()`.
+pub struct Without<T>(PhantomData<fn() -> T>);
+
+// SAFETY: declares T and touches no row.
+unsafe impl<T: Component> QueryData for With<T> {
+    type Item<'a> = ();
+    type Fields<'a> = ();
+
+    fn component_ids(registry: &ComponentRegistry, out: &mut Vec<ComponentId>) {
+        out.push(registry.expect_id::<T>());
+    }
+
+    fn resolve<'a>(_archetype: &'a Archetype) -> Self::Fields<'a> {}
+
+    unsafe fn fetch<'a>(_fields: &Self::Fields<'a>, _row: usize) -> Self::Item<'a> {}
+
+    #[inline]
+    unsafe fn resolve_chunk<'a>(_fields: &Self::Fields<'a>, _row: usize, _len: &mut usize) -> Option<Self::Fields<'a>> {
+        Some(())
+    }
+
+    #[inline]
+    unsafe fn fetch_chunk<'a>(_fields: &Self::Fields<'a>, _offset: usize) -> Self::Item<'a> {}
+}
+
+// SAFETY: accesses nothing.
+unsafe impl<T: Component> QueryData for Without<T> {
+    type Item<'a> = ();
+    type Fields<'a> = ();
+
+    fn component_ids(_registry: &ComponentRegistry, _out: &mut Vec<ComponentId>) {}
+
+    fn without_ids(registry: &ComponentRegistry, out: &mut Vec<ComponentId>) {
+        out.push(registry.expect_id::<T>());
+    }
+
+    fn resolve<'a>(_archetype: &'a Archetype) -> Self::Fields<'a> {}
+
+    unsafe fn fetch<'a>(_fields: &Self::Fields<'a>, _row: usize) -> Self::Item<'a> {}
+
+    #[inline]
+    unsafe fn resolve_chunk<'a>(_fields: &Self::Fields<'a>, _row: usize, _len: &mut usize) -> Option<Self::Fields<'a>> {
+        Some(())
+    }
+
+    #[inline]
+    unsafe fn fetch_chunk<'a>(_fields: &Self::Fields<'a>, _offset: usize) -> Self::Item<'a> {}
+}
+
 impl_query_tuple!(A);
 impl_query_tuple!(A, B);
 impl_query_tuple!(A, B, C);
@@ -218,6 +293,10 @@ pub unsafe trait ReadOnlyQueryData: QueryData {}
 unsafe impl ReadOnlyQueryData for Entity {}
 // SAFETY: shared borrows only.
 unsafe impl<T: Component> ReadOnlyQueryData for &T {}
+// SAFETY: no access.
+unsafe impl<T: Component> ReadOnlyQueryData for With<T> {}
+// SAFETY: no access.
+unsafe impl<T: Component> ReadOnlyQueryData for Without<T> {}
 
 macro_rules! impl_read_only_tuple {
     ($($name:ident),+) => {
@@ -235,11 +314,266 @@ impl_read_only_tuple!(A, B, C, D, E, F);
 impl_read_only_tuple!(A, B, C, D, E, F, G);
 impl_read_only_tuple!(A, B, C, D, E, F, G, H);
 
-/// Sorted component ids of a typed query shape.
-pub(crate) fn query_ids<Q: QueryData>(registry: &ComponentRegistry) -> Vec<ComponentId> {
-    let mut ids = Vec::new();
-    Q::component_ids(registry, &mut ids);
-    Signature::from_ids(ids).0
+/// What a query matches. Components select archetypes; tags select rows.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct QueryTerms {
+    /// Sorted components required and excluded: the archetype match key.
+    pub(crate) key: (Vec<ComponentId>, Vec<ComponentId>),
+    pub(crate) tags: TagFilter,
+}
+
+/// The tags a query requires set and requires clear, sorted.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TagFilter {
+    with: Vec<ComponentId>,
+    without: Vec<ComponentId>,
+}
+
+impl TagFilter {
+    fn is_empty(&self) -> bool {
+        self.with.is_empty() && self.without.is_empty()
+    }
+
+    /// The bits of `archetype` to filter rows by: `None` when no row can
+    /// pass (a required tag was never set there), `Some(None)` when every
+    /// row passes (no filter).
+    fn resolve<'a>(&self, archetype: &'a Archetype) -> Option<Option<RowFilter<'a>>> {
+        if self.is_empty() {
+            return Some(None);
+        }
+        let with = self
+            .with
+            .iter()
+            .map(|id| archetype.tag_view(*id))
+            .collect::<Option<Vec<_>>>()?;
+        let without: Vec<_> = self.without.iter().filter_map(|id| archetype.tag_view(*id)).collect();
+        if with.is_empty() && without.is_empty() {
+            return Some(None);
+        }
+        Some(Some(RowFilter {
+            with,
+            without,
+            block_rows: block_rows(archetype.page_rows()),
+        }))
+    }
+}
+
+/// One archetype's tag bits, combined a word at a time.
+pub(crate) struct RowFilter<'a> {
+    with: Vec<TagView<'a>>,
+    without: Vec<TagView<'a>>,
+    /// Rows per word: 64, or a page when pages are smaller.
+    block_rows: usize,
+}
+
+/// Spans handed from the tag walk to the row loop per call.
+const SPAN_BATCH: usize = 32;
+
+/// What [`RowFilter::walk`] finds, in row order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Span {
+    /// Every row of `lo..hi` passes.
+    Rows(usize, usize),
+    /// Bit `i` set: row `block + i` passes; the bits are in the walked
+    /// range and are not one contiguous run (those come as `Rows`).
+    Bits(usize, u64),
+}
+
+impl RowFilter<'_> {
+    /// Bit `i` is set when row `block + i` passes. `block` is a multiple of
+    /// `block_rows`; bits at and past `block_rows` are garbage.
+    #[inline(always)]
+    fn mask(&self, block: usize) -> u64 {
+        let mut mask = !0;
+        for tag in &self.with {
+            mask &= tag.word(block);
+        }
+        for tag in &self.without {
+            mask &= !tag.word(block);
+        }
+        mask
+    }
+
+    /// Summary word `w` of level `level`: entries where some row may pass,
+    /// and entries where every row passes.
+    #[inline(always)]
+    fn summary(&self, level: usize, w: usize) -> (u64, u64) {
+        let (mut some, mut every) = (!0u64, !0u64);
+        for tag in &self.with {
+            some &= tag.any(level, w);
+            every &= tag.all(level, w);
+        }
+        for tag in &self.without {
+            some &= !tag.all(level, w);
+            every &= !tag.any(level, w);
+        }
+        (some, every & some)
+    }
+
+    /// Report the passing rows of `start..end` in order, as runs and words,
+    /// skipping summary entries where no row can pass and reporting entries
+    /// where every row passes as runs. `emit` returns false to stop; so does
+    /// this.
+    fn walk(&self, start: usize, end: usize, emit: &mut impl FnMut(Span) -> bool) -> bool {
+        if start >= end {
+            return true;
+        }
+        let shift = self.block_rows.trailing_zeros();
+        let (first, last) = (start >> shift, (end - 1) >> shift);
+        // The lowest level whose word 0 covers every block of the range and
+        // every tag's stored levels.
+        let mut level = 1;
+        while last >> (6 * level) != 0 {
+            level += 1;
+        }
+        for tag in self.with.iter().chain(&self.without) {
+            level = level.max(tag.top());
+        }
+        self.walk_word(level, 0, first, last, start, end, emit)
+    }
+
+    /// [`RowFilter::walk`] below word `w` of `level`, for blocks
+    /// `first..=last`.
+    #[allow(clippy::too_many_arguments)]
+    fn walk_word(
+        &self,
+        level: usize,
+        w: usize,
+        first: usize,
+        last: usize,
+        start: usize,
+        end: usize,
+        emit: &mut impl FnMut(Span) -> bool,
+    ) -> bool {
+        // Entry `e` of this word covers blocks `(64 * w + e) << span_shift`
+        // onward, `1 << span_shift` of them.
+        let span_shift = 6 * (level as u32 - 1);
+        let base = w << 6;
+        let lo = (first >> span_shift).saturating_sub(base);
+        let hi = ((last >> span_shift) - base).min(63);
+        let range = low_bits(hi + 1) & !low_bits(lo);
+        let (some, every) = self.summary(level, w);
+        let mut entries = some & range;
+        let block_shift = self.block_rows.trailing_zeros();
+        while entries != 0 {
+            let e = entries.trailing_zeros() as usize;
+            entries &= entries - 1;
+            let entry = base + e;
+            let keep_going = if every >> e & 1 != 0 {
+                let rows_shift = span_shift + block_shift;
+                let lo = (entry << rows_shift).max(start);
+                let hi = ((entry + 1) << rows_shift).min(end);
+                emit(Span::Rows(lo, hi))
+            } else if level == 1 {
+                let block = entry << block_shift;
+                let mut mask = self.mask(block) & low_bits(self.block_rows);
+                if block < start {
+                    mask &= !low_bits(start - block);
+                }
+                if end - block < self.block_rows {
+                    mask &= low_bits(end - block);
+                }
+                if mask == 0 {
+                    true
+                } else {
+                    let skip = mask.trailing_zeros();
+                    if (mask >> skip) & ((mask >> skip) + 1) == 0 {
+                        // One run of set bits.
+                        let lo = block + skip as usize;
+                        emit(Span::Rows(lo, lo + (mask >> skip).count_ones() as usize))
+                    } else {
+                        emit(Span::Bits(block, mask))
+                    }
+                }
+            } else {
+                self.walk_word(level - 1, entry, first, last, start, end, emit)
+            };
+            if !keep_going {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Fill `out` with the next spans of `*start..end`, in order, and move
+    /// `*start` past the last one; returns how many. Kept out of line and
+    /// apart from the row callback, so the callback's state never escapes
+    /// into this recursive walk and the row loops stay fully inlined.
+    #[inline(never)]
+    fn fill(&self, start: &mut usize, end: usize, out: &mut [Span; SPAN_BATCH]) -> usize {
+        let mut n = 0;
+        let mut next = *start;
+        self.walk(*start, end, &mut |span| {
+            out[n] = span;
+            n += 1;
+            next = match span {
+                Span::Rows(_, hi) => hi,
+                Span::Bits(block, _) => block + self.block_rows,
+            };
+            n < SPAN_BATCH
+        });
+        *start = if n < SPAN_BATCH { end } else { next };
+        n
+    }
+
+    /// Whether any of rows `0..len` passes.
+    fn any(&self, len: usize) -> bool {
+        let mut found = false;
+        self.walk(0, len, &mut |_| {
+            found = true;
+            false
+        });
+        found
+    }
+}
+
+/// Split ids into sorted components and sorted tags.
+///
+/// # Panics
+///
+/// Panics if an id appears twice.
+fn split_terms(registry: &ComponentRegistry, mut ids: Vec<ComponentId>) -> (Vec<ComponentId>, Vec<ComponentId>) {
+    let tags = registry.take_tags(&mut ids);
+    (Signature::from_ids(ids).0, Signature::from_ids(tags).0)
+}
+
+impl QueryTerms {
+    /// # Panics
+    ///
+    /// Panics if an id is required twice, or both required and excluded.
+    fn new(registry: &ComponentRegistry, all: Vec<ComponentId>, mut none: Vec<ComponentId>) -> Self {
+        let (all, with) = split_terms(registry, all);
+        none.sort_unstable();
+        none.dedup();
+        let without = registry.take_tags(&mut none);
+        for id in &none {
+            assert!(
+                all.binary_search(id).is_err(),
+                "`{}` is both required and excluded",
+                registry.info(*id).name
+            );
+        }
+        for id in &without {
+            assert!(
+                with.binary_search(id).is_err(),
+                "`{}` is both required and excluded",
+                registry.info(*id).name
+            );
+        }
+        Self {
+            key: (all, none),
+            tags: TagFilter { with, without },
+        }
+    }
+
+    /// The terms of a typed query shape.
+    pub(crate) fn of<Q: QueryData>(registry: &ComponentRegistry) -> Self {
+        let mut all = Vec::new();
+        Q::component_ids(registry, &mut all);
+        let mut none = Vec::new();
+        Q::without_ids(registry, &mut none);
+        Self::new(registry, all, none)
+    }
 }
 
 // ----------------------------------------------------------------------
@@ -248,7 +582,8 @@ pub(crate) fn query_ids<Q: QueryData>(registry: &ComponentRegistry) -> Vec<Compo
 
 /// Which archetypes a world-level query matches: those holding every
 /// component in `all`, when `any` is non-empty at least one in `any`, and
-/// none of the components in `none`.
+/// none of the components in `none`. A tag in `all` or `none` selects rows
+/// instead: those with its bit set, or clear. `any` takes no tags.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct QueryDesc {
     pub all: Vec<ComponentId>,
@@ -286,11 +621,16 @@ pub(crate) struct QueryDef {
     all: Vec<ComponentId>,
     any: Vec<ComponentId>,
     none: Vec<ComponentId>,
+    tags: TagFilter,
 }
 
 impl QueryDef {
     pub(crate) fn all(&self) -> &[ComponentId] {
         &self.all
+    }
+
+    pub(crate) fn tags(&self) -> &TagFilter {
+        &self.tags
     }
 
     fn matches(&self, archetype: &Archetype) -> bool {
@@ -383,21 +723,25 @@ impl QueryRegistry {
         for id in desc.all.iter().chain(&desc.any).chain(&desc.none) {
             registry.info(*id);
         }
-        let all = Signature::from_ids(desc.all).0;
+        for id in &desc.any {
+            assert!(
+                !registry.is_tag(*id),
+                "tag `{}` cannot be an \"any of\" term",
+                registry.info(*id).name
+            );
+        }
+        let QueryTerms { key: (all, none), tags } = QueryTerms::new(registry, desc.all, desc.none);
         let mut any = desc.any;
         any.sort_unstable();
         any.dedup();
-        let mut none = desc.none;
-        none.sort_unstable();
-        none.dedup();
         for id in &none {
             assert!(
-                all.binary_search(id).is_err() && any.binary_search(id).is_err(),
+                any.binary_search(id).is_err(),
                 "`{}` is both required and excluded",
                 registry.info(*id).name
             );
         }
-        let def = Arc::new(QueryDef { all, any, none });
+        let def = Arc::new(QueryDef { all, any, none, tags });
         let mut guard = self.slots.write().unwrap_or_else(|poison| poison.into_inner());
         let (slots, free) = &mut *guard;
         let slot = match free.pop() {
@@ -419,8 +763,19 @@ impl QueryRegistry {
     }
 
     pub(crate) fn typed<Q: QueryData>(&self, registry: &ComponentRegistry) -> QueryHandle<Q> {
+        let mut all = Vec::new();
+        Q::component_ids(registry, &mut all);
+        let mut none = Vec::new();
+        Q::without_ids(registry, &mut none);
         QueryHandle {
-            id: self.create(QueryDesc::all(&query_ids::<Q>(registry)), registry),
+            id: self.create(
+                QueryDesc {
+                    all,
+                    any: Vec::new(),
+                    none,
+                },
+                registry,
+            ),
             marker: PhantomData,
         }
     }
@@ -568,7 +923,8 @@ pub(crate) fn describe_matches(store: &Store, def: &QueryDef, archetypes: &[Arch
 /// be evaluated against different stores, each with its own archetypes.
 #[derive(Default)]
 pub struct QueryRepository {
-    cache: HashMap<Vec<ComponentId>, Vec<ArchetypeId>>,
+    /// Keyed by the sorted components required and excluded.
+    cache: HashMap<(Vec<ComponentId>, Vec<ComponentId>), Vec<ArchetypeId>>,
 }
 
 impl QueryRepository {
@@ -576,17 +932,17 @@ impl QueryRepository {
         Self::default()
     }
 
-    /// Cache the archetypes matching `ids`.
-    pub(crate) fn update(&mut self, archetypes: &[Archetype], ids: &[ComponentId]) {
-        if self.cache.contains_key(ids) {
+    /// Cache the archetypes matching `key`.
+    pub(crate) fn update(&mut self, archetypes: &[Archetype], key: &(Vec<ComponentId>, Vec<ComponentId>)) {
+        if self.cache.contains_key(key) {
             return;
         }
-        let matched = scan_all(archetypes, ids);
-        self.cache.insert(ids.to_vec(), matched);
+        let matched = scan_all(archetypes, key);
+        self.cache.insert(key.clone(), matched);
     }
 
-    pub(crate) fn get(&self, ids: &[ComponentId]) -> Option<&[ArchetypeId]> {
-        self.cache.get(ids).map(Vec::as_slice)
+    pub(crate) fn get(&self, key: &(Vec<ComponentId>, Vec<ComponentId>)) -> Option<&[ArchetypeId]> {
+        self.cache.get(key).map(Vec::as_slice)
     }
 
     pub fn cached_query_count(&self) -> usize {
@@ -598,27 +954,30 @@ impl QueryRepository {
     }
 }
 
-fn scan_all(archetypes: &[Archetype], ids: &[ComponentId]) -> Vec<ArchetypeId> {
+fn scan_all(archetypes: &[Archetype], (all, none): &(Vec<ComponentId>, Vec<ComponentId>)) -> Vec<ArchetypeId> {
     archetypes
         .iter()
-        .filter(|archetype| ids.iter().all(|id| archetype.signature().contains(*id)))
+        .filter(|archetype| {
+            let signature = archetype.signature();
+            all.iter().all(|id| signature.contains(*id)) && !none.iter().any(|id| signature.contains(*id))
+        })
         .map(Archetype::id)
         .collect()
 }
 
-/// Archetypes matching `ids` from the repository, or a scan on a miss.
-pub(crate) fn repository_matches_shared<'s>(store: &'s Store, ids: &[ComponentId]) -> Cow<'s, [ArchetypeId]> {
-    match store.queries.get(ids) {
+/// Archetypes matching `terms` from the repository, or a scan on a miss.
+pub(crate) fn repository_matches_shared<'s>(store: &'s Store, terms: &QueryTerms) -> Cow<'s, [ArchetypeId]> {
+    match store.queries.get(&terms.key) {
         Some(cached) => Cow::Borrowed(cached),
-        None => Cow::Owned(scan_all(&store.archetypes, ids)),
+        None => Cow::Owned(scan_all(&store.archetypes, &terms.key)),
     }
 }
 
-/// Archetypes matching `ids`, cached in the repository.
-pub(crate) fn repository_matches_mut<'s>(store: &'s mut Store, ids: &[ComponentId]) -> (&'s Store, &'s [ArchetypeId]) {
-    store.queries.update(&store.archetypes, ids);
+/// Archetypes matching `terms`, cached in the repository.
+pub(crate) fn repository_matches_mut<'s>(store: &'s mut Store, terms: &QueryTerms) -> (&'s Store, &'s [ArchetypeId]) {
+    store.queries.update(&store.archetypes, &terms.key);
     let store: &'s Store = store;
-    let matched = store.queries.get(ids).expect("repository was just updated");
+    let matched = store.queries.get(&terms.key).expect("repository was just updated");
     (store, matched)
 }
 
@@ -631,6 +990,7 @@ pub struct Query<'w, Q: QueryData> {
     store: &'w Store,
     archetypes: Cow<'w, [ArchetypeId]>,
     ids: Vec<ComponentId>,
+    tags: TagFilter,
     marker: PhantomData<fn() -> Q>,
 }
 
@@ -639,11 +999,17 @@ impl<'w, Q: QueryData> Query<'w, Q> {
     ///
     /// Unless `Q` is read-only, nothing else may access the store's rows
     /// for `'w`.
-    pub(crate) unsafe fn new(store: &'w Store, archetypes: Cow<'w, [ArchetypeId]>, ids: Vec<ComponentId>) -> Self {
+    pub(crate) unsafe fn new(
+        store: &'w Store,
+        archetypes: Cow<'w, [ArchetypeId]>,
+        ids: Vec<ComponentId>,
+        tags: TagFilter,
+    ) -> Self {
         Self {
             store,
             archetypes,
             ids,
+            tags,
             marker: PhantomData,
         }
     }
@@ -658,9 +1024,18 @@ impl<'w, Q: QueryData> Query<'w, Q> {
         &self.archetypes
     }
 
+    /// Whether the query visits no row.
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.archetypes.iter().all(|id| self.store.archetype(*id).is_empty())
+        self.archetypes.iter().all(|id| {
+            let archetype = self.store.archetype(*id);
+            archetype.is_empty()
+                || match self.tags.resolve(archetype) {
+                    None => true,
+                    Some(None) => false,
+                    Some(Some(filter)) => !filter.any(archetype.len()),
+                }
+        })
     }
 
     /// Iterate matching rows in the current thread.  Deferred mutations are
@@ -697,11 +1072,14 @@ impl<'w, Q: QueryData> Query<'w, Q> {
             if len == 0 {
                 continue;
             }
+            let Some(filter) = self.tags.resolve(archetype) else {
+                continue;
+            };
             let fields = Q::resolve(archetype);
             let entity_fields = archetype.entities().view();
             // SAFETY: all `len` rows are live in every column of the archetype.
             unsafe {
-                each_row_in::<Q, F>(&fields, &entity_fields, 0, len, &mut deferred, &mut f);
+                each_row_in::<Q, F>(&fields, &entity_fields, filter.as_ref(), 0, len, &mut deferred, &mut f);
             }
         }
         deferred.finish_query(self.store);
@@ -865,7 +1243,7 @@ impl<'w, Q: QueryData> Query<'w, Q> {
         for archetype_id in self.archetypes.iter() {
             let archetype = &self.store.archetypes[archetype_id.0 as usize];
             let len = archetype.len();
-            if len == 0 {
+            if len == 0 || self.tags.resolve(archetype).is_none() {
                 continue;
             }
             let chunk = parallel_task_rows(
@@ -889,6 +1267,7 @@ impl<'w, Q: QueryData> Query<'w, Q> {
         }
 
         let store: &Store = self.store;
+        let tags = &self.tags;
         let tasks = &tasks;
         // Every participant claims the next task from a shared counter until
         // none are left. The calling thread joins in at once, as Flecs stage 0
@@ -905,13 +1284,22 @@ impl<'w, Q: QueryData> Query<'w, Q> {
                     break;
                 };
                 let archetype = &store.archetypes[task.archetype];
+                let filter = tags.resolve(archetype).expect("tasks are of archetypes the tags allow");
                 let fields = Q::resolve(archetype);
                 let entity_fields = archetype.entities().view();
                 // SAFETY: the task range was derived from this archetype's
                 // length, tasks are disjoint, and the counter hands each task
                 // to exactly one worker.
                 unsafe {
-                    each_row_in::<Q, _>(&fields, &entity_fields, task.start, task.end, &mut deferred, &mut f);
+                    each_row_in::<Q, _>(
+                        &fields,
+                        &entity_fields,
+                        filter.as_ref(),
+                        task.start,
+                        task.end,
+                        &mut deferred,
+                        &mut f,
+                    );
                 }
             }
             deferred.finish_query(store);
@@ -961,7 +1349,7 @@ impl<'w, Q: QueryData> Query<'w, Q> {
         for archetype_id in self.archetypes.iter() {
             let archetype = &self.store.archetypes[archetype_id.0 as usize];
             let len = archetype.len();
-            if len == 0 {
+            if len == 0 || self.tags.resolve(archetype).is_none() {
                 continue;
             }
             segments.push(Segment {
@@ -980,15 +1368,27 @@ impl<'w, Q: QueryData> Query<'w, Q> {
         };
 
         let store: &Store = self.store;
+        let tags = &self.tags;
         let cursor = &cursor;
         // SAFETY (for every call): claims are disjoint row ranges of one
         // archetype, each handed to exactly one worker.
         let run = move |claim: Claim, deferred: &mut Deferred, f: &mut &F| {
             let archetype = &store.archetypes[cursor.segments[claim.segment].archetype];
+            let filter = tags
+                .resolve(archetype)
+                .expect("segments are of archetypes the tags allow");
             let fields = Q::resolve(archetype);
             let entity_fields = archetype.entities().view();
             unsafe {
-                each_row_in::<Q, _>(&fields, &entity_fields, claim.start, claim.end, deferred, f);
+                each_row_in::<Q, _>(
+                    &fields,
+                    &entity_fields,
+                    filter.as_ref(),
+                    claim.start,
+                    claim.end,
+                    deferred,
+                    f,
+                );
             }
         };
         let max_rows = move |s: &Segment| (max_task_bytes / s.row_bytes).max(1);
@@ -1085,16 +1485,43 @@ impl<'w, Q: QueryData> Query<'w, Q> {
 
 /// Visit rows `start..end` of one archetype, in row order. Shapes that support
 /// contiguous chunks are fetched a page-bounded run at a time; others fall back
-/// to per-row fetches. Each row's commands are keyed by its entity, so the
-/// result does not depend on how rows are split into ranges.
+/// to per-row fetches. With a tag `filter`, only the rows it passes are
+/// visited. Each row's commands are keyed by its entity, so the result does
+/// not depend on how rows are split into ranges.
 ///
 /// # Safety
 ///
-/// `fields` and `entity_fields` must come from the same archetype, rows
-/// `start..end` must be live in it, and no other caller may visit those rows
-/// concurrently.
+/// `fields`, `entity_fields` and `filter` must come from the same archetype,
+/// rows `start..end` must be live in it, and no other caller may visit those
+/// rows concurrently.
 #[inline(always)]
 unsafe fn each_row_in<'a, Q, F>(
+    fields: &Q::Fields<'a>,
+    entity_fields: &ColumnView<'a>,
+    filter: Option<&RowFilter<'_>>,
+    start: usize,
+    end: usize,
+    deferred: &mut Deferred,
+    f: &mut F,
+) where
+    Q: QueryData,
+    F: FnMut(Entity, Q::Item<'a>, &mut Deferred),
+{
+    match filter {
+        Some(filter) => unsafe { each_tagged_row_in::<Q, F>(fields, entity_fields, filter, start, end, deferred, f) },
+        None => unsafe { each_plain_row_in::<Q, F>(fields, entity_fields, start, end, deferred, f) },
+    }
+}
+
+/// [`each_row_in`] without a filter: every row of `start..end`, a chunk at a
+/// time. Kept apart from the tag loop, which calls it for runs, so neither
+/// recurses and this one inlines into its callers.
+///
+/// # Safety
+///
+/// As [`each_row_in`].
+#[inline(always)]
+unsafe fn each_plain_row_in<'a, Q, F>(
     fields: &Q::Fields<'a>,
     entity_fields: &ColumnView<'a>,
     start: usize,
@@ -1129,6 +1556,74 @@ unsafe fn each_row_in<'a, Q, F>(
         }
         row += count;
     }
+}
+
+/// [`each_row_in`] for the rows `filter` passes, in order: runs where every
+/// row passes go through the plain loop, and words of mixed bits visit their
+/// set bits.
+///
+/// # Safety
+///
+/// As [`each_row_in`].
+#[inline(always)]
+unsafe fn each_tagged_row_in<'a, Q, F>(
+    fields: &Q::Fields<'a>,
+    entity_fields: &ColumnView<'a>,
+    filter: &RowFilter<'_>,
+    start: usize,
+    end: usize,
+    deferred: &mut Deferred,
+    f: &mut F,
+) where
+    Q: QueryData,
+    F: FnMut(Entity, Q::Item<'a>, &mut Deferred),
+{
+    // A run of passing rows not yet visited, merged across adjacent spans.
+    let (mut run_lo, mut run_hi) = (0, 0);
+    let mut spans = [Span::Rows(0, 0); SPAN_BATCH];
+    let mut cursor = start;
+    while cursor < end {
+        let n = filter.fill(&mut cursor, end, &mut spans);
+        for &span in &spans[..n] {
+            match span {
+                Span::Rows(lo, hi) => {
+                    if lo != run_hi {
+                        // SAFETY: the run's rows are live and not yet visited.
+                        unsafe { each_plain_row_in::<Q, F>(fields, entity_fields, run_lo, run_hi, deferred, f) };
+                        run_lo = lo;
+                    }
+                    run_hi = hi;
+                }
+                Span::Bits(block, mut mask) => {
+                    unsafe { each_plain_row_in::<Q, F>(fields, entity_fields, run_lo, run_hi, deferred, f) };
+                    (run_lo, run_hi) = (0, 0);
+                    // Rows `lo..hi` hold the set bits, inside one block,
+                    // which never crosses a page.
+                    let lo = block + mask.trailing_zeros() as usize;
+                    let hi = block + 64 - mask.leading_zeros() as usize;
+                    let mut len = hi - lo;
+                    let chunk = unsafe { Q::resolve_chunk(fields, lo, &mut len) };
+                    debug_assert!(chunk.is_none() || len == hi - lo);
+                    let mut entity_len = hi - lo;
+                    let entities = unsafe { entity_fields.chunk(lo, &mut entity_len) };
+                    while mask != 0 {
+                        let row = block + mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        let offset = row - lo;
+                        // SAFETY: `row` is in `lo..hi`, live and visited once.
+                        let entity = unsafe { ptr::read(entities.chunk_ptr::<Entity>(offset)) };
+                        let item = match &chunk {
+                            Some(chunk) => unsafe { Q::fetch_chunk(chunk, offset) },
+                            None => unsafe { Q::fetch(fields, row) },
+                        };
+                        deferred.set_position(entity.id());
+                        f(entity, item, deferred);
+                    }
+                }
+            }
+        }
+    }
+    unsafe { each_plain_row_in::<Q, F>(fields, entity_fields, run_lo, run_hi, deferred, f) };
 }
 
 /// First chunk of the adaptive schedule, in bytes of the columns the query
@@ -1247,6 +1742,174 @@ mod tests {
 
     fn parallel_task_rows(len: usize, page: usize, row_bytes: usize, workers: usize) -> usize {
         rows_for(len, page, row_bytes, workers, MIN_TASK_BYTES, MAX_TASK_BYTES)
+    }
+
+    /// Tag-filtered ranges that start and end inside a bit word, or span
+    /// several pages, visit exactly the passing rows in order.
+    #[test]
+    fn tagged_ranges_visit_passing_rows() {
+        struct Value(u32);
+        impl crate::Component for Value {
+            const NAME: &'static str = "Value";
+        }
+        struct Mark;
+        impl crate::Component for Mark {
+            const NAME: &'static str = "Mark";
+        }
+
+        for page_rows in [8, 64, 128] {
+            let mut world = crate::World::with_page_rows(page_rows, 1);
+            world.register::<Value>();
+            world.register::<Mark>();
+            let terms = super::QueryTerms::of::<(&Value, &Mark)>(world.registry());
+            let mut view = world.view(0);
+            let entities = view.spawn_many(300, |i| (Value(i as u32),));
+            let marked = |i: usize| i.is_multiple_of(3) || i % 7 == 1;
+            for (i, entity) in entities.iter().enumerate() {
+                if marked(i) {
+                    view.insert(*entity, Mark);
+                }
+            }
+            let store = view.store();
+            let archetype = &store.archetypes[0];
+            let filter = terms.tags.resolve(archetype).unwrap().unwrap();
+            let fields = <(&Value, &Mark) as super::QueryData>::resolve(archetype);
+            let entity_fields = archetype.entities().view();
+            for (start, end) in [(0, 300), (5, 6), (3, 61), (63, 65), (70, 299), (1, 200), (100, 100)] {
+                let mut deferred = super::Deferred::for_query(store);
+                let mut seen = Vec::new();
+                unsafe {
+                    super::each_row_in::<(&Value, &Mark), _>(
+                        &fields,
+                        &entity_fields,
+                        Some(&filter),
+                        start,
+                        end,
+                        &mut deferred,
+                        &mut |_, (value, _): (&Value, &Mark), _: &mut super::Deferred| seen.push(value.0 as usize),
+                    );
+                }
+                let expected: Vec<usize> = (start..end).filter(|i| marked(*i)).collect();
+                assert_eq!(seen, expected, "{page_rows} rows per page, rows {start}..{end}");
+            }
+        }
+    }
+
+    /// The summary walk visits exactly the passing rows, in order, at sizes
+    /// that need two and three summary levels, for tags that are full,
+    /// empty, in runs or scattered.
+    #[test]
+    fn summary_walk_visits_passing_rows() {
+        struct Value(u32);
+        impl crate::Component for Value {
+            const NAME: &'static str = "Value";
+        }
+        struct A;
+        impl crate::Component for A {
+            const NAME: &'static str = "A";
+        }
+        struct B;
+        impl crate::Component for B {
+            const NAME: &'static str = "B";
+        }
+
+        let hash = |i: usize| (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40;
+        type Pattern = fn(usize, &dyn Fn(usize) -> u64) -> bool;
+        let patterns: [(&str, Pattern); 5] = [
+            ("all", |_, _| true),
+            ("none", |_, _| false),
+            ("runs", |i, h| h(i / 700) % 3 == 0),
+            ("scattered", |i, h| h(i) % 2 == 0),
+            ("tail", |i, _| i >= 30_000),
+        ];
+        // Pages of one word and of many (1024 is the default page size).
+        for page_rows in [8, 64, 1024] {
+            let rows = if page_rows == 8 { 40_000 } else { 300_000 };
+            for &(name_a, a) in &patterns {
+                for &(name_b, b) in &patterns[2..] {
+                    let mut world = crate::World::with_page_rows(page_rows, 1);
+                    world.register::<Value>();
+                    world.register::<A>();
+                    world.register::<B>();
+                    let registry = world.registry();
+                    let (id_a, id_b) = (registry.id_of::<A>().unwrap(), registry.id_of::<B>().unwrap());
+                    let shapes = [
+                        (vec![id_a], vec![]),
+                        (vec![], vec![id_a]),
+                        (vec![id_a, id_b], vec![]),
+                        (vec![id_a], vec![id_b]),
+                        (vec![], vec![id_a, id_b]),
+                    ]
+                    .map(|(with, without)| {
+                        let terms = super::QueryTerms::new(registry, with.clone(), without.clone());
+                        (with, without, terms)
+                    });
+                    let mut view = world.view(0);
+                    let entities = view.spawn_many(rows, |i| (Value(i as u32),));
+                    for (i, entity) in entities.iter().enumerate() {
+                        if a(i, &hash) {
+                            view.insert(*entity, A);
+                        }
+                        // A later bit of the hash, so B is independent of A.
+                        if b(i, &|x| hash(x) >> 3) {
+                            view.insert(*entity, B);
+                        }
+                    }
+                    let store = view.store();
+                    let archetype = &store.archetypes[0];
+                    let fields = <&Value as super::QueryData>::resolve(archetype);
+                    let entity_fields = archetype.entities().view();
+                    for (with, without, terms) in shapes {
+                        let passes = |i: usize| {
+                            let has = |tag: crate::ComponentId| {
+                                if tag == id_a {
+                                    a(i, &hash)
+                                } else {
+                                    b(i, &|x| hash(x) >> 3)
+                                }
+                            };
+                            with.iter().all(|t| has(*t)) && !without.iter().any(|t| has(*t))
+                        };
+                        let filter = match terms.tags.resolve(archetype) {
+                            None => {
+                                assert!((0..rows).all(|i| !passes(i)));
+                                continue;
+                            }
+                            Some(None) => {
+                                // No stored tag excludes or requires a row.
+                                assert!((0..rows).all(passes));
+                                continue;
+                            }
+                            Some(Some(filter)) => filter,
+                        };
+                        assert_eq!(filter.any(rows), (0..rows).any(passes));
+                        for (start, end) in [(0, rows), (1, rows - 1), (4_095, 4_097), (29_000, 31_001)] {
+                            let mut deferred = super::Deferred::for_query(store);
+                            let mut seen = Vec::new();
+                            unsafe {
+                                super::each_row_in::<&Value, _>(
+                                    &fields,
+                                    &entity_fields,
+                                    Some(&filter),
+                                    start,
+                                    end,
+                                    &mut deferred,
+                                    &mut |_, value: &Value, _: &mut super::Deferred| seen.push(value.0 as usize),
+                                );
+                            }
+                            let expected: Vec<usize> = (start..end).filter(|i| passes(*i)).collect();
+                            assert!(
+                                seen == expected,
+                                "{page_rows} rows per page, A {name_a}, B {name_b}, rows {start}..{end}: \
+                                 {} rows seen, {} expected",
+                                seen.len(),
+                                expected.len()
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

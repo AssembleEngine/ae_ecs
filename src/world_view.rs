@@ -21,8 +21,8 @@ use crate::entity::{Entity, Location};
 use crate::hierarchy::Children;
 use crate::memory::OutOfMemory;
 use crate::query::{
-    ArchetypeMatch, Query, QueryData, QueryHandle, QueryId, QueryRepository, ReadOnlyQueryData, describe_matches,
-    matches_mut, matches_shared, query_ids, repository_matches_mut, repository_matches_shared,
+    ArchetypeMatch, Query, QueryData, QueryHandle, QueryId, QueryRepository, QueryTerms, ReadOnlyQueryData,
+    describe_matches, matches_mut, matches_shared, repository_matches_mut, repository_matches_shared,
 };
 use crate::store::{Archetype, ArchetypeId, Store, StoreId};
 use crate::stream::{Reservation, Segment};
@@ -151,10 +151,10 @@ impl Drop for ReadGuard<'_> {
 
 /// Build an ad-hoc typed query over a writable store.
 pub(crate) fn typed_query_mut<'w, Q: QueryData>(store: &'w mut Store, registry: &ComponentRegistry) -> Query<'w, Q> {
-    let ids = query_ids::<Q>(registry);
-    let (store, archetypes) = repository_matches_mut(store, &ids);
+    let terms = QueryTerms::of::<Q>(registry);
+    let (store, archetypes) = repository_matches_mut(store, &terms);
     // SAFETY: the store is borrowed exclusively for 'w.
-    unsafe { Query::new(store, Cow::Borrowed(archetypes), ids) }
+    unsafe { Query::new(store, Cow::Borrowed(archetypes), terms.key.0, terms.tags) }
 }
 
 /// A writable handle to one store of a [`World`].
@@ -465,7 +465,7 @@ impl<'w> WorldView<'w> {
         let ids = def.all().to_vec();
         let (store, archetypes) = matches_mut(self.store_mut(), query.id(), &def);
         // SAFETY: the store is borrowed exclusively through `&mut self`.
-        unsafe { Query::new(store, Cow::Borrowed(archetypes), ids) }
+        unsafe { Query::new(store, Cow::Borrowed(archetypes), ids, def.tags().clone()) }
     }
 
     /// Run a world-level query on this thread, then apply its deferred
@@ -769,10 +769,10 @@ impl<'w> ReadView<'w> {
 
     /// Build an ad-hoc read-only typed query on this store.
     pub fn query<Q: ReadOnlyQueryData>(&self) -> Query<'_, Q> {
-        let ids = query_ids::<Q>(self.world.components());
-        let archetypes = repository_matches_shared(self.store, &ids);
+        let terms = QueryTerms::of::<Q>(self.world.components());
+        let archetypes = repository_matches_shared(self.store, &terms);
         // SAFETY: `Q` never writes.
-        unsafe { Query::new(self.store, archetypes, ids) }
+        unsafe { Query::new(self.store, archetypes, terms.key.0, terms.tags) }
     }
 
     /// Run a world-level read-only query on this store.
@@ -784,7 +784,7 @@ impl<'w> ReadView<'w> {
         let def = self.world.queries().get(query.id());
         let archetypes = matches_shared(self.store, query.id(), &def);
         // SAFETY: `Q` never writes.
-        unsafe { Query::new(self.store, archetypes, def.all().to_vec()) }
+        unsafe { Query::new(self.store, archetypes, def.all().to_vec(), def.tags().clone()) }
     }
 
     /// Archetypes a world-level query matches in this store, with the subset
