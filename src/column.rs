@@ -129,6 +129,21 @@ impl Column {
         }
     }
 
+    /// Address of page `page`'s first row; for a zero-sized element, the
+    /// aligned dangling address every row shares.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the column has no page `page` (sized elements only).
+    #[inline]
+    pub(crate) fn page_start(&self, page: usize) -> *mut u8 {
+        if self.layout.size() == 0 {
+            return self.layout.align() as *mut u8;
+        }
+        let pages = unsafe { &*self.pages.get() };
+        pages[page].as_ptr()
+    }
+
     /// Snapshot this column for row access without re-resolving the column.
     #[inline]
     pub fn view(&self) -> ColumnView<'_> {

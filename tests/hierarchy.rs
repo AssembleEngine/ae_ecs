@@ -237,6 +237,39 @@ fn propagate_par_matches_serial() {
     }
 }
 
+/// Many archetypes beside a large one make the per-page address table
+/// sparse; members without `Global` and loose rows are skipped.
+#[test]
+fn propagate_across_sparse_archetypes() {
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap();
+    let mut world = world();
+    let mut view = world.view(0);
+    // Archetypes with only one of the components, or neither: each makes
+    // the dense table one stride of pages larger.
+    view.spawn((Local(100.0),));
+    view.spawn((Local(100.0), Tag));
+    view.spawn((Global(100.0),));
+    view.spawn((Global(100.0), Tag));
+    view.spawn((Tag,));
+    let all = forest(&mut view, 100, 3, 2);
+    // A leaf without `Global` is visited but has nothing to write.
+    let bare = view.spawn_child(all[0], (Local(7.0),));
+    for parallel in [false, true] {
+        for &e in &all {
+            view.insert(e, Global(-1.0));
+        }
+        if parallel {
+            view.propagate_par::<Local, Global, _>(&pool, sum);
+        } else {
+            view.propagate::<Local, Global, _>(sum);
+        }
+        for &e in &all {
+            assert_eq!(view.get::<Global>(e).unwrap().0, expected(&view, e), "{e:?}");
+        }
+        assert_eq!(view.get::<Global>(bare), None);
+    }
+}
+
 #[test]
 fn deferred_parenting() {
     let mut world = world();

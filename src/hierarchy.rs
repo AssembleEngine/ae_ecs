@@ -60,6 +60,10 @@ pub(crate) struct Hierarchy {
     /// Scratch for propagation: per slot, the address of the value just
     /// written, or 0.
     pub(crate) scratch: Vec<usize>,
+    /// Scratch for propagation: per archetype page, the addresses of its
+    /// first propagated rows (see `PagePairs`).
+    pub(crate) page_pairs: Vec<[usize; 2]>,
+    pub(crate) page_bases: Vec<usize>,
     stack: Vec<(u32, u32)>,
 }
 
@@ -378,6 +382,8 @@ impl Hierarchy {
         self.parents.shrink_to_fit();
         self.root_starts.shrink_to_fit();
         self.scratch = Vec::new();
+        self.page_pairs = Vec::new();
+        self.page_bases = Vec::new();
         self.stack = Vec::new();
     }
 }
@@ -433,6 +439,78 @@ fn propagate_views<L: Component, W: Component>(store: &Store) -> Views<'_> {
     )
 }
 
+/// Per archetype page, the addresses of the page's first `L` and `W` rows,
+/// `[0, 0]` for an archetype without both. A member's rows are then one
+/// table load away from its location, as they were when columns were
+/// contiguous, instead of a view lookup and a page-table load per column.
+struct PagePairs<'a> {
+    pairs: &'a [[usize; 2]],
+    /// Empty when dense: archetype `a`'s pages start at `a << stride_shift`.
+    /// Otherwise its pages start at `bases[a]`, `NO_PAGES` if it lacks a
+    /// component.
+    bases: &'a [usize],
+    stride_shift: u32,
+    shift: u32,
+    mask: usize,
+}
+
+const NO_PAGES: usize = usize::MAX;
+
+/// Fill `pairs` (and `bases`, unless a dense table, one stride of pages per
+/// archetype, wastes little) for the archetypes `views` marks.
+fn page_pairs<'a, L: Component, W: Component>(
+    store: &Store,
+    views: &Views<'_>,
+    pairs: &'a mut Vec<[usize; 2]>,
+    bases: &'a mut Vec<usize>,
+) -> PagePairs<'a> {
+    let rows = store.page_rows();
+    let pages_of = |len: usize| len.div_ceil(rows);
+    let mut stride = 0;
+    let mut used = 0;
+    for (archetype, view) in store.archetypes.iter().zip(&views.0) {
+        if view.is_some() {
+            stride = stride.max(pages_of(archetype.len()));
+            used += pages_of(archetype.len());
+        }
+    }
+    // A power-of-two stride turns the index into a shift and an add.
+    let stride = stride.next_power_of_two();
+    let dense = store.archetypes.len() * stride <= 4 * used + 256;
+    pairs.clear();
+    bases.clear();
+    if dense {
+        pairs.resize(store.archetypes.len() * stride, [0, 0]);
+    }
+    for (index, (archetype, view)) in store.archetypes.iter().zip(&views.0).enumerate() {
+        if view.is_none() {
+            if !dense {
+                bases.push(NO_PAGES);
+            }
+            continue;
+        }
+        let local = archetype.column_at(archetype.position_of::<L>().expect("view implies L"));
+        let world = archetype.column_at(archetype.position_of::<W>().expect("view implies W"));
+        let start = if dense {
+            index * stride
+        } else {
+            bases.push(pairs.len());
+            pairs.resize(pairs.len() + pages_of(archetype.len()), [0, 0]);
+            bases[index]
+        };
+        for page in 0..pages_of(archetype.len()) {
+            pairs[start + page] = [local.page_start(page) as usize, world.page_start(page) as usize];
+        }
+    }
+    PagePairs {
+        pairs,
+        bases,
+        stride_shift: stride.trailing_zeros(),
+        shift: rows.trailing_zeros(),
+        mask: rows - 1,
+    }
+}
+
 enum Task {
     Loose { archetype: usize, start: usize, end: usize },
     Trees { start: usize, end: usize },
@@ -476,10 +554,37 @@ unsafe fn propagate_loose<L, W, F>(
 /// # Safety
 ///
 /// No other thread may touch the rows of these slots' entities, and
-/// `views` must come from `store`'s current archetypes.
+/// `pages` must come from `store`'s current archetypes.
 unsafe fn propagate_range<L, W, F>(
     store: &Store,
-    views: &Views<'_>,
+    pages: &PagePairs<'_>,
+    start: usize,
+    scratch: &mut [usize],
+    f: &mut F,
+) -> usize
+where
+    L: Component,
+    W: Component,
+    F: FnMut(Option<&W>, &L, &mut W),
+{
+    // One loop per table kind keeps the kind check and its registers out of
+    // the per-row path.
+    if pages.bases.is_empty() {
+        propagate_slots::<true, L, W, F>(store, pages, start, scratch, f)
+    } else {
+        propagate_slots::<false, L, W, F>(store, pages, start, scratch, f)
+    }
+}
+
+/// [`propagate_range`] for one kind of page table.
+///
+/// # Safety
+///
+/// As for [`propagate_range`].
+#[inline(always)]
+unsafe fn propagate_slots<const DENSE: bool, L, W, F>(
+    store: &Store,
+    pages: &PagePairs<'_>,
     start: usize,
     scratch: &mut [usize],
     f: &mut F,
@@ -502,11 +607,23 @@ where
         let Some(location) = store.entities[entity.index() as usize].location else {
             continue;
         };
-        let Some((local, world)) = &views.0[location.archetype.0 as usize] else {
-            continue;
+        let archetype = location.archetype.0 as usize;
+        let page = location.row >> pages.shift;
+        let index = if DENSE {
+            (archetype << pages.stride_shift) + page
+        } else {
+            match pages.bases[archetype] {
+                NO_PAGES => continue,
+                base => base + page,
+            }
         };
-        let local = &*(local.ptr(location.row) as *const L);
-        let world = world.ptr(location.row) as *mut W;
+        let [local, world] = *pages.pairs.get_unchecked(index);
+        if local == 0 {
+            continue;
+        }
+        let offset = location.row & pages.mask;
+        let local = &*(local as *const L).add(offset);
+        let world = (world as *mut W).add(offset);
         let parent = (parent != 0).then(|| &*(parent as *const W));
         f(parent, local, &mut *world);
         scratch[i] = world as usize;
@@ -604,11 +721,14 @@ impl Store {
         self.prepare_propagate::<L, W>();
         let mut scratch = std::mem::take(&mut self.hierarchy.scratch);
         scratch.resize(self.hierarchy.order.len(), 0);
+        let mut pairs = std::mem::take(&mut self.hierarchy.page_pairs);
+        let mut bases = std::mem::take(&mut self.hierarchy.page_bases);
         let views = propagate_views::<L, W>(self);
-        // SAFETY: `&mut self` gives this thread every row, and the views were
-        // just resolved from these archetypes.
+        let pages = page_pairs::<L, W>(self, &views, &mut pairs, &mut bases);
+        // SAFETY: `&mut self` gives this thread every row, and the views and
+        // pages were just resolved from these archetypes.
         unsafe {
-            let visited = propagate_range(self, &views, 0, &mut scratch, &mut f);
+            let visited = propagate_range(self, &pages, 0, &mut scratch, &mut f);
             if self.matching_rows(&views) > visited {
                 for (index, archetype) in self.archetypes.iter().enumerate() {
                     if views.0[index].is_some() {
@@ -619,6 +739,8 @@ impl Store {
         }
         drop(views);
         self.hierarchy.scratch = scratch;
+        self.hierarchy.page_pairs = pairs;
+        self.hierarchy.page_bases = bases;
     }
 
     /// [`propagate`](Self::propagate) on a caller-owned pool. Runs of whole
@@ -636,8 +758,11 @@ impl Store {
         let mut scratch = std::mem::take(&mut self.hierarchy.scratch);
         scratch.resize(len, 0);
         let base = scratch.as_mut_ptr() as usize;
+        let mut pairs = std::mem::take(&mut self.hierarchy.page_pairs);
+        let mut bases = std::mem::take(&mut self.hierarchy.page_bases);
         let store: &Store = self;
         let views = propagate_views::<L, W>(store);
+        let pages = page_pairs::<L, W>(store, &views, &mut pairs, &mut bases);
         let matching = store.matching_rows(&views);
         // A few tasks per worker so uneven trees still balance.
         let target = (matching.max(len) / (workers * 4)).max(1024);
@@ -665,7 +790,7 @@ impl Store {
             // slots hold distinct entities.
             let count = unsafe {
                 let scratch = std::slice::from_raw_parts_mut((base as *mut usize).add(start), end - start);
-                propagate_range(store, &views, start, scratch, &mut &f)
+                propagate_range(store, &pages, start, scratch, &mut &f)
             };
             visited.fetch_add(count, Ordering::Relaxed);
         });
@@ -697,6 +822,8 @@ impl Store {
         }
         drop(views);
         self.hierarchy.scratch = scratch;
+        self.hierarchy.page_pairs = pairs;
+        self.hierarchy.page_bases = bases;
     }
 
     /// Rows in archetypes that hold both propagated components.
