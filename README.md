@@ -30,7 +30,7 @@ The workspace contains the `ae_ecs` library and the `ae_ecs_macros` proc-macro c
 | Queries | Typed `QueryData` for `Entity`, `&T`, `&mut T`, `With<T>`, `Without<T>`, and tuples up to 8; world-level query handles; untyped "all / any / none of" queries; tag terms filter rows through the bit summaries |
 | Query caches | Per-store match lists for ad-hoc and world-level queries |
 | Bulk lifecycle | `spawn_many`, `despawn_archetype`, `add_archetype_default`, `remove_archetype_component` |
-| Streaming | Raw page-split `Segment`s of plain-data columns; `ensure_capacity` / `reserve` / `commit` writes rows with external entity ids |
+| Streaming | Raw page-split `Segment`s of plain-data columns and tag bits; `ensure_capacity` / `reserve` / `write_tag` / `commit` writes rows with external entity ids; parents travel as a column (`parents_of_rows` / `set_parents`) |
 | Clear / compact | `clear` drops values and keeps archetypes and capacity; `compact` shrinks columns and returns memory to the shared allocator |
 | Deferred mutation | Add/remove/despawn/spawn collected from queries and applied to the originating store after the query section |
 | Parallel queries | `Query::each_par` partitions rows into Rayon tasks on a caller-owned pool; `each_par_adaptive` learns per loop whether, how and how wide to split |
@@ -114,7 +114,7 @@ std::thread::scope(|scope| {
 `write` and `read` check each store with one atomic operation when the view is
 created: a store has either one writable view or any number of read views,
 and a conflicting view panics. `ReadView` only offers read access (`get`,
-read-only queries, `matches`, `segments`). The store index belongs to the view
+read-only queries, `matches`, `segments`, `parents_of_rows`). The store index belongs to the view
 itself; the world does not maintain a global active store.
 
 ### World-level queries
@@ -258,8 +258,11 @@ view.propagate::<Local, Global, _>(|parent, local, global| {
   between trees, despawning) rebuilds the order once, on the next
   `propagate`.
 * Hierarchies are per store; parents and children must live in the same
-  store. They live on the heap beside the archetypes, so streamed segments
-  and `commit` do not carry parent links.
+  store. They live on the heap beside the archetypes, so segments do not
+  carry parent links: stream them as a column instead (see Streaming).
+* Linking a child that is not in the hierarchy yet takes constant time: it
+  has no children, so it cannot close a cycle. Only moving a member walks to
+  its new parent's root.
 * Parentage is not a component, so queries cannot filter by it.
 
 ## Storage
@@ -344,7 +347,7 @@ view.query::<(&Position, Without<Selected>)>().for_each(|_, _| {});
   at runtime is one with a zero-sized layout.
 - A row's bits follow it: swap-removes move the last row's bits into the
   hole, and moving to another archetype carries them. No bit is set at or
-  past an archetype's length, so new and streamed rows start untagged.
+  past an archetype's length, so new and reserved rows start untagged.
 - Bit pages are allocated from the world's column allocator on the first
   bit set in them, zeroed then; `clear` zeroes them and `compact` frees those
   past the last row.
@@ -372,8 +375,8 @@ view.query::<(&Position, Without<Selected>)>().for_each(|_, _| {});
   and rows without looking at tags. A tag in `any` panics.
 - A tag is never part of a signature: `find_or_create_archetype` with one, or
   a hand-written `Bundle` that declares one without `HAS_TAGS`, panics.
-  `segments` with one panics (no column), and `components_with_views` leaves
-  tags out.
+  `segments` with one gives each segment a `TagSpan` of bits instead of a
+  column span (see Streaming), and `components_with_views` leaves tags out.
 - A tag cannot have a destructor or a shadow.
 
 ### Shadow pairs
@@ -409,6 +412,33 @@ For copying sim data into a render world with one copy:
 panics on null or duplicate ids without publishing any row. Raw segment access
 is only allowed for components without `Drop`. A store takes either spawned
 or streamed ids until it is cleared.
+
+Tags stream as bits:
+
+- A tag id in `segments(archetype, ids)` gives each segment a `TagSpan`: the
+  words holding its rows' bits and the bit of its first row in the first
+  word (row `first_row + i` is bit `bit + i`). `words` is `None` when no row
+  of the segment has the tag. Any tag may be asked for.
+- `reservation.write_tag(tag, at, words, bit, rows)` gives reserved rows
+  `at..at + rows` the bits `bit..bit + rows` of `words`; to copy source rows
+  `first..` of a segment, pass `span.bit + first`. It merges into the
+  destination's words and keeps their summaries, because the first reserved
+  row usually shares a word with live rows. Reservation segments carry no
+  `TagSpan`s.
+- Reserved rows start untagged. A reservation dropped without a commit, or
+  whose `try_commit` fails, clears the bits written into it.
+
+Parents travel as a column of entities:
+
+- `parents_of_rows(archetype, first_row, &mut out)` (on read and write views)
+  writes each row's parent, or `Entity::NULL`, row-aligned with the segments.
+- After the commit, `set_parents(&children, &parents)` on the destination
+  links each pair as `set_parent` would and returns the number linked. Pairs
+  with a null parent, or with an entity not alive in the destination (rows
+  that were not streamed), are skipped. Siblings join in pair order, so pairs
+  in the source's depth-first order keep its child order; pairs in row order
+  keep the parents but not always the order of siblings. A pair that would
+  close a cycle panics, as `set_parent` does.
 
 ## Benchmarks
 
@@ -486,6 +516,28 @@ pool `each_par_adaptive` ran them in 78 ms and 75 ms, against 269 ms and
 131 ms for `each_par` (2048 rows are below its 64 KiB split threshold, so it
 never splits them) and 268 ms and 229 ms serially.
 
+`benches/stream.rs` (`cargo bench --bench stream`) times streaming and
+bulk parenting, ae_ecs only. Rows are `Position` + `Velocity`, pages of the
+default size, and every sample streams into a fresh world. Forests are
+trees of 85 (fanout 4, three levels below the root). Medians on an AMD
+Ryzen 9 5900X, with the machine otherwise idle:
+
+| Benchmark | Workload | Median |
+|---|---|---|
+| `stream_columns` | Stream 100k rows (ids and two columns) | 335–350 µs |
+| `stream_tags/write_tag` | The same, plus two tags on 10% / 50% of the rows each, through `write_tag` | 393 µs / 419 µs |
+| `stream_tags/insert_per_row` | The same, tagging each tagged row with `insert` after the commit | 760 µs / 1.91 ms |
+| `segments_columns` | `segments` of two columns over 10k / 100k rows | 0.15–0.20 µs / 1.44–1.46 µs |
+| `set_parent_forest` | `set_parent` per pair over 10k / 100k entities, parents before children | 76 µs / 1.65–2.0 ms |
+| `set_parents_forest` | The same pairs through `set_parents` | 72–75 µs / 1.73–1.97 ms |
+| `stream_parents/parent_column` | Copy a forest's links over rows already streamed: `parents_of_rows` per segment, then `set_parents` (10k / 100k) | 92–101 µs / 925–952 µs |
+| `stream_parents/per_entity` | The same with `parent` and `set_parent` per entity | 102 µs / 0.97–1.03 ms |
+
+Streaming two tags in bits adds 45–85 µs to the 100k-row copy; inserting them
+row by row adds 0.4 to 1.6 ms. Linking costs the same through either
+hierarchy API, about 7 to 20 ns an entity: the parent column changes how the
+links travel, not what linking costs.
+
 Benchmarks build with `codegen-units = 1` (`[profile.bench]` in `Cargo.toml`).
 With the default 16 units, an unrelated change can stop the per-row callback
 from being inlined into the iteration loop and double `each_par`'s cost, so
@@ -554,8 +606,6 @@ World
   parent.
 * Observers, systems, pipelines, scheduling, change detection.
 * Sparse storage, names/paths. Tags are the only non-fragmenting terms.
-* Tags in streaming: segments and `reserve` / `commit` carry no tag bits, so
-  a render world fed by streaming does not see the sim's tags.
 * Real copy-on-write store swapping. Switching stores means opening a view for
   another index; there is no cloning of one store into another. The intended
   read/write pattern is to build both stores explicitly and switch views when

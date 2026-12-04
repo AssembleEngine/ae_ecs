@@ -301,6 +301,16 @@ impl<'w> WorldView<'w> {
         self.store_mut().remove_parent(child)
     }
 
+    /// See [`Store::set_parents`].
+    pub fn set_parents(&mut self, children: &[Entity], parents: &[Entity]) -> usize {
+        self.store_mut().set_parents(children, parents)
+    }
+
+    /// See [`Store::parents_of_rows`].
+    pub fn parents_of_rows(&self, archetype: ArchetypeId, first_row: usize, out: &mut [Entity]) {
+        self.store().parents_of_rows(archetype, first_row, out);
+    }
+
     pub fn parent(&self, entity: Entity) -> Option<Entity> {
         self.store().parent(entity)
     }
@@ -617,12 +627,7 @@ impl<'w> WorldView<'w> {
     pub fn try_reserve(&mut self, archetype: ArchetypeId, rows: usize) -> Result<Reservation<'_>, OutOfMemory> {
         let (store, registry) = self.parts();
         let segments = store.try_reserve_segments(registry, archetype, rows)?;
-        Ok(Reservation {
-            store,
-            archetype,
-            rows,
-            segments,
-        })
+        Ok(Reservation::new(store, registry, archetype, rows, segments))
     }
 
     /// Add `rows` uncommitted rows to `archetype` and return their
@@ -637,12 +642,7 @@ impl<'w> WorldView<'w> {
     pub fn reserve(&mut self, archetype: ArchetypeId, rows: usize) -> Reservation<'_> {
         let (store, registry) = self.parts();
         let segments = store.reserve_segments(registry, archetype, rows);
-        Reservation {
-            store,
-            archetype,
-            rows,
-            segments,
-        }
+        Reservation::new(store, registry, archetype, rows, segments)
     }
 
     // ------------------------------------------------------------------
@@ -740,6 +740,11 @@ impl<'w> ReadView<'w> {
         self.store.child_count(entity)
     }
 
+    /// See [`Store::parents_of_rows`].
+    pub fn parents_of_rows(&self, archetype: ArchetypeId, first_row: usize, out: &mut [Entity]) {
+        self.store.parents_of_rows(archetype, first_row, out);
+    }
+
     pub fn has<T: Component>(&self, entity: Entity) -> bool {
         self.store.has::<T>(entity)
     }
@@ -800,9 +805,14 @@ impl<'w> ReadView<'w> {
     /// column and for `ids`. A segment ends at the nearest page boundary
     /// among those columns.
     ///
+    /// A tag in `ids` gives each segment a [`TagSpan`](crate::TagSpan) of
+    /// its rows' bits instead of a column span; any tag may be asked for,
+    /// whether or not a row of the archetype has it.
+    ///
     /// # Panics
     ///
-    /// Panics if the archetype lacks a component or one has a destructor.
+    /// Panics if the archetype lacks a component (not a tag) or one has a
+    /// destructor.
     pub fn segments(&self, archetype: ArchetypeId, ids: &[ComponentId]) -> Vec<Segment> {
         self.store.segments(self.world.components(), archetype, ids)
     }

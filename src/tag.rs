@@ -21,7 +21,9 @@
 //! every bit, and visits subtrees where every row passes without testing
 //! bits (see `RowFilter::walk` in the query module).
 //!
-//! Invariant: no bit is set at or past the archetype's length.
+//! Invariant: no bit is set at or past the archetype's length, except in
+//! rows reserved for streaming while their `Reservation` lives: it clears
+//! them unless they are committed.
 
 use std::alloc::Layout;
 use std::ptr::NonNull;
@@ -41,6 +43,25 @@ pub(crate) fn block_rows(page_rows: usize) -> usize {
 #[inline(always)]
 pub(crate) fn low_bits(n: usize) -> u64 {
     if n >= 64 { !0 } else { (1 << n) - 1 }
+}
+
+/// Bits `at..at + n` of `src` (bit `i` of word `w` is bit `64 * w + i`) in
+/// the low bits of a word, `n <= 64`.
+///
+/// # Panics
+///
+/// Panics if `src` is too short.
+#[inline]
+pub(crate) fn extract_bits(src: &[u64], at: usize, n: usize) -> u64 {
+    if n == 0 {
+        return 0;
+    }
+    let (w, b) = (at >> 6, at & 63);
+    let mut bits = src[w] >> b;
+    if b + n > 64 {
+        bits |= src[w + 1] << (64 - b);
+    }
+    bits & low_bits(n)
 }
 
 /// One summary level: bit `i` of word `w` describes entry `64 * w + i` of
@@ -264,13 +285,77 @@ impl TagColumn {
         // page.
         let mut row = start;
         while row < end {
-            let (page, word, bit) = self.locate(row);
-            let n = (64 - bit as usize)
-                .min(self.page_mask + 1 - (row & self.page_mask))
-                .min(end - row);
+            let (page, word, bit, n) = self.run(row, end);
             self.or_word(page, word, low_bits(n) << bit);
             row += n;
         }
+    }
+
+    /// Replace the bits `mask` of word `word` of page `page`, which is
+    /// allocated, with those of `bits`.
+    #[inline]
+    fn assign_word(&mut self, page: usize, word: usize, mask: u64, bits: u64) {
+        // SAFETY: the page exists (indexing checks) and holds the word.
+        let ptr = unsafe { self.pages[page].as_ptr().add(word) };
+        let old = unsafe { *ptr };
+        let new = (old & !mask) | (bits & mask);
+        if new != old {
+            unsafe { *ptr = new };
+            self.update(page * self.words_per_page + word, old, new);
+        }
+    }
+
+    /// The run of rows from `row` (below `end`) that stays inside one word:
+    /// its page, word and first bit, and its length.
+    #[inline]
+    fn run(&self, row: usize, end: usize) -> (usize, usize, u32, usize) {
+        let (page, word, bit) = self.locate(row);
+        let n = (64 - bit as usize)
+            .min(self.page_mask + 1 - (row & self.page_mask))
+            .min(end - row);
+        (page, word, bit, n)
+    }
+
+    /// Give rows `row..row + n` the bits `src_bit..src_bit + n` of `src`
+    /// (bit `i` of word `w` is bit `64 * w + i`), setting and clearing. Pages
+    /// not allocated must receive no set bit.
+    pub(crate) fn assign_bits(&mut self, row: usize, src: &[u64], src_bit: usize, n: usize) {
+        let end = row + n;
+        let mut at = row;
+        while at < end {
+            let (page, word, bit, len) = self.run(at, end);
+            let bits = extract_bits(src, src_bit + (at - row), len);
+            if page < self.pages.len() {
+                self.assign_word(page, word, low_bits(len) << bit, bits << bit);
+            } else {
+                debug_assert_eq!(bits, 0, "bits set in a page that is not allocated");
+            }
+            at += len;
+        }
+    }
+
+    /// Clear the bits of rows `start..end`.
+    pub(crate) fn clear_range(&mut self, start: usize, end: usize) {
+        let mut row = start;
+        while row < end {
+            let (page, word, bit, len) = self.run(row, end);
+            if page < self.pages.len() {
+                self.assign_word(page, word, low_bits(len) << bit, 0);
+            }
+            row += len;
+        }
+    }
+
+    /// The words holding rows `row..row + rows`, which lie in one page, and
+    /// the bit of `row` in the first of them; `None` if the page is not
+    /// allocated (no row of it has the tag).
+    pub(crate) fn span(&self, row: usize, rows: usize) -> Option<(NonNull<u64>, u32, usize)> {
+        let (page, word, bit) = self.locate(row);
+        debug_assert!(rows == 0 || (row + rows - 1) >> self.page_shift == page);
+        let page = *self.pages.get(page)?;
+        // SAFETY: a page holds `words_per_page` words.
+        let ptr = unsafe { NonNull::new_unchecked(page.as_ptr().add(word)) };
+        Some((ptr, bit, (bit as usize + rows).div_ceil(64)))
     }
 
     /// Move the bit of `from` into `to` and clear `from`: the bit half of a

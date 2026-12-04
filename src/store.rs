@@ -2,7 +2,7 @@
 
 use std::any::TypeId;
 use std::collections::HashMap;
-use std::ptr;
+use std::ptr::{self, NonNull};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -240,6 +240,56 @@ impl Archetype {
             self.try_reserve_tag(id, rows)?;
         }
         Ok(())
+    }
+
+    /// Give tag `id` on rows `row..row + n` the bits `src_bit..src_bit + n`
+    /// of `src`. Pages are allocated only up to the last row whose bit is
+    /// set; when one cannot be, no bit changes.
+    pub(crate) fn try_write_tag_bits(
+        &mut self,
+        id: ComponentId,
+        row: usize,
+        src: &[u64],
+        src_bit: usize,
+        n: usize,
+    ) -> Result<(), OutOfMemory> {
+        assert!(
+            src.len() * 64 >= src_bit + n,
+            "{n} bits from bit {src_bit} of {} words",
+            src.len()
+        );
+        let mut last = None;
+        let mut done = 0;
+        while done < n {
+            let len = (n - done).min(64);
+            let bits = crate::tag::extract_bits(src, src_bit + done, len);
+            if bits != 0 {
+                last = Some(done + 63 - bits.leading_zeros() as usize);
+            }
+            done += len;
+        }
+        let position = match last {
+            Some(last) => self.try_reserve_tag(id, row + last + 1)?,
+            None => match self.tag_position(id) {
+                Ok(position) => position,
+                Err(_) => return Ok(()),
+            },
+        };
+        self.tags[position].assign_bits(row, src, src_bit, n);
+        Ok(())
+    }
+
+    /// Clear tag `id` on rows `start..end`.
+    pub(crate) fn clear_tag_range(&mut self, id: ComponentId, start: usize, end: usize) {
+        if let Ok(position) = self.tag_position(id) {
+            self.tags[position].clear_range(start, end);
+        }
+    }
+
+    /// Tag `id`'s words for rows `row..row + rows`, which lie in one page:
+    /// see [`TagColumn::span`].
+    pub(crate) fn tag_span(&self, id: ComponentId, row: usize, rows: usize) -> Option<(NonNull<u64>, u32, usize)> {
+        self.tag(id)?.span(row, rows)
     }
 
     /// Set `tags` on rows `start..end`, reserved with

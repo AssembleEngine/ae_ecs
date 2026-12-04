@@ -392,3 +392,196 @@ fn entities_outside_the_hierarchy_are_roots() {
     view.propagate::<Local, Global, _>(sum);
     assert_eq!(view.get::<Global>(leaf).unwrap().0, view.get::<Local>(leaf).unwrap().0);
 }
+
+mod streaming {
+    use super::*;
+    use ae_ecs::{ArchetypeId, Component, Segment};
+
+    /// Stream source rows `0..rows` of `archetype` (Local and Global) into
+    /// the destination's matching archetype, ids included.
+    fn copy_rows(src: &[Segment], dst: &mut World, rows: usize) {
+        let mut writer = dst.view(0);
+        let target = writer.find_or_create_archetype(&[Local::ID, Global::ID]);
+        let reservation = writer.reserve(target, rows);
+        let target_segments = reservation.segments().to_vec();
+        let mut row = 0;
+        for segment in &target_segments {
+            for k in 0..segment.rows {
+                let source = src
+                    .iter()
+                    .find(|s| s.first_row <= row && row < s.first_row + s.rows)
+                    .unwrap();
+                let at = row - source.first_row;
+                let mut spans = vec![(source.entities, segment.entities, 8)];
+                for id in [Local::ID, Global::ID] {
+                    spans.push((source.column(id).unwrap(), segment.column(id).unwrap(), 4));
+                }
+                for (from, to, size) in spans {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(from.as_ptr().add(at * size), to.as_ptr().add(k * size), size)
+                    };
+                }
+                row += 1;
+            }
+        }
+        unsafe { reservation.commit() };
+    }
+
+    /// Every row's entity and parent, read a segment at a time.
+    fn parent_column(view: &ae_ecs::ReadView<'_>, archetype: ArchetypeId) -> (Vec<Entity>, Vec<Entity>) {
+        let (mut children, mut parents) = (Vec::new(), Vec::new());
+        for segment in view.segments(archetype, &[]) {
+            let entities =
+                unsafe { std::slice::from_raw_parts(segment.entities.as_ptr() as *const Entity, segment.rows) };
+            children.extend_from_slice(entities);
+            let start = parents.len();
+            parents.resize(start + segment.rows, Entity::NULL);
+            view.parents_of_rows(archetype, segment.first_row, &mut parents[start..]);
+        }
+        (children, parents)
+    }
+
+    /// A forest in 4-row pages, with moves so that some parents sit in
+    /// later rows than their children.
+    fn source() -> (World, Vec<Entity>) {
+        let mut world = world();
+        let mut view = world.view(0);
+        let all = forest(&mut view, 4, 3, 2);
+        let last = *all.last().unwrap();
+        view.set_parent(all[2], last);
+        view.set_parent(all[5], all[1]);
+        view.remove_parent(all[8]);
+        (world, all)
+    }
+
+    fn propagated(world: &mut World, all: &[Entity]) -> Vec<f32> {
+        let mut view = world.view(0);
+        view.propagate::<Local, Global, _>(sum);
+        all.iter().map(|&e| view.get::<Global>(e).unwrap().0).collect()
+    }
+
+    #[test]
+    fn a_hierarchy_streams_as_a_parent_column() {
+        let (mut src, all) = source();
+        let mut dst = World::new_custom::<1, 16>();
+        dst.register::<Local>();
+        dst.register::<Global>();
+        dst.register::<Tag>();
+        let (children, parents) = {
+            let reader = src.read(0);
+            let archetype = reader.find_archetype(&[Local::ID, Global::ID]).unwrap();
+            let segments = reader.segments(archetype, &[Local::ID, Global::ID]);
+            copy_rows(&segments, &mut dst, reader.archetype(archetype).len());
+            parent_column(&reader, archetype)
+        };
+        let members = parents.iter().filter(|p| !p.is_null()).count();
+        assert_eq!(dst.view(0).set_parents(&children, &parents), members);
+
+        let (s, d) = (src.read(0), dst.read(0));
+        for &e in &all {
+            assert_eq!(d.parent(e), s.parent(e), "{e:?}");
+            let mut a: Vec<Entity> = d.children(e).collect();
+            let mut b: Vec<Entity> = s.children(e).collect();
+            a.sort();
+            b.sort();
+            assert_eq!(a, b, "{e:?}");
+        }
+        assert_eq!(d.store().hierarchy_len(), s.store().hierarchy_len());
+        drop((s, d));
+        assert_eq!(propagated(&mut dst, &all), propagated(&mut src, &all));
+    }
+
+    /// Pairs in the source's depth-first order give every parent its
+    /// children in the source's order.
+    #[test]
+    fn pairs_in_source_order_keep_child_order() {
+        let (src, all) = source();
+        let mut dst = World::new_custom::<1, 16>();
+        dst.register::<Local>();
+        dst.register::<Global>();
+        dst.register::<Tag>();
+        let reader = src.read(0);
+        let archetype = reader.find_archetype(&[Local::ID, Global::ID]).unwrap();
+        let segments = reader.segments(archetype, &[Local::ID, Global::ID]);
+        copy_rows(&segments, &mut dst, reader.archetype(archetype).len());
+        let (mut children, mut parents) = (Vec::new(), Vec::new());
+        let mut stack: Vec<Entity> = all
+            .iter()
+            .rev()
+            .copied()
+            .filter(|&e| reader.parent(e).is_none())
+            .collect();
+        while let Some(e) = stack.pop() {
+            let kids: Vec<Entity> = reader.children(e).collect();
+            for &kid in &kids {
+                children.push(kid);
+                parents.push(e);
+            }
+            stack.extend(kids.iter().rev());
+        }
+        dst.view(0).set_parents(&children, &parents);
+        let view = dst.read(0);
+        for &e in &all {
+            assert_eq!(
+                view.children(e).collect::<Vec<_>>(),
+                reader.children(e).collect::<Vec<_>>(),
+                "{e:?}"
+            );
+        }
+    }
+
+    /// Streaming only some rows: pairs whose child or parent was not
+    /// streamed are skipped.
+    #[test]
+    fn pairs_with_an_entity_not_streamed_are_skipped() {
+        let (src, all) = source();
+        let mut dst = World::new_custom::<1, 16>();
+        dst.register::<Local>();
+        dst.register::<Global>();
+        dst.register::<Tag>();
+        let reader = src.read(0);
+        let archetype = reader.find_archetype(&[Local::ID, Global::ID]).unwrap();
+        let segments = reader.segments(archetype, &[Local::ID, Global::ID]);
+        let streamed = reader.archetype(archetype).len() / 2;
+        copy_rows(&segments, &mut dst, streamed);
+        let (children, parents) = parent_column(&reader, archetype);
+        let alive = |e: Entity| (0..streamed).any(|row| reader.archetype(archetype).entity(row) == e);
+        let expected = children
+            .iter()
+            .zip(&parents)
+            .filter(|(c, p)| !p.is_null() && alive(**c) && alive(**p))
+            .count();
+        assert!(expected > 0 && expected < parents.iter().filter(|p| !p.is_null()).count());
+        assert_eq!(dst.view(0).set_parents(&children, &parents), expected);
+        let view = dst.read(0);
+        for &e in all.iter().filter(|&&e| alive(e)) {
+            let parent = reader.parent(e).filter(|&p| alive(p));
+            assert_eq!(view.parent(e), parent, "{e:?}");
+        }
+    }
+
+    #[test]
+    fn rows_outside_the_hierarchy_have_no_parent() {
+        let mut world = world();
+        let mut view = world.view(0);
+        let a = view.spawn((Local(1.0), Global::default()));
+        let b = view.spawn((Local(2.0), Global::default()));
+        let archetype = view.find_archetype(&[Local::ID, Global::ID]).unwrap();
+        let mut out = [a; 2];
+        view.parents_of_rows(archetype, 0, &mut out);
+        assert_eq!(out, [Entity::NULL; 2]);
+        view.set_parent(b, a);
+        view.parents_of_rows(archetype, 0, &mut out);
+        assert_eq!(out, [Entity::NULL, a]);
+    }
+
+    #[test]
+    #[should_panic(expected = "cycle")]
+    fn a_cycle_in_the_pairs_panics() {
+        let mut world = world();
+        let mut view = world.view(0);
+        let a = view.spawn((Tag,));
+        let b = view.spawn((Tag,));
+        view.set_parents(&[a, b], &[b, a]);
+    }
+}

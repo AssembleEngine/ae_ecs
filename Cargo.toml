@@ -23,6 +23,10 @@ harness = false
 name = "par"
 harness = false
 
+[[bench]]
+name = "stream"
+harness = false
+
 [profile.bench]
 codegen-units = 1
 

@@ -5,6 +5,11 @@
 //! spans for the entity column and each component column, split at page
 //! boundaries, and the caller copies between them. Only plain-data components
 //! (no `Drop`) may be accessed this way.
+//!
+//! Tags stream as bits. A read segment carries a [`TagSpan`] per requested
+//! tag: the words holding its rows' bits and the bit of its first row. The
+//! write side takes bit runs through [`Reservation::write_tag`], because the
+//! first reserved row usually shares a word with live rows.
 
 use std::ptr::NonNull;
 
@@ -51,6 +56,37 @@ pub struct ColumnSpan {
     pub span: RawSpan,
 }
 
+/// One tag's part of a [`Segment`]: the bits of the segment's rows.
+///
+/// Row `first_row + i` of the segment is bit `bit + i` of `words`, counting
+/// bit `j` of word `w` as bit `64 * w + j`. The words may hold bits of rows
+/// outside the segment: read only bits `bit..bit + rows`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TagSpan {
+    pub id: ComponentId,
+    /// The words, or `None` when no row of the segment has the tag (its bit
+    /// page was never allocated).
+    pub words: Option<RawSpan>,
+    /// The bit of the segment's first row in the first word. Segments start
+    /// at page boundaries, where this is 0 today; callers should still add
+    /// it rather than assume it.
+    pub bit: u32,
+}
+
+impl TagSpan {
+    /// The words as a slice, or `None` when no row has the tag.
+    ///
+    /// # Safety
+    ///
+    /// The store the segment came from must be alive and unchanged for `'a`.
+    #[inline]
+    pub unsafe fn words<'a>(&self) -> Option<&'a [u64]> {
+        // SAFETY: the span is `len / 8` aligned words of a live bit page.
+        self.words
+            .map(|span| unsafe { std::slice::from_raw_parts(span.as_ptr() as *const u64, span.len() / 8) })
+    }
+}
+
 /// Contiguous rows of one archetype: the entity column and each requested
 /// component column as raw spans. A segment ends at the nearest page boundary
 /// among its columns, so a vector-only archetype is one segment.
@@ -63,6 +99,9 @@ pub struct Segment {
     pub entities: RawSpan,
     /// Requested columns, sorted by component id.
     pub columns: Vec<ColumnSpan>,
+    /// Requested tags, sorted by component id. Always empty in a
+    /// [`Reservation`]'s segments: write tags with [`Reservation::write_tag`].
+    pub tags: Vec<TagSpan>,
 }
 
 impl Segment {
@@ -71,6 +110,10 @@ impl Segment {
             .iter()
             .find(|column| column.id == id)
             .map(|column| column.span)
+    }
+
+    pub fn tag(&self, id: ComponentId) -> Option<&TagSpan> {
+        self.tags.iter().find(|tag| tag.id == id)
     }
 }
 
@@ -100,7 +143,8 @@ fn plain_columns(
     positions
 }
 
-/// Split rows `start..end` into segments.
+/// Split rows `start..end` into segments, with spans for the columns at
+/// `positions` and the bits of `tags`.
 ///
 /// # Safety
 ///
@@ -108,6 +152,7 @@ fn plain_columns(
 unsafe fn build_segments(
     archetype: &Archetype,
     positions: &[(ComponentId, usize)],
+    tags: &[ComponentId],
     start: usize,
     end: usize,
 ) -> Vec<Segment> {
@@ -119,7 +164,7 @@ unsafe fn build_segments(
         ptr: NonNull::new(unsafe { column.ptr_unchecked(row) }).expect("column pointer"),
         bytes: rows * column.element_size(),
     };
-    let mut segments = Vec::new();
+    let mut segments = Vec::with_capacity((end - start).div_ceil(page) + 1);
     let mut row = start;
     while row < end {
         let stop = end.min((row / page + 1) * page);
@@ -135,6 +180,20 @@ unsafe fn build_segments(
                     span: span(&columns[*position], row, rows),
                 })
                 .collect(),
+            tags: tags
+                .iter()
+                .map(|&id| {
+                    let span = archetype.tag_span(id, row, rows);
+                    TagSpan {
+                        id,
+                        words: span.map(|(ptr, _, words)| RawSpan {
+                            ptr: ptr.cast(),
+                            bytes: words * 8,
+                        }),
+                        bit: span.map_or(((row & (page - 1)) & 63) as u32, |(_, bit, _)| bit),
+                    }
+                })
+                .collect(),
         });
         row = stop;
     }
@@ -142,7 +201,8 @@ unsafe fn build_segments(
 }
 
 impl Store {
-    /// Segments covering every row of `archetype`, with spans for `ids`.
+    /// Segments covering every row of `archetype`, with spans for `ids`:
+    /// column spans for components, [`TagSpan`]s for tags.
     pub(crate) fn segments(
         &self,
         registry: &ComponentRegistry,
@@ -150,9 +210,18 @@ impl Store {
         ids: &[ComponentId],
     ) -> Vec<Segment> {
         let archetype = self.archetype(archetype);
-        let positions = plain_columns(archetype, registry, ids);
+        if !ids.iter().any(|id| registry.is_tag(*id)) {
+            let positions = plain_columns(archetype, registry, ids);
+            // SAFETY: live rows are within capacity.
+            return unsafe { build_segments(archetype, &positions, &[], 0, archetype.len()) };
+        }
+        let (mut tags, columns): (Vec<ComponentId>, Vec<ComponentId>) =
+            ids.iter().partition(|id| registry.is_tag(**id));
+        tags.sort_unstable();
+        tags.dedup();
+        let positions = plain_columns(archetype, registry, &columns);
         // SAFETY: live rows are within capacity.
-        unsafe { build_segments(archetype, &positions, 0, archetype.len()) }
+        unsafe { build_segments(archetype, &positions, &tags, 0, archetype.len()) }
     }
 
     /// Make room for `rows` uncommitted rows past the end of `archetype` and
@@ -180,7 +249,7 @@ impl Store {
         archetype.try_reserve_rows(rows)?;
         let start = archetype.len();
         // SAFETY: capacity was just reserved for the rows.
-        Ok(unsafe { build_segments(archetype, &positions, start, start + rows) })
+        Ok(unsafe { build_segments(archetype, &positions, &[], start, start + rows) })
     }
 
     /// Publish `rows` rows past the end of `archetype` whose bytes were
@@ -280,12 +349,49 @@ impl std::error::Error for CommitError {}
 ///
 /// The reservation borrows the store, so nothing else can move its columns in
 /// the meantime. Dropping it without [`commit`](Self::commit) discards the
-/// rows.
+/// rows, tag bits included.
 pub struct Reservation<'a> {
     pub(crate) store: &'a mut Store,
+    pub(crate) registry: &'a ComponentRegistry,
     pub(crate) archetype: ArchetypeId,
+    /// Archetype row of the first reserved row.
+    pub(crate) start: usize,
     pub(crate) rows: usize,
     pub(crate) segments: Vec<Segment>,
+    /// Tags written into the rows, to clear if they are not committed.
+    pub(crate) tags: Vec<ComponentId>,
+}
+
+impl<'a> Reservation<'a> {
+    pub(crate) fn new(
+        store: &'a mut Store,
+        registry: &'a ComponentRegistry,
+        archetype: ArchetypeId,
+        rows: usize,
+        segments: Vec<Segment>,
+    ) -> Self {
+        let start = store.archetype(archetype).len();
+        Self {
+            store,
+            registry,
+            archetype,
+            start,
+            rows,
+            segments,
+            tags: Vec::new(),
+        }
+    }
+}
+
+impl Drop for Reservation<'_> {
+    /// Clear the tag bits written into rows that were not committed: no bit
+    /// may be set past an archetype's length.
+    fn drop(&mut self) {
+        let archetype = &mut self.store.archetypes[self.archetype.0 as usize];
+        for &id in &self.tags {
+            archetype.clear_tag_range(id, self.start, self.start + self.rows);
+        }
+    }
 }
 
 impl Reservation<'_> {
@@ -316,8 +422,9 @@ impl Reservation<'_> {
     /// Panics if an entity id is null or already alive in this store,
     /// including twice in this reservation, or if the store allocates its own
     /// ids. Nothing becomes visible then.
-    pub unsafe fn commit(self) {
+    pub unsafe fn commit(mut self) {
         self.store.commit_reserved(self.archetype, self.rows);
+        self.tags.clear();
     }
 
     /// [`commit`](Self::commit), with a bad entity id or a store that
@@ -327,7 +434,51 @@ impl Reservation<'_> {
     /// # Safety
     ///
     /// As [`commit`](Self::commit).
-    pub unsafe fn try_commit(self) -> Result<(), CommitError> {
-        self.store.try_commit_reserved(self.archetype, self.rows)
+    pub unsafe fn try_commit(mut self) -> Result<(), CommitError> {
+        self.store.try_commit_reserved(self.archetype, self.rows)?;
+        self.tags.clear();
+        Ok(())
+    }
+
+    /// Give tag `id` to reserved rows `at..at + rows` (counted from the
+    /// reservation's first row) as bits `bit..bit + rows` of `bits`, counting
+    /// bit `j` of word `w` as bit `64 * w + j`. A set bit gives the row the
+    /// tag, a clear one takes it away; the other rows keep theirs. Reserved
+    /// rows start with no tag.
+    ///
+    /// To copy a source segment's rows `first..first + rows` (counted from
+    /// its first row), pass its [`TagSpan::words`] and `span.bit + first`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `id` is not a tag, if the rows are past the reservation, if
+    /// `bits` is too short, or if a bit page cannot be allocated.
+    pub fn write_tag(&mut self, id: ComponentId, at: usize, bits: &[u64], bit: usize, rows: usize) {
+        self.try_write_tag(id, at, bits, bit, rows)
+            .unwrap_or_else(|error| panic!("{error}"));
+    }
+
+    /// [`write_tag`](Self::write_tag), or [`OutOfMemory`] when a bit page
+    /// cannot be allocated; no bit changes then.
+    pub fn try_write_tag(
+        &mut self,
+        id: ComponentId,
+        at: usize,
+        bits: &[u64],
+        bit: usize,
+        rows: usize,
+    ) -> Result<(), OutOfMemory> {
+        let info = self.registry.info(id);
+        assert!(info.is_tag(), "component `{}` is not a tag", info.name);
+        assert!(
+            at + rows <= self.rows,
+            "rows {at}..{} are past the reservation's {}",
+            at + rows,
+            self.rows
+        );
+        if let Err(position) = self.tags.binary_search(&id) {
+            self.tags.insert(position, id);
+        }
+        self.store.archetypes[self.archetype.0 as usize].try_write_tag_bits(id, self.start + at, bits, bit, rows)
     }
 }

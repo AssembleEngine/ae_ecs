@@ -555,3 +555,216 @@ fn exhausted_memory_leaves_tags_unchanged() {
     view.query::<&Selected>().for_each(|_, _| tagged_rows += 1);
     assert!(tagged_rows >= 1);
 }
+
+mod streaming {
+    use super::*;
+    use ae_ecs::{Component, ComponentId, Reservation, Segment};
+
+    /// Copy source rows `from..from + rows` of `source` (segments of one
+    /// archetype) into reserved rows `0..rows`: the entity ids, every column
+    /// of the reservation, and the bits of `tags`.
+    fn copy_rows(
+        source: &[Segment],
+        from: usize,
+        reservation: &mut Reservation<'_>,
+        rows: usize,
+        tags: &[ComponentId],
+    ) {
+        let target = reservation.segments().to_vec();
+        let find = |segments: &[Segment], row: usize| {
+            segments
+                .iter()
+                .find(|s| s.first_row <= row && row < s.first_row + s.rows)
+                .cloned()
+                .expect("row in a segment")
+        };
+        let base = target[0].first_row;
+        let mut done = 0;
+        while done < rows {
+            let src = find(source, from + done);
+            let dst = find(&target, base + done);
+            let (at_src, at_dst) = (from + done - src.first_row, base + done - dst.first_row);
+            let n = (src.rows - at_src).min(dst.rows - at_dst).min(rows - done);
+            let mut spans = vec![(src.entities, dst.entities, 8)];
+            for column in &dst.columns {
+                let size = column.span.len() / dst.rows;
+                spans.push((src.column(column.id).unwrap(), column.span, size));
+            }
+            for (from_span, to_span, size) in spans {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        from_span.as_ptr().add(at_src * size),
+                        to_span.as_ptr().add(at_dst * size),
+                        n * size,
+                    );
+                }
+            }
+            for &id in tags {
+                let span = src.tag(id).expect("tag requested");
+                if let Some(words) = unsafe { span.words() } {
+                    reservation.write_tag(id, done, words, span.bit as usize + at_src, n);
+                }
+            }
+            done += n;
+        }
+    }
+
+    /// A source of `Value` rows with random `Selected` and `Dead` bits and
+    /// holes, and its model.
+    fn source(page_rows: usize, count: usize) -> (World, BTreeMap<Entity, Expect>) {
+        let mut world = world(page_rows);
+        let mut model = BTreeMap::new();
+        let mut rng = Lcg(count as u64 + page_rows as u64);
+        let mut view = world.view(0);
+        let entities = view.spawn_many(count, |i| (Value(i as u32),));
+        for (i, &entity) in entities.iter().enumerate() {
+            let mut expect = Expect {
+                value: i as u32,
+                ..Expect::default()
+            };
+            // Runs of set bits as well as scattered ones.
+            if (i / 50) % 3 == 1 || rng.next(4) == 0 {
+                view.insert(entity, Selected);
+                expect.selected = true;
+            }
+            if rng.next(5) == 0 {
+                view.add::<Dead>(entity);
+                expect.dead = true;
+            }
+            model.insert(entity, expect);
+        }
+        for &entity in entities.iter().step_by(9) {
+            view.despawn(entity);
+            model.remove(&entity);
+        }
+        (world, model)
+    }
+
+    /// Stream every row in two reservations, so the second starts in the
+    /// middle of a word (and of a page), between worlds whose pages differ.
+    #[test]
+    fn tags_stream_through_segments_and_reservations() {
+        for (src_pages, dst_pages) in [(8, 64), (64, 8), (16, 256), (256, 16), (64, 64)] {
+            let (src, model) = source(src_pages, 700);
+            let mut dst = world(dst_pages);
+            let reader = src.read(0);
+            let archetype = reader.find_archetype(&[Value::ID]).unwrap();
+            let rows = reader.archetype(archetype).len();
+            let tags = [Selected::ID, Dead::ID];
+            let segments = reader.segments(archetype, &[Value::ID, Selected::ID, Dead::ID]);
+            {
+                let mut writer = dst.view(0);
+                let target = writer.find_or_create_archetype(&[Value::ID]);
+                let split = 37;
+                for (from, count) in [(0, split), (split, rows - split)] {
+                    let mut reservation = writer.reserve(target, count);
+                    copy_rows(&segments, from, &mut reservation, count, &tags);
+                    unsafe { reservation.commit() };
+                }
+            }
+            drop(reader);
+            check(&mut dst, &model);
+        }
+    }
+
+    #[test]
+    fn a_tag_no_row_has_streams_as_no_words() {
+        let mut world = world(16);
+        let mut view = world.view(0);
+        let entities = view.spawn_many(40, |i| (Value(i as u32),));
+        // Only the first page gets a bit page.
+        view.insert(entities[3], Selected);
+        let archetype = view.find_archetype(&[Value::ID]).unwrap();
+        let segments = view.segments(archetype, &[Selected::ID, Dead::ID, Value::ID]);
+        assert_eq!(segments.len(), 3);
+        for segment in &segments {
+            assert!(segment.column(Value::ID).is_some());
+            assert!(segment.tag(Dead::ID).unwrap().words.is_none());
+            let selected = segment.tag(Selected::ID).unwrap();
+            assert_eq!(selected.bit, 0);
+            match unsafe { selected.words() } {
+                Some(words) => {
+                    assert_eq!(segment.first_row, 0);
+                    assert_eq!(words, &[1 << 3]);
+                }
+                None => assert_ne!(segment.first_row, 0),
+            }
+        }
+    }
+
+    /// Bits written into rows that are dropped or fail to commit are cleared,
+    /// so the next rows there start untagged, and live rows sharing their
+    /// words keep their bits.
+    #[test]
+    fn uncommitted_tag_bits_are_cleared() {
+        for page_rows in [8, 64] {
+            let (src, _) = source(page_rows, 200);
+            let mut dst = world(page_rows);
+            let reader = src.read(0);
+            let archetype = reader.find_archetype(&[Value::ID]).unwrap();
+            let segments = reader.segments(archetype, &[Value::ID, Selected::ID]);
+            let entity = |row: usize| reader.archetype(archetype).entity(row);
+            let mut writer = dst.view(0);
+            let target = writer.find_or_create_archetype(&[Value::ID]);
+            let ones = [!0u64; 4];
+
+            // Rows 0..5, with Selected on rows 1 and 3.
+            let mut reservation = writer.reserve(target, 5);
+            copy_rows(&segments, 0, &mut reservation, 5, &[]);
+            reservation.write_tag(Selected::ID, 0, &[0b01010], 0, 5);
+            unsafe { reservation.commit() };
+
+            // Dropped: every reserved row tagged, then not committed.
+            let mut reservation = writer.reserve(target, 100);
+            reservation.write_tag(Selected::ID, 0, &ones, 0, 100);
+            reservation.write_tag(Dead::ID, 0, &ones, 0, 100);
+            drop(reservation);
+
+            // Failed: an id already in the store.
+            let mut reservation = writer.reserve(target, 10);
+            copy_rows(&segments, 4, &mut reservation, 10, &[]);
+            reservation.write_tag(Selected::ID, 0, &ones, 0, 10);
+            assert!(unsafe { reservation.try_commit() }.is_err());
+
+            // A write then a clear of the same rows leaves no bits.
+            let mut reservation = writer.reserve(target, 20);
+            copy_rows(&segments, 5, &mut reservation, 20, &[]);
+            reservation.write_tag(Dead::ID, 0, &ones, 0, 20);
+            reservation.write_tag(Dead::ID, 2, &[0], 0, 18);
+            unsafe { reservation.commit() };
+
+            let mut selected = Vec::new();
+            writer
+                .query::<(Entity, With<Selected>)>()
+                .for_each(|e, _| selected.push(e));
+            selected.sort();
+            let mut want = vec![entity(1), entity(3)];
+            want.sort();
+            assert_eq!(selected, want, "page_rows {page_rows}");
+            let mut without = 0;
+            writer
+                .query::<(&Value, Without<Selected>)>()
+                .for_each(|_, _| without += 1);
+            assert_eq!(without, 23);
+            let mut dead = Vec::new();
+            writer.query::<(Entity, With<Dead>)>().for_each(|e, _| dead.push(e));
+            dead.sort();
+            let mut want = vec![entity(5), entity(6)];
+            want.sort();
+            assert_eq!(dead, want);
+            let mut without = 0;
+            writer.query::<(&Value, Without<Dead>)>().for_each(|_, _| without += 1);
+            assert_eq!(without, 23);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "is not a tag")]
+    fn writing_a_component_as_a_tag_panics() {
+        let mut world = world(16);
+        let mut view = world.view(0);
+        let archetype = view.find_or_create_archetype(&[Value::ID]);
+        let mut reservation = view.reserve(archetype, 4);
+        reservation.write_tag(Extra::ID, 0, &[1], 0, 4);
+    }
+}

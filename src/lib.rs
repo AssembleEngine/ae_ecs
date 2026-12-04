@@ -23,8 +23,9 @@
 //!   per-loop bandit that learns whether, how and how wide to split.
 //! * Per-store parent/child hierarchies that never move entities between
 //!   archetypes, with cascade despawn and parent-first propagation.
-//! * Raw segments of plain-data columns for streaming between worlds, and a
-//!   `reserve` / `commit` write path that takes them.
+//! * Raw segments of plain-data columns and tag bits for streaming between
+//!   worlds, a `reserve` / `write_tag` / `commit` write path that takes them,
+//!   and parents streamed as a column (`parents_of_rows` / `set_parents`).
 //!
 //! It intentionally omits the larger Flecs feature surface (relationships,
 //! observers, systems, reflection, prefabs, ...).
@@ -57,7 +58,7 @@ pub use query::{
     Without,
 };
 pub use store::{Archetype, ArchetypeId, Store, StoreId};
-pub use stream::{ColumnSpan, CommitError, RawSpan, Reservation, Segment};
+pub use stream::{ColumnSpan, CommitError, RawSpan, Reservation, Segment, TagSpan};
 pub use world::{EntityColumns, World};
 pub use world_view::{ReadGuard, ReadView, WorldView, WriteGuard};
 

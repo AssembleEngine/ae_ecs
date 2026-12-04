@@ -192,6 +192,18 @@ impl Hierarchy {
     pub(crate) fn set_parent(&mut self, child: Entity, parent: Entity) {
         assert_ne!(child, parent, "an entity cannot be its own parent");
         let (c, p) = (child.index(), parent.index());
+        if !self.contains(child) {
+            // A new member has no children, so it closes no cycle, and its
+            // tree grows: no walk to the parent's root is needed.
+            if !self.contains(parent) {
+                self.join(parent);
+                self.append(p, NONE);
+            }
+            self.join(child);
+            self.append(c, p);
+            self.dirty = true;
+            return;
+        }
         let parent_root = if self.contains(parent) {
             let mut root = p;
             loop {
@@ -416,7 +428,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::column::ColumnView;
 use crate::component::Component;
-use crate::store::Store;
+use crate::store::{ArchetypeId, Store};
 
 /// Per archetype, views of its `L` and `W` columns, if it has both.
 struct Views<'a>(Vec<Option<(ColumnView<'a>, ColumnView<'a>)>>);
@@ -700,6 +712,74 @@ impl Store {
             "cannot parent {child:?} to a dead entity {parent:?}"
         );
         self.hierarchy.set_parent(child, parent);
+    }
+
+    /// Parent `children[i]` to `parents[i]` for every `i`, in order, as
+    /// [`set_parent`](Self::set_parent) would; returns the number of links
+    /// made.
+    ///
+    /// This is the write half of streaming a hierarchy: with
+    /// [`parents_of_rows`](Self::parents_of_rows) on the source, the parents
+    /// travel as a column of entities. Pairs are skipped, not refused, where
+    /// the parent is [`Entity::NULL`] (a root, or no hierarchy) or where
+    /// either entity is not alive here (as when only some rows were
+    /// streamed). Siblings and new roots join in pair order, so the copy has
+    /// the source's child order when the pairs are in that order.
+    ///
+    /// A child that is not in the hierarchy yet is linked in constant time.
+    /// Only a child that already has a parent or children costs a walk to
+    /// its new parent's root, as in `set_parent`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the slices differ in length, or if a pair would make an
+    /// entity its own ancestor; the pairs before it stay linked then.
+    pub fn set_parents(&mut self, children: &[Entity], parents: &[Entity]) -> usize {
+        assert_eq!(
+            children.len(),
+            parents.len(),
+            "{} children for {} parents",
+            children.len(),
+            parents.len()
+        );
+        let mut linked = 0;
+        for (&child, &parent) in children.iter().zip(parents) {
+            if parent.is_null() || !self.is_alive(child) || !self.is_alive(parent) {
+                continue;
+            }
+            self.hierarchy.set_parent(child, parent);
+            linked += 1;
+        }
+        linked
+    }
+
+    /// Write the parent of each row `first_row..first_row + out.len()` of
+    /// `archetype` into `out`: [`Entity::NULL`] for a row without one. This
+    /// is the read half of streaming a hierarchy, row-aligned with
+    /// [`segments`](crate::ReadView::segments); see
+    /// [`set_parents`](Self::set_parents).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the rows are past the archetype's length.
+    pub fn parents_of_rows(&self, archetype: ArchetypeId, first_row: usize, out: &mut [Entity]) {
+        let archetype = self.archetype(archetype);
+        assert!(
+            first_row + out.len() <= archetype.len(),
+            "rows {first_row}..{} are past the archetype's {}",
+            first_row + out.len(),
+            archetype.len()
+        );
+        if self.hierarchy.len() == 0 {
+            out.fill(Entity::NULL);
+            return;
+        }
+        for (k, slot) in out.iter_mut().enumerate() {
+            *slot = self
+                .hierarchy
+                .parent(archetype.entity(first_row + k))
+                .unwrap_or(Entity::NULL);
+        }
     }
 
     /// Detach `child` from its parent, making it a root. Returns whether it
