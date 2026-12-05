@@ -23,6 +23,9 @@
 //!   per-loop bandit that learns whether, how and how wide to split.
 //! * Per-store parent/child hierarchies that never move entities between
 //!   archetypes, with cascade despawn and parent-first propagation.
+//! * Singletons: one value per component held by a store itself rather than
+//!   by an entity, in the world's column memory, dropped by `clear`, and
+//!   moved between stores and worlds as a detached [`Singletons`] set.
 //! * Raw segments of plain-data columns and tag bits for streaming between
 //!   worlds, a `reserve` / `write_tag` / `commit` write path that takes them,
 //!   and parents streamed as a column (`parents_of_rows` / `set_parents`).
@@ -38,6 +41,7 @@ mod hierarchy;
 mod memory;
 mod par;
 mod query;
+mod singleton;
 mod store;
 mod stream;
 mod tag;
@@ -57,6 +61,7 @@ pub use query::{
     ArchetypeMatch, Query, QueryData, QueryDesc, QueryHandle, QueryId, QueryRepository, ReadOnlyQueryData, With,
     Without,
 };
+pub use singleton::Singletons;
 pub use store::{Archetype, ArchetypeId, Store, StoreId};
 pub use stream::{ColumnSpan, CommitError, RawSpan, Reservation, Segment, TagSpan};
 pub use world::{EntityColumns, World};

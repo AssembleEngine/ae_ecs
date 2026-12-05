@@ -24,6 +24,7 @@ use crate::query::{
     ArchetypeMatch, Query, QueryData, QueryHandle, QueryId, QueryRepository, QueryTerms, ReadOnlyQueryData,
     describe_matches, matches_mut, matches_shared, repository_matches_mut, repository_matches_shared,
 };
+use crate::singleton::Singletons;
 use crate::store::{Archetype, ArchetypeId, Store, StoreId};
 use crate::stream::{Reservation, Segment};
 use crate::world::{StoreCell, World};
@@ -646,6 +647,157 @@ impl<'w> WorldView<'w> {
     }
 
     // ------------------------------------------------------------------
+    // Singletons
+    // ------------------------------------------------------------------
+
+    /// Set the singleton `T`, a value held by the store itself rather than by
+    /// an entity, and return the one it replaces. A value already there is
+    /// replaced in place, so [`singleton_ptr`](Self::singleton_ptr) stays
+    /// valid (a [`put_singletons`](Self::put_singletons) replaces the memory
+    /// as well). [`clear`](Self::clear) drops singletons with the entities.
+    ///
+    /// ```
+    /// # use ae_ecs::World;
+    /// #[ae_ecs::component]
+    /// struct Clock(u64);
+    ///
+    /// let mut world = World::new();
+    /// world.register::<Clock>();
+    /// let mut view = world.view(0);
+    /// assert!(view.set_singleton(Clock(1)).is_none());
+    /// view.singleton_mut::<Clock>().unwrap().0 += 1;
+    /// assert_eq!(view.singleton::<Clock>().unwrap().0, 2);
+    /// view.clear();
+    /// assert!(!view.has_singleton::<Clock>());
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// Panics if `T` is not registered, or the world's page source is out of
+    /// pages.
+    pub fn set_singleton<T: Component>(&mut self, value: T) -> Option<T> {
+        let (store, registry) = self.parts();
+        store.set_singleton(registry, value)
+    }
+
+    /// The singleton `T`, if the store holds one.
+    pub fn singleton<T: Component>(&self) -> Option<&T> {
+        self.store().singleton(self.world.components())
+    }
+
+    /// The singleton `T`, to modify in place.
+    pub fn singleton_mut<T: Component>(&mut self) -> Option<&mut T> {
+        let (store, registry) = self.parts();
+        store.singleton_mut(registry)
+    }
+
+    pub fn has_singleton<T: Component>(&self) -> bool {
+        self.singleton::<T>().is_some()
+    }
+
+    /// Remove the singleton `T` and return it.
+    pub fn take_singleton<T: Component>(&mut self) -> Option<T> {
+        let (store, registry) = self.parts();
+        store.take_singleton(registry)
+    }
+
+    pub fn has_singleton_id(&self, id: ComponentId) -> bool {
+        self.store().has_singleton_id(id)
+    }
+
+    /// See [`Store::singleton_ptr`].
+    pub fn singleton_ptr(&self, id: ComponentId) -> Option<*const u8> {
+        self.store().singleton_ptr(id)
+    }
+
+    /// See [`Store::singleton_ptr_mut`].
+    pub fn singleton_ptr_mut(&mut self, id: ComponentId) -> Option<*mut u8> {
+        self.store_mut().singleton_ptr_mut(id)
+    }
+
+    /// The components the store holds a singleton of, in ascending id order.
+    pub fn singleton_ids(&self) -> impl ExactSizeIterator<Item = ComponentId> + '_ {
+        self.store().singleton_ids()
+    }
+
+    pub fn singleton_count(&self) -> usize {
+        self.store().singleton_count()
+    }
+
+    /// Set the singleton of component `id` from raw bytes: overwritten in
+    /// place when present, otherwise added. With
+    /// [`singleton_ptr`](ReadView::singleton_ptr) on another store's view, of
+    /// this world or another, it copies plain-data singletons across.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the component is unknown or has a destructor, `bytes` is not
+    /// exactly its size, or the world's page source is out of pages.
+    pub fn set_singleton_bytes(&mut self, id: ComponentId, bytes: &[u8]) {
+        self.try_set_singleton_bytes(id, bytes)
+            .unwrap_or_else(|error| panic!("{error}"));
+    }
+
+    /// [`set_singleton_bytes`](Self::set_singleton_bytes), returning
+    /// [`OutOfMemory`] (and changing nothing) when the page source is out of
+    /// pages.
+    pub fn try_set_singleton_bytes(&mut self, id: ComponentId, bytes: &[u8]) -> Result<(), OutOfMemory> {
+        let (store, registry) = self.parts();
+        store.try_set_singleton_bytes(registry, id, bytes)
+    }
+
+    /// Drop the singleton of component `id`. Returns whether there was one.
+    pub fn remove_singleton_by_id(&mut self, id: ComponentId) -> bool {
+        self.store_mut().remove_singleton_by_id(id)
+    }
+
+    /// Detach every singleton of this store, to put into another store of
+    /// this world or of another with
+    /// [`put_singletons`](Self::put_singletons). The store is left with none.
+    pub fn take_singletons(&mut self) -> Singletons {
+        self.store_mut().take_singletons()
+    }
+
+    /// Move every value of `singletons` into this store, replacing (dropping)
+    /// the values it holds of the same components. From a store of the same
+    /// world the values move without a copy; from another world they are
+    /// moved into this world's column memory.
+    ///
+    /// ```
+    /// # use ae_ecs::World;
+    /// #[ae_ecs::component]
+    /// struct Seed(u64);
+    ///
+    /// let (mut a, mut b) = (World::new(), World::new());
+    /// a.register::<Seed>();
+    /// b.register::<Seed>();
+    /// a.view(0).set_singleton(Seed(7));
+    /// let taken = a.view(0).take_singletons();
+    /// b.view(0).put_singletons(taken);
+    /// assert!(!a.view(0).has_singleton::<Seed>());
+    /// assert_eq!(b.view(0).singleton::<Seed>().unwrap().0, 7);
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// Panics, before changing anything, if a component of `singletons` is
+    /// not registered in this world, is registered with another layout, or
+    /// has a destructor on either side and is not the same Rust type on
+    /// both; and if this world's page source is out of pages.
+    pub fn put_singletons(&mut self, mut singletons: Singletons) {
+        self.try_put_singletons(&mut singletons)
+            .unwrap_or_else(|error| panic!("{error}"));
+    }
+
+    /// [`put_singletons`](Self::put_singletons) that returns [`OutOfMemory`]
+    /// when this world's page source is out of pages, changing nothing and
+    /// leaving `singletons` as it was. On success `singletons` is empty.
+    pub fn try_put_singletons(&mut self, singletons: &mut Singletons) -> Result<(), OutOfMemory> {
+        let (store, registry) = self.parts();
+        store.try_put_singletons(registry, singletons)
+    }
+
+    // ------------------------------------------------------------------
     // Clear and compact
     // ------------------------------------------------------------------
 
@@ -683,7 +835,36 @@ impl<'w> WorldView<'w> {
 /// Get one with [`World::read`] through `&World`, or [`WorldView::as_read`].
 /// Any number of read views of a store may exist on any threads, alongside
 /// writers on *other* stores. Everything borrowed from a view lives no longer
-/// than the view.
+/// than the view, so nothing read through a guard outlives the guard:
+///
+/// ```compile_fail,E0597
+/// # use ae_ecs::World;
+/// let mut world = World::new();
+/// let parent = world.view(0).spawn(());
+/// world.view(0).spawn_child(parent, ());
+/// let children = {
+///     let read = world.read(0);
+///     read.children(parent)
+/// };
+/// world.write(0).clear();
+/// children.count();
+/// ```
+///
+/// ```compile_fail,E0597
+/// # use ae_ecs::World;
+/// #[ae_ecs::component]
+/// struct Seed(u32);
+///
+/// let mut world = World::new();
+/// world.register::<Seed>();
+/// world.view(0).set_singleton(Seed(1));
+/// let seed = {
+///     let read = world.read(0);
+///     read.singleton::<Seed>().unwrap()
+/// };
+/// world.write(0).clear();
+/// let _ = seed.0;
+/// ```
 pub struct ReadView<'w> {
     world: &'w World,
     store: &'w Store,
@@ -732,7 +913,7 @@ impl<'w> ReadView<'w> {
         self.store.parent(entity)
     }
 
-    pub fn children(&self, entity: Entity) -> Children<'w> {
+    pub fn children(&self, entity: Entity) -> Children<'_> {
         self.store.children(entity)
     }
 
@@ -761,6 +942,33 @@ impl<'w> ReadView<'w> {
 
     pub fn get<T: Component>(&self, entity: Entity) -> Option<&T> {
         self.store.get::<T>(entity)
+    }
+
+    /// The singleton `T`, if the store holds one.
+    pub fn singleton<T: Component>(&self) -> Option<&T> {
+        self.store.singleton(self.world.components())
+    }
+
+    pub fn has_singleton<T: Component>(&self) -> bool {
+        self.singleton::<T>().is_some()
+    }
+
+    pub fn has_singleton_id(&self, id: ComponentId) -> bool {
+        self.store.has_singleton_id(id)
+    }
+
+    /// See [`Store::singleton_ptr`].
+    pub fn singleton_ptr(&self, id: ComponentId) -> Option<*const u8> {
+        self.store.singleton_ptr(id)
+    }
+
+    /// The components the store holds a singleton of, in ascending id order.
+    pub fn singleton_ids(&self) -> impl ExactSizeIterator<Item = ComponentId> + '_ {
+        self.store.singleton_ids()
+    }
+
+    pub fn singleton_count(&self) -> usize {
+        self.store.singleton_count()
     }
 
     pub fn archetype(&self, archetype: ArchetypeId) -> &Archetype {

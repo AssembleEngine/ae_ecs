@@ -11,8 +11,9 @@
 //!   takes a block inside a page: blocks are powers of two from 16 bytes up,
 //!   split and merged buddy-style, and a page whose blocks are all free goes
 //!   back to the source. Free blocks are kept on the host heap.
-//! * Nothing is ever written into the pages except column data, because they
-//!   may be shared with a WASM guest.
+//! * Nothing is ever written into the pages except column data and
+//!   singleton values (one allocation each, through the same allocator),
+//!   because they may be shared with a WASM guest.
 //! * When the source has no pages left, the allocation fails with
 //!   [`OutOfMemory`] and changes nothing. The `try_` calls of
 //!   [`WorldView`](crate::WorldView) return it; every other call panics with

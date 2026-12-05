@@ -31,7 +31,8 @@ The workspace contains the `ae_ecs` library and the `ae_ecs_macros` proc-macro c
 | Query caches | Per-store match lists for ad-hoc and world-level queries |
 | Bulk lifecycle | `spawn_many`, `despawn_archetype`, `add_archetype_default`, `remove_archetype_component` |
 | Streaming | Raw page-split `Segment`s of plain-data columns and tag bits; `ensure_capacity` / `reserve` / `write_tag` / `commit` writes rows with external entity ids; parents travel as a column (`parents_of_rows` / `set_parents`) |
-| Clear / compact | `clear` drops values and keeps archetypes and capacity; `compact` shrinks columns and returns memory to the shared allocator |
+| Singletons | One value per component held by a store itself, tied to no entity: set, read, modify, take and raw-byte access; dropped by `clear`; moved between stores and worlds as a detached `Singletons` set |
+| Clear / compact | `clear` drops values (singletons included) and keeps archetypes and capacity; `compact` shrinks columns and returns memory to the shared allocator |
 | Deferred mutation | Add/remove/despawn/spawn collected from queries and applied to the originating store after the query section |
 | Parallel queries | `Query::each_par` partitions rows into Rayon tasks on a caller-owned pool; `each_par_adaptive` learns per loop whether, how and how wide to split |
 | Deterministic spawns | Deferred commands use `(seed entity, row position, per-row sequence)` ordering |
@@ -307,7 +308,8 @@ let mut world = World::with_memory::<3, 1024>(PagePool::reserved(64 << 20));
   buffer for tests and tools.
 - A column page of half a source page or more takes whole pages; smaller ones
   share a page buddy-style, and a page goes back to the source once nothing
-  is in it. Bookkeeping stays on the host heap; only column bytes are written
+  is in it. Bookkeeping stays on the host heap; only column bytes and
+  singleton values are written
   into the pages.
 - Column addresses depend on what took pages before; no result may depend on
   an address.
@@ -378,6 +380,60 @@ view.query::<(&Position, Without<Selected>)>().for_each(|_, _| {});
   `segments` with one gives each segment a `TagSpan` of bits instead of a
   column span (see Streaming), and `components_with_views` leaves tags out.
 - A tag cannot have a destructor or a shadow.
+
+### Singletons
+
+A store can hold one value of any registered component as a singleton: state
+of the store itself, such as a clock or a seed, tied to no entity.
+
+```rust
+#[ae_ecs::component]
+struct Clock { tick: u64 }
+
+world.register::<Clock>();
+let mut view = world.view(0);
+view.set_singleton(Clock { tick: 0 });           // returns the replaced value, if any
+view.singleton_mut::<Clock>().unwrap().tick += 1;
+assert_eq!(view.singleton::<Clock>().unwrap().tick, 1);
+let clock: Option<Clock> = view.take_singleton::<Clock>();
+```
+
+- Each store has its own; they are in no archetype, so queries never see
+  them. The type must be registered; a zero-sized one is a presence flag
+  that takes no memory.
+- Values live in the world's column memory, one allocation each: in a page
+  source's pages, like column data. `singleton_ptr(id)` (on read and write
+  views) gives their address, which stays the same until the singleton is
+  removed, taken, cleared or replaced by a `put_singletons`: setting it
+  again overwrites it in place.
+- By id: `has_singleton_id`, `singleton_ids` (ascending), `singleton_ptr` /
+  `singleton_ptr_mut`, `set_singleton_bytes` / `try_set_singleton_bytes`
+  (plain data only, exact size; the `try_` form returns `OutOfMemory` and
+  changes nothing) and `remove_singleton_by_id`. `World` has `*_in` forms of
+  the typed calls.
+- `clear` (`WorldView::clear`, `World::clear_in`, `World::clear_all`) drops
+  every singleton of the store and frees its memory; so does dropping the
+  world. A destructor that panics does not stop the others from dropping or
+  the entities from clearing.
+
+To move them to another store, of this world or another:
+
+- `take_singletons()` detaches all of a store's singletons as an owned
+  `Singletons` set; dropping the set drops the values.
+- `put_singletons(set)` moves them into a store, replacing (dropping) the
+  values it holds of the same components (and their addresses). Into a store of the same world the
+  values move without a copy (`World::move_singletons(from, to)` does both
+  steps); into another world they are moved, byte for byte, into its memory.
+- `put` first checks every value against the target world's registry: the
+  component must be registered with the same layout, and, if it has a
+  destructor on either side, as the same Rust type. A failed check panics
+  before anything changes. `try_put_singletons(&mut set)` returns
+  `OutOfMemory`, changing nothing, when the target's page source is out of
+  pages; on success the set is empty.
+
+To copy plain-data singletons and keep the source's (as when streaming),
+read `singleton_ids()` and `singleton_ptr(id)` on the source's read view and
+`set_singleton_bytes(id, bytes)` on the target.
 
 ### Shadow pairs
 
@@ -559,7 +615,8 @@ World
     ├── EntityIndex            heap: generation + location per entity
     ├── Vec<Archetype>         heap metadata; columns point into column memory
     ├── QueryRepository        heap: ad-hoc query shape -> matching archetype ids
-    └── QueryMatchCache        heap: world-level query -> matching archetype ids
+    ├── QueryMatchCache        heap: world-level query -> matching archetype ids
+    └── SingletonMap           heap: component id -> one value in column memory
 ```
 
 * **Archetype** = one sorted `Signature` plus one `Column` per component, one
@@ -606,6 +663,8 @@ World
   parent.
 * Observers, systems, pipelines, scheduling, change detection.
 * Sparse storage, names/paths. Tags are the only non-fragmenting terms.
+* Singletons in queries or parallel loops (read one into a local first), and
+  singleton shadows: `snapshot_shadows` covers columns only.
 * Real copy-on-write store swapping. Switching stores means opening a view for
   another index; there is no cloning of one store into another. The intended
   read/write pattern is to build both stores explicitly and switch views when

@@ -98,8 +98,8 @@ impl World {
     /// The stores share the source with no fixed part each: one allocator
     /// serves all of them and gives back what any of them frees. When the
     /// source has no more pages, the allocation fails (see [`OutOfMemory`]).
-    /// Only column data lives in the pages; the entity index, archetype tables
-    /// and query caches stay on the host heap.
+    /// Only column data and singleton values live in the pages; the entity
+    /// index, archetype tables and query caches stay on the host heap.
     ///
     /// ```
     /// # use ae_ecs::{PagePool, World};
@@ -552,16 +552,53 @@ impl World {
     }
 
     // ------------------------------------------------------------------
+    // Singletons
+    // ------------------------------------------------------------------
+
+    /// Set the singleton `T` of `store`. See [`WorldView::set_singleton`].
+    pub fn set_singleton_in<T: Component>(&mut self, store: StoreId, value: T) -> Option<T> {
+        let (store, registry) = self.parts_mut(store);
+        store.set_singleton(registry, value)
+    }
+
+    pub fn singleton_in<T: Component>(&mut self, store: StoreId) -> Option<&T> {
+        let (store, registry) = self.parts_mut(store);
+        store.singleton(registry)
+    }
+
+    pub fn singleton_mut_in<T: Component>(&mut self, store: StoreId) -> Option<&mut T> {
+        let (store, registry) = self.parts_mut(store);
+        store.singleton_mut(registry)
+    }
+
+    pub fn take_singleton_in<T: Component>(&mut self, store: StoreId) -> Option<T> {
+        let (store, registry) = self.parts_mut(store);
+        store.take_singleton(registry)
+    }
+
+    /// Move every singleton of store `from` into store `to`, replacing the
+    /// values `to` holds of the same components. The values move without a
+    /// copy: both stores take memory from this world's allocator.
+    pub fn move_singletons(&mut self, from: StoreId, to: StoreId) {
+        let mut singletons = self.parts_mut(from).0.take_singletons();
+        let (store, registry) = self.parts_mut(to);
+        store
+            .try_put_singletons(registry, &mut singletons)
+            .expect("singletons move within one allocator without allocating");
+    }
+
+    // ------------------------------------------------------------------
     // Clear
     // ------------------------------------------------------------------
 
-    /// Drop every entity in `store`, keeping its capacity. See
-    /// [`Store::clear`].
+    /// Drop every entity and singleton in `store`, keeping its column
+    /// capacity. See [`Store::clear`].
     pub fn clear_in(&mut self, store: StoreId) {
         self.parts_mut(store).0.clear();
     }
 
-    /// Clear every store. The component and query registries are kept.
+    /// Clear every store, singletons included. The component and query
+    /// registries are kept.
     pub fn clear_all(&mut self) {
         for cell in &mut self.stores {
             cell.store.get_mut().clear();

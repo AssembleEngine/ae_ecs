@@ -12,6 +12,7 @@ use crate::entity::{Entity, EntityMeta, Location};
 use crate::hierarchy::Hierarchy;
 use crate::memory::{ColumnAllocator, OutOfMemory};
 use crate::query::{QueryMatchCache, QueryRepository};
+use crate::singleton::{DropSlots, SingletonMap, Singletons};
 use crate::tag::{TagColumn, TagView};
 
 /// Largest parallel task granule, in rows: 64 rows of any non-empty
@@ -722,6 +723,8 @@ pub struct Store {
     pub(crate) queries: QueryRepository,
     pub(crate) query_matches: QueryMatchCache,
     pub(crate) hierarchy: Hierarchy,
+    // Values in `allocator`, freed by `clear` and `Drop` before it goes.
+    singletons: SingletonMap,
     page_rows: usize,
     // Declared last: columns free into them when the archetypes drop.
     allocator: Arc<ColumnAllocator>,
@@ -755,6 +758,7 @@ impl Store {
             queries: QueryRepository::new(),
             query_matches: QueryMatchCache::default(),
             hierarchy: Hierarchy::new(),
+            singletons: SingletonMap::new(),
             page_rows,
             allocator,
             entity_allocator,
@@ -1705,6 +1709,8 @@ impl Store {
     /// allocates nothing. Fresh entities start above every generation issued
     /// before this clear. Use [`Store::compact`] to give the memory back.
     ///
+    /// Singletons are dropped too, and their memory freed.
+    ///
     /// # Panics
     ///
     /// Panics if the 32-bit generation space has been exhausted.
@@ -1712,6 +1718,10 @@ impl Store {
         if self.entities.len() > 1 {
             self.fresh_generation = self.max_generation.checked_add(1).expect("entity generation exhausted");
         }
+        // Detached now and dropped when this returns, or unwinds from a
+        // destructor below.
+        // SAFETY: the map's values live in `allocator`.
+        let _singletons = unsafe { DropSlots::new(self.singletons.take_all(), &self.allocator) };
         self.entities.truncate(1);
         self.free.clear();
         self.alive = 0;
@@ -1742,6 +1752,150 @@ impl Store {
             archetype.compact();
         }
         self.hierarchy.shrink();
+    }
+
+    // ------------------------------------------------------------------
+    // Singletons
+    // ------------------------------------------------------------------
+
+    /// Number of singletons the store holds.
+    pub fn singleton_count(&self) -> usize {
+        self.singletons.len()
+    }
+
+    /// The components the store holds a singleton of, in ascending id order.
+    pub fn singleton_ids(&self) -> impl ExactSizeIterator<Item = ComponentId> + '_ {
+        self.singletons.ids()
+    }
+
+    /// Whether the store holds a singleton of component `id`.
+    pub fn has_singleton_id(&self, id: ComponentId) -> bool {
+        self.singletons.contains(id)
+    }
+
+    /// A pointer to the singleton of component `id`, or `None` when the store
+    /// holds none. It stays valid until the singleton is removed, taken or
+    /// replaced by a put ([`Store::take_singletons`] elsewhere, then
+    /// `put_singletons` here), or the store is cleared: setting it again
+    /// overwrites it in place. For a zero-sized component the pointer is
+    /// dangling.
+    pub fn singleton_ptr(&self, id: ComponentId) -> Option<*const u8> {
+        self.singletons.ptr(id).map(|ptr| ptr.as_ptr().cast_const())
+    }
+
+    /// [`Store::singleton_ptr`], to write through.
+    pub fn singleton_ptr_mut(&mut self, id: ComponentId) -> Option<*mut u8> {
+        self.singletons.ptr(id).map(NonNull::as_ptr)
+    }
+
+    /// The singleton `T`, if the store holds one. `None` when `T` is not
+    /// registered.
+    pub(crate) fn singleton<T: Component>(&self, registry: &ComponentRegistry) -> Option<&T> {
+        let ptr = self.singletons.ptr(registry.id_of::<T>()?)?;
+        // SAFETY: the registry maps `T` to this id, whose values have `T`'s
+        // layout and are `T`s, or plain data of its size set as bytes.
+        Some(unsafe { &*ptr.as_ptr().cast::<T>() })
+    }
+
+    pub(crate) fn singleton_mut<T: Component>(&mut self, registry: &ComponentRegistry) -> Option<&mut T> {
+        let ptr = self.singletons.ptr(registry.id_of::<T>()?)?;
+        // SAFETY: as in `singleton`; `&mut self` makes the borrow unique.
+        Some(unsafe { &mut *ptr.as_ptr().cast::<T>() })
+    }
+
+    /// Set the singleton `T`, returning the value it replaces. A value already
+    /// there is replaced in place, so its address stays.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `T` is not registered, or the world's page source is out of
+    /// pages.
+    pub(crate) fn set_singleton<T: Component>(&mut self, registry: &ComponentRegistry, value: T) -> Option<T> {
+        let id = registry.expect_id::<T>();
+        if let Some(ptr) = self.singletons.ptr(id) {
+            // SAFETY: as in `singleton`.
+            return Some(unsafe { ptr::replace(ptr.as_ptr().cast::<T>(), value) });
+        }
+        let info = registry.info(id);
+        self.singletons
+            .try_add(info, &self.allocator, |ptr| {
+                // SAFETY: uninitialized memory of `T`'s layout.
+                unsafe { ptr.cast::<T>().write(value) }
+            })
+            .unwrap_or_else(|error| panic!("{error}"));
+        None
+    }
+
+    /// Remove the singleton `T` and return it.
+    pub(crate) fn take_singleton<T: Component>(&mut self, registry: &ComponentRegistry) -> Option<T> {
+        let slot = self.singletons.take(registry.id_of::<T>()?)?;
+        // SAFETY: as in `singleton`; the value is moved out, then its memory
+        // freed without dropping it.
+        unsafe {
+            let value = slot.ptr.as_ptr().cast::<T>().read();
+            slot.free(&self.allocator);
+            Some(value)
+        }
+    }
+
+    /// Set the singleton of component `id` from raw bytes: overwritten in
+    /// place when present, otherwise added. When adding needs memory the
+    /// world's page source does not have, nothing changes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the component is unknown or has a destructor, or `bytes` is
+    /// not exactly the component's size.
+    pub(crate) fn try_set_singleton_bytes(
+        &mut self,
+        registry: &ComponentRegistry,
+        id: ComponentId,
+        bytes: &[u8],
+    ) -> Result<(), OutOfMemory> {
+        check_plain_bytes(registry, id, bytes);
+        if let Some(ptr) = self.singletons.ptr(id) {
+            // SAFETY: plain data, size checked.
+            unsafe { copy_bytes(ptr.as_ptr(), bytes) };
+            return Ok(());
+        }
+        self.singletons.try_add(registry.info(id), &self.allocator, |ptr| {
+            // SAFETY: uninitialized memory of the component's size.
+            unsafe { copy_bytes(ptr, bytes) }
+        })
+    }
+
+    /// Drop the singleton of component `id`. Returns whether there was one.
+    pub fn remove_singleton_by_id(&mut self, id: ComponentId) -> bool {
+        let Some(slot) = self.singletons.take(id) else {
+            return false;
+        };
+        // SAFETY: the slot's value lives in `allocator`.
+        drop(unsafe { DropSlots::new(vec![slot], &self.allocator) });
+        true
+    }
+
+    /// Detach every singleton, to put into another store.
+    pub fn take_singletons(&mut self) -> Singletons {
+        Singletons::new(self.singletons.take_all(), self.allocator.clone())
+    }
+
+    /// Move every singleton of `from` into this store, replacing (dropping)
+    /// the values this store holds of the same components. On success `from`
+    /// is empty; when this store's world is another and its page source runs
+    /// out, nothing changes.
+    ///
+    /// # Panics
+    ///
+    /// Panics, before changing anything, if a component of `from` is not
+    /// registered in `registry` (this store's world), is registered with
+    /// another layout, or has a destructor on either side and is not the
+    /// same Rust type on both.
+    pub(crate) fn try_put_singletons(
+        &mut self,
+        registry: &ComponentRegistry,
+        from: &mut Singletons,
+    ) -> Result<(), OutOfMemory> {
+        from.try_put_into(&mut self.singletons, registry, &self.allocator)
     }
 
     /// Copy every component that has a shadow into its shadow, in every
@@ -1794,6 +1948,8 @@ impl Store {
 
 impl Drop for Store {
     fn drop(&mut self) {
+        // SAFETY: the map's values live in `allocator`.
+        let _singletons = unsafe { DropSlots::new(self.singletons.take_all(), &self.allocator) };
         // Drop live component values; each column then frees its memory.
         self.archetypes.clear();
     }
