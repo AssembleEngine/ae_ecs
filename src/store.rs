@@ -34,7 +34,7 @@ impl StoreId {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
 pub struct ArchetypeId(pub(crate) u32);
 
 impl ArchetypeId {
@@ -692,7 +692,7 @@ fn recycle_index(meta: &mut EntityMeta, index: u32, free: &mut Vec<u32>) {
 /// Where a store's entity ids come from. It is fixed by the first spawn or
 /// commit and reset by `clear`, so ae_ecs-allocated ids and streamed ids never
 /// collide.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum IdSource {
     Unset,
     /// Ids allocated by this store (`spawn`).
@@ -1960,3 +1960,454 @@ impl Drop for Store {
 // rows when writing); nothing allocates or mutates the entity index through a
 // shared reference.
 unsafe impl Sync for Store {}
+
+pub use snapshot::StoreImage;
+mod snapshot {
+    use super::*;
+    /// Host half of a single-store, dynamic-component world in a shared page pool.
+    /// Component bytes live in the accompanying memory image.
+    #[derive(serde::Serialize, serde::Deserialize)]
+    pub struct StoreImage {
+        stores: Vec<StoreState>,
+        allocations: crate::memory::AllocationImage,
+        paged_entities: bool,
+        rows: usize,
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize)]
+    pub(crate) struct StoreState {
+        entities: Vec<EntityMeta>,
+        free: Vec<u32>,
+        alive: usize,
+        fresh_generation: u32,
+        max_generation: u32,
+        id_source: IdSource,
+        links: Vec<(Entity, Entity)>,
+        singletons: Vec<(ComponentId, usize)>,
+        archetypes: Vec<ArchetypeImage>,
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct ArchetypeImage {
+        signature: Signature,
+        entities: Vec<Entity>,
+        entity_capacity: usize,
+        entity_pages: Vec<usize>,
+        tags: Vec<(ComponentId, Vec<usize>)>,
+        pages: Vec<Vec<usize>>,
+    }
+
+    impl StoreImage {
+        pub(crate) fn new(
+            stores: Vec<StoreState>,
+            allocations: crate::memory::AllocationImage,
+            paged_entities: bool,
+            rows: usize,
+        ) -> Self {
+            Self {
+                stores,
+                allocations,
+                paged_entities,
+                rows,
+            }
+        }
+        pub(crate) fn compatible(&self, n: usize, paged: bool, rows: usize) -> bool {
+            self.stores.len() == n && self.paged_entities == paged && self.rows == rows
+        }
+        /// After validation, check additional reservations without modifying the pool.
+        pub fn preflight(&self, pool: &crate::PagePool, sizes: &[usize]) -> anyhow::Result<usize> {
+            self.allocations.preflight(pool, sizes)
+        }
+        /// Validate the complete partition of the pool before binding any
+        /// pointers. External owners (for example WASM stacks and the heap)
+        /// supply disjoint, page-aligned (offset, length) pairs.
+        pub(crate) fn validate(
+            &self,
+            registry: &ComponentRegistry,
+            page_rows: usize,
+            pool: &crate::PagePool,
+            external: &[(usize, usize)],
+            accessible: usize,
+        ) -> anyhow::Result<Vec<(usize, usize)>> {
+            let mut blocks = Vec::new();
+            for state in &self.stores {
+                state.validate(registry, page_rows, self.paged_entities, &mut blocks)?;
+            }
+            self.allocations.validate(pool, blocks, external, accessible)
+        }
+        pub(crate) unsafe fn restore(&self, world: &mut crate::World, pool: &crate::PagePool) {
+            for (index, state) in self.stores.iter().enumerate() {
+                let (store, registry) = world.parts_mut(StoreId(index));
+                if index == 0 {
+                    store.allocator.restore_image(pool, &self.allocations);
+                }
+                unsafe { store.restore_image(registry, pool, state) };
+            }
+        }
+    }
+    impl StoreState {
+        fn validate(
+            &self,
+            registry: &ComponentRegistry,
+            page_rows: usize,
+            paged: bool,
+            blocks: &mut Vec<(usize, usize, usize)>,
+        ) -> anyhow::Result<()> {
+            use anyhow::{Context, ensure};
+            let mut seen = vec![false; self.entities.len()];
+            ensure!(
+                !seen.is_empty()
+                    && self.entities.len() <= u32::MAX as usize
+                    && !self.entities[0].alive
+                    && self.id_source != IdSource::External,
+                "invalid entity index"
+            );
+            ensure!(
+                self.id_source == IdSource::Fresh || self.entities.len() == 1,
+                "unset entity source"
+            );
+            ensure!(
+                self.entities.iter().skip(1).all(|m| {
+                    m.generation >= self.fresh_generation
+                        && m.generation <= self.max_generation.saturating_add(u32::from(!m.alive))
+                }),
+                "invalid generation"
+            );
+            seen[0] = true;
+            let mut signatures = std::collections::HashSet::new();
+            let layout = |id| -> anyhow::Result<std::alloc::Layout> {
+                let info = registry.get(id).context("unknown component")?;
+                ensure!(
+                    info.is_plain_data() && !info.is_tag() && info.layout.size() > 0,
+                    "expected plain data component"
+                );
+                Ok(info.layout)
+            };
+            let mut alive = 0;
+            for (index, a) in self.archetypes.iter().enumerate() {
+                let ids = a.signature.ids();
+                ensure!(
+                    ids.windows(2).all(|w| w[0] < w[1])
+                        && signatures.insert(&a.signature)
+                        && ids.len() == a.pages.len(),
+                    "invalid archetype signature"
+                );
+                for &(id, shadow) in registry.shadows() {
+                    ensure!(ids.contains(&id) == ids.contains(&shadow), "missing shadow pair");
+                }
+                ensure!(
+                    a.entity_capacity.is_multiple_of(page_rows)
+                        && a.entity_capacity >= a.entities.len()
+                        && a.entity_capacity <= self.entities.len().saturating_add(page_rows),
+                    "invalid entity capacity"
+                );
+                ensure!(
+                    a.entity_pages.len() == if paged { a.entity_capacity / page_rows } else { 0 },
+                    "invalid entity pages"
+                );
+                for &at in &a.entity_pages {
+                    let l = std::alloc::Layout::array::<Entity>(page_rows)?;
+                    blocks.push((at, l.size(), l.align()));
+                }
+                ensure!(a.tags.windows(2).all(|w| w[0].0 < w[1].0), "invalid tag order");
+                for (id, pages) in &a.tags {
+                    ensure!(
+                        registry.get(*id).is_some_and(|c| c.is_tag() && c.is_plain_data()),
+                        "invalid tag"
+                    );
+                    let l = std::alloc::Layout::array::<u64>(page_rows.div_ceil(64))?;
+                    for &at in pages {
+                        blocks.push((at, l.size(), l.align()));
+                    }
+                }
+                for (&id, pages) in ids.iter().zip(&a.pages) {
+                    let l = layout(id)?;
+                    ensure!(
+                        pages.len() >= a.entities.len().div_ceil(page_rows),
+                        "missing column page"
+                    );
+                    for &at in pages {
+                        blocks.push((
+                            at,
+                            l.size().checked_mul(page_rows).context("column overflow")?,
+                            l.align(),
+                        ));
+                    }
+                }
+                for (row, &e) in a.entities.iter().enumerate() {
+                    let i = e.index() as usize;
+                    let meta = self.entities.get(i).context("invalid entity")?;
+                    ensure!(
+                        !seen[i]
+                            && meta.generation == e.generation()
+                            && meta.alive
+                            && meta.location
+                                == Some(Location {
+                                    archetype: ArchetypeId(index as u32),
+                                    row
+                                }),
+                        "incorrect entity location"
+                    );
+                    seen[i] = true;
+                    alive += 1;
+                }
+            }
+            ensure!(alive == self.alive, "invalid alive count");
+            for &id in &self.free {
+                let i = id as usize;
+                ensure!(
+                    i < seen.len() && !seen[i] && !self.entities[i].alive && self.entities[i].location.is_none(),
+                    "invalid free entity"
+                );
+                seen[i] = true;
+            }
+            ensure!(
+                seen.iter()
+                    .zip(&self.entities)
+                    .all(|(&s, m)| s || (!m.alive && m.generation == u32::MAX)),
+                "missing entity"
+            );
+            ensure!(
+                self.singletons.windows(2).all(|w| w[0].0 < w[1].0),
+                "unordered singletons"
+            );
+            for &(id, at) in &self.singletons {
+                let l = layout(id)?;
+                blocks.push((at, l.size(), l.align()));
+            }
+            let live = |e: Entity| {
+                self.entities
+                    .get(e.index() as usize)
+                    .is_some_and(|m| m.alive && m.generation == e.generation())
+            };
+            let mut linked = std::collections::HashSet::new();
+            for &(parent, child) in &self.links {
+                ensure!(live(parent) && live(child), "invalid hierarchy entity");
+                linked.insert(parent);
+                ensure!(linked.insert(child), "invalid hierarchy order or cycle");
+            }
+            Ok(())
+        }
+    }
+    impl Store {
+        pub(crate) fn image(&self, pool: &crate::PagePool, registry: &ComponentRegistry) -> anyhow::Result<StoreState> {
+            anyhow::ensure!(
+                self.allocator.uses_pages() && self.id_source != IdSource::External,
+                "unsupported store"
+            );
+            for id in self.singletons.ids() {
+                let info = registry.info(id);
+                anyhow::ensure!(info.is_plain_data() && !info.is_tag(), "unsupported singleton");
+            }
+            for a in &self.archetypes {
+                anyhow::ensure!(
+                    a.signature
+                        .ids()
+                        .iter()
+                        .copied()
+                        .chain(a.tag_ids())
+                        .all(|id| registry.info(id).is_plain_data()),
+                    "component needs drop"
+                );
+            }
+            let outside = std::cell::Cell::new(false);
+            let offset = |ptr: NonNull<u8>| {
+                if !pool.contains(ptr.as_ptr()) {
+                    outside.set(true);
+                    return 0;
+                }
+                ptr.as_ptr() as usize - pool.base().as_ptr() as usize
+            };
+            let archetypes = self
+                .archetypes
+                .iter()
+                .map(|a| ArchetypeImage {
+                    signature: a.signature.clone(),
+                    entities: a.entity_vec(),
+                    entity_capacity: a.entities.capacity(),
+                    entity_pages: if self.entity_allocator.uses_pages() {
+                        a.entities.pages().iter().copied().map(offset).collect()
+                    } else {
+                        Vec::new()
+                    },
+                    tags: a
+                        .tags
+                        .iter()
+                        .map(|t| (t.id(), t.page_ptrs().map(offset).collect()))
+                        .collect(),
+                    pages: a
+                        .columns
+                        .iter()
+                        .map(|c| c.pages().iter().copied().map(offset).collect())
+                        .collect(),
+                })
+                .collect();
+            let mut hierarchy = self.hierarchy.clone();
+            hierarchy.ensure_order();
+            let links = hierarchy
+                .order
+                .iter()
+                .filter_map(|&e| hierarchy.parent(e).map(|p| (p, e)))
+                .collect();
+            let state = StoreState {
+                entities: self.entities.clone(),
+                free: self.free.clone(),
+                alive: self.alive,
+                fresh_generation: self.fresh_generation,
+                max_generation: self.max_generation,
+                id_source: self.id_source,
+                links,
+                singletons: self
+                    .singletons
+                    .ids()
+                    .map(|id| (id, offset(self.singletons.ptr(id).unwrap())))
+                    .collect(),
+                archetypes,
+            };
+            anyhow::ensure!(!outside.get(), "wrong page source");
+            Ok(state)
+        }
+
+        pub(crate) unsafe fn restore_image(
+            &mut self,
+            registry: &ComponentRegistry,
+            pool: &crate::PagePool,
+            image: &StoreState,
+        ) {
+            assert!(self.archetypes.is_empty() && self.singletons.len() == 0);
+
+            self.entities.clone_from(&image.entities);
+            self.free.clone_from(&image.free);
+            self.alive = image.alive;
+            self.fresh_generation = image.fresh_generation;
+            self.max_generation = image.max_generation;
+            self.id_source = image.id_source;
+            for &(parent, child) in &image.links {
+                self.hierarchy.set_parent(child, parent);
+            }
+            for &(id, offset) in &image.singletons {
+                let info = registry.info(id);
+                self.singletons.insert(crate::singleton::Slot {
+                    id,
+                    ptr: unsafe { pool.base().add(offset) },
+                    layout: info.layout,
+                    drop_fn: None,
+                    type_id: info.type_id,
+                });
+            }
+            // Insertion order determines archetype ids and query traversal order.
+            for saved in &image.archetypes {
+                let id = self.get_or_create_archetype(saved.signature.clone(), registry);
+                let a = &mut self.archetypes[id.0 as usize];
+                if self.entity_allocator.uses_pages() {
+                    unsafe { a.entities.attach_pages(pool.base(), &saved.entity_pages) };
+                } else {
+                    a.entities.try_ensure_capacity(saved.entity_capacity).unwrap();
+                }
+                for (id, pages) in &saved.tags {
+                    let mut tag = TagColumn::new(*id, &self.allocator, a.page_rows());
+                    unsafe { tag.attach_pages(pool.base(), pages) };
+                    a.tags.push(tag);
+                }
+                for (c, pages) in a.columns.iter_mut().zip(&saved.pages) {
+                    unsafe { c.attach_pages(pool.base(), pages) };
+                }
+                a.capacity = a.columns.iter().fold(a.entities.capacity(), |n, c| n.min(c.capacity()));
+                assert!(a.capacity >= saved.entities.len());
+                for &entity in &saved.entities {
+                    let row = a.push_reserved_row();
+                    a.write_entity(row, entity);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+    use crate::{ComponentDesc, EntityColumns, PagePool, World};
+
+    #[test]
+    fn snapshot_rebinds_pages_and_rejects_aliases() -> anyhow::Result<()> {
+        let make = || {
+            let pool = Arc::new(PagePool::reserved(65536));
+            let mut w = World::with_page_source(32, 1, Box::new(pool.clone()), EntityColumns::Heap);
+            let id = w.register_dynamic(ComponentDesc::new("n", std::alloc::Layout::new::<u32>()));
+            (pool, w, id)
+        };
+        let (pool, mut donor, id) = make();
+        let e = donor.view(0).spawn_bytes(&[(id, &42u32.to_le_bytes())]);
+        let saved = donor.store_image(&pool)?;
+        let (dest, mut next, _) = make();
+        let ranges = next.validate_store_image(&dest, &saved, &[], dest.capacity())?;
+        assert!(
+            next.validate_store_image(&dest, &saved, &[(0, 4096)], dest.capacity())
+                .is_err()
+        );
+        assert!(next.validate_store_image(&dest, &saved, &[], 0).is_err());
+        // SAFETY: validated occupied ranges in distinct pools of identical layout.
+        unsafe {
+            for (at, len) in ranges {
+                std::ptr::copy_nonoverlapping(pool.base().as_ptr().add(at), dest.base().as_ptr().add(at), len);
+            }
+            next.restore_store_image(&dest, &saved);
+        }
+        drop(donor);
+        let view = next.read(0);
+        let p = view.get_ptr_by_id(e, id).unwrap();
+        assert!(dest.contains(p));
+        assert_eq!(unsafe { p.cast::<u32>().read() }, 42u32.to_le());
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_multiple_stores_with_tags_and_paged_entities() -> anyhow::Result<()> {
+        struct Value(u32);
+        impl crate::Component for Value {
+            const NAME: &'static str = "Value";
+        }
+        struct Selected;
+        impl crate::Component for Selected {
+            const NAME: &'static str = "Selected";
+        }
+        let make = || {
+            let pool = Arc::new(PagePool::reserved(65536));
+            let mut world = World::with_page_source(32, 2, Box::new(pool.clone()), EntityColumns::Pages);
+            world.register::<Value>();
+            world.register::<Selected>();
+            (pool, world)
+        };
+        let (pool, mut donor) = make();
+        let (dest, mut next) = make();
+        let mut entries = Vec::new();
+        for i in 0..2 {
+            let store = StoreId(i);
+            for v in 0..70 {
+                let entity = donor.spawn_in(store, (Value(v),));
+                if v % 2 == 1 {
+                    donor.insert_in(store, entity, Selected);
+                }
+                entries.push((store, entity, v));
+            }
+            donor.set_singleton_in(store, Value(i as u32));
+        }
+        assert!(donor.store_image(&dest).is_err());
+        let saved = donor.store_image(&pool)?;
+        let ranges = next.validate_store_image(&dest, &saved, &[], dest.capacity())?;
+        // SAFETY: identical component layouts and valid values in distinct pools.
+        unsafe {
+            for (at, len) in ranges {
+                std::ptr::copy_nonoverlapping(pool.base().as_ptr().add(at), dest.base().as_ptr().add(at), len);
+            }
+            next.restore_store_image(&dest, &saved);
+        }
+        drop(donor);
+        for (store, entity, v) in entries {
+            assert_eq!(next.get_in::<Value>(store, entity).unwrap().0, v);
+            assert_eq!(next.has_in::<Selected>(store, entity), v % 2 == 1);
+            assert_eq!(next.singleton_in::<Value>(store).unwrap().0, store.index() as u32);
+        }
+        Ok(())
+    }
+}

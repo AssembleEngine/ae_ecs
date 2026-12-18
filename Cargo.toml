@@ -9,6 +9,8 @@ description = "An early-prototype archetype ECS in Rust, modeled after Flecs"
 members = ["macros", "bench-support/flecs"]
 
 [dependencies]
+serde = { version = "1", features = ["derive"] }
+anyhow = "1"
 ae_ecs_macros = { path = "macros" }
 rayon = "1"
 
@@ -30,4 +32,3 @@ harness = false
 
 [profile.bench]
 codegen-units = 1
-

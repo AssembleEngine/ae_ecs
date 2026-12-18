@@ -10,6 +10,7 @@ use std::fmt;
 /// copied as raw bytes between worlds.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(transparent)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Entity(u64);
 
 impl Entity {
@@ -65,13 +66,13 @@ impl fmt::Display for Entity {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Location {
     pub archetype: crate::store::ArchetypeId,
     pub row: usize,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct EntityMeta {
     pub generation: u32,
     pub alive: bool,

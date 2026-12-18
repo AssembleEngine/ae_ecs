@@ -48,7 +48,7 @@ pub trait Component: Send + Sync + 'static {
 }
 
 /// A component's stable id, the same in every world that registers it.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
 pub struct ComponentId(pub(crate) u64);
 
 impl ComponentId {
@@ -197,7 +197,7 @@ impl<T: Component> ErasedComponent for T {
 }
 
 /// A sorted, duplicate-free set of component ids.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Signature(pub(crate) Vec<ComponentId>);
 
 impl Signature {

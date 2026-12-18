@@ -253,7 +253,7 @@ impl World {
         self.parts_mut(store).0
     }
 
-    fn parts_mut(&mut self, store: StoreId) -> (&mut Store, &ComponentRegistry) {
+    pub(crate) fn parts_mut(&mut self, store: StoreId) -> (&mut Store, &ComponentRegistry) {
         let store = self
             .stores
             .get_mut(store.0)
@@ -603,5 +603,55 @@ impl World {
         for cell in &mut self.stores {
             cell.store.get_mut().clear();
         }
+    }
+}
+
+impl World {
+    /// Capture all stores sharing a page pool. Components must be plain
+    /// data without destructors. External entity sources are unsupported.
+    pub fn store_image(&self, pool: &crate::PagePool) -> anyhow::Result<crate::StoreImage> {
+        anyhow::ensure!(
+            self.allocator.uses_pages() && self.store_count() > 0,
+            "expected paged component storage"
+        );
+        let guards = (0..self.store_count()).map(|i| self.read(i)).collect::<Vec<_>>();
+        let stores = guards
+            .iter()
+            .map(|g| g.store().image(pool, &self.components))
+            .collect::<anyhow::Result<_>>()?;
+        Ok(crate::StoreImage::new(
+            stores,
+            self.allocator.image(pool)?,
+            self.entity_allocator.uses_pages(),
+            self.page_rows,
+        ))
+    }
+
+    /// Validate offsets, allocations, entities, hierarchy and component layouts.
+    /// Returns the occupied ranges relative to the pool base.
+    pub fn validate_store_image(
+        &self,
+        pool: &crate::PagePool,
+        image: &crate::StoreImage,
+        external: &[(usize, usize)],
+        accessible: usize,
+    ) -> anyhow::Result<Vec<(usize, usize)>> {
+        anyhow::ensure!(
+            self.allocator.uses_pages()
+                && image.compatible(self.store_count(), self.entity_allocator.uses_pages(), self.page_rows),
+            "incompatible store"
+        );
+        image.validate(&self.components, self.page_rows, pool, external, accessible)
+    }
+
+    /// # Safety
+    /// First call validate_store_image with the same image and pool.
+    /// This must be a fresh world with identical components and storage
+    /// backed by this pool alone. Typed values must be valid for their Rust
+    /// types in this process, including any pointers or references. Pool configuration and all
+    /// live bytes must match the image, including external allocations whose
+    /// owners are restored by the caller. No concurrent access is allowed.
+    pub unsafe fn restore_store_image(&mut self, pool: &crate::PagePool, image: &crate::StoreImage) {
+        unsafe { image.restore(self, pool) };
     }
 }

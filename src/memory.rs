@@ -82,7 +82,7 @@ pub struct PagePool {
     _owner: Box<dyn Send + Sync>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 struct PoolState {
     /// End of the used part, in bytes from the base.
     top: usize,
@@ -216,6 +216,10 @@ impl PagePool {
     pub fn alloc(&self, bytes: usize) -> Option<usize> {
         let size = bytes.max(1).checked_next_multiple_of(self.page)?;
         let mut s = self.lock();
+        self.allocate(&mut s, size, false)
+    }
+
+    fn allocate(&self, s: &mut PoolState, size: usize, preview: bool) -> Option<usize> {
         // The lowest free run that fits.
         let run = s
             .free
@@ -237,7 +241,7 @@ impl PagePool {
                 if end > s.limit {
                     return None;
                 }
-                if end > s.len {
+                if end > s.len && !preview {
                     match &self.grow {
                         Some(grow) if grow(end) => s.len = end,
                         _ => return None,
@@ -576,6 +580,172 @@ impl PageAllocator {
             };
         } else {
             self.free[class].insert(addr);
+        }
+    }
+}
+
+pub(crate) use snapshot::AllocationImage;
+mod snapshot {
+    use super::*;
+    /// Allocator metadata only. The caller copies the backing memory separately.
+    #[derive(serde::Serialize, serde::Deserialize)]
+    pub(crate) struct AllocationImage {
+        pool: PoolState,
+        free: Vec<Vec<usize>>,
+        used: usize,
+        held: usize,
+    }
+
+    impl AllocationImage {
+        pub(crate) fn preflight(&self, pool: &PagePool, sizes: &[usize]) -> anyhow::Result<usize> {
+            let mut preview = self.pool.clone();
+            let mut cursor = 0;
+            anyhow::ensure!(
+                preview.used <= preview.top && preview.top <= preview.limit && preview.limit <= pool.capacity,
+                "invalid preview bounds"
+            );
+            for (&at, &pages) in &preview.free {
+                let bytes = pages
+                    .checked_mul(pool.page)
+                    .ok_or_else(|| anyhow::anyhow!("free run overflow"))?;
+                anyhow::ensure!(
+                    at >= cursor && at <= preview.top && bytes <= preview.top - at,
+                    "invalid preview free run"
+                );
+                cursor = at + bytes;
+            }
+            for &n in sizes {
+                let size = n
+                    .max(1)
+                    .checked_next_multiple_of(pool.page)
+                    .ok_or_else(|| anyhow::anyhow!("allocation overflow"))?;
+                anyhow::ensure!(preview.used.checked_add(size).is_some(), "preview size overflow");
+                anyhow::ensure!(
+                    pool.allocate(&mut preview, size, true).is_some(),
+                    "no room for extra worker"
+                );
+            }
+            Ok(preview.top)
+        }
+        pub(crate) fn validate(
+            &self,
+            pool: &PagePool,
+            blocks: Vec<(usize, usize, usize)>,
+            external: &[(usize, usize)],
+            accessible: usize,
+        ) -> anyhow::Result<Vec<(usize, usize)>> {
+            use anyhow::{Context, ensure};
+            let p = pool.page;
+            let state = &self.pool;
+            ensure!(
+                state.top <= state.len
+                    && state.len <= accessible
+                    && state.len <= pool.capacity
+                    && state.limit <= pool.capacity
+                    && state.limit >= state.top
+                    && state.top.is_multiple_of(p),
+                "invalid pool bounds"
+            );
+            ensure!(
+                self.free.len() == (p.trailing_zeros() - MIN_SHIFT) as usize,
+                "bad buddy classes"
+            );
+            let mut runs = Vec::new();
+            let mut used = 0usize;
+            for (at, n, align) in blocks {
+                let size = if n >= p {
+                    n.checked_next_multiple_of(p)
+                } else {
+                    n.max(align).max(1 << MIN_SHIFT).checked_next_power_of_two()
+                }
+                .context("invalid block")?;
+                ensure!(at.is_multiple_of(size.min(p)), "misaligned column");
+                runs.push((at, size));
+                used = used.checked_add(size).context("column size overflow")?;
+            }
+            ensure!(used == self.used, "inconsistent column usage");
+            for (class, free) in self.free.iter().enumerate() {
+                let size = 1usize << (MIN_SHIFT as usize + class);
+                for &at in free {
+                    ensure!(at.is_multiple_of(size), "misaligned buddy");
+                    runs.push((at, size));
+                    used = used.checked_add(size).context("buddy size overflow")?;
+                }
+            }
+            ensure!(used == self.held && used.is_multiple_of(p), "inconsistent held pages");
+            for &(at, n) in external {
+                ensure!(
+                    at.is_multiple_of(p) && n.is_multiple_of(p) && n > 0,
+                    "invalid external allocation"
+                );
+                runs.push((at, n));
+                used = used.checked_add(n).context("external size overflow")?;
+            }
+            ensure!(used == state.used, "inconsistent pool usage");
+            let mut ranges = Vec::new();
+            let mut cursor = 0;
+            for (&at, &count) in &state.free {
+                ensure!(
+                    at >= cursor && at.is_multiple_of(p) && count > 0,
+                    "invalid pool free list"
+                );
+                if at > cursor {
+                    ranges.push((cursor, at - cursor));
+                }
+                let n = count.checked_mul(p).context("free size overflow")?;
+                cursor = at.checked_add(n).context("free range overflow")?;
+                runs.push((at, n));
+            }
+            if cursor < state.top {
+                ranges.push((cursor, state.top - cursor));
+            }
+            runs.sort_unstable();
+            cursor = 0;
+            for (at, n) in runs {
+                ensure!(at == cursor, "overlap or hole in pool at {cursor}, found {at}");
+                cursor = at.checked_add(n).context("pool range overflow")?;
+            }
+            ensure!(cursor == state.top, "pool size mismatch");
+            Ok(ranges)
+        }
+    }
+    impl ColumnAllocator {
+        pub(crate) fn image(&self, pool: &PagePool) -> anyhow::Result<AllocationImage> {
+            let Kind::Pages(state) = &self.kind else {
+                panic!("expected paged columns")
+            };
+            let pages = lock(state);
+            let base = pool.base().as_ptr() as usize;
+            anyhow::ensure!(
+                pages.free.iter().flatten().all(|p| pool.contains(*p as *const u8)),
+                "wrong page source"
+            );
+            Ok(AllocationImage {
+                pool: pool.state.lock().unwrap().clone(),
+                free: pages
+                    .free
+                    .iter()
+                    .map(|set| set.iter().map(|p| p - base).collect())
+                    .collect(),
+                used: pages.used,
+                held: pages.held,
+            })
+        }
+
+        pub(crate) fn restore_image(&self, pool: &PagePool, image: &AllocationImage) {
+            let Kind::Pages(state) = &self.kind else {
+                panic!("expected paged columns")
+            };
+            let mut pages = lock(state);
+            let base = pool.base().as_ptr() as usize;
+            pages.free = image
+                .free
+                .iter()
+                .map(|set| set.iter().map(|p| base + p).collect())
+                .collect();
+            pages.used = image.used;
+            pages.held = image.held;
+            *pool.state.lock().unwrap() = image.pool.clone();
         }
     }
 }

@@ -39,7 +39,7 @@ const EMPTY: Link = Link {
 
 /// One store's hierarchy. An entity is a member while it has a parent or
 /// children; roots without children leave it.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Hierarchy {
     links: Vec<Link>,
     roots_first: u32,

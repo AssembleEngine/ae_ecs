@@ -488,3 +488,15 @@ pub(crate) unsafe fn copy_element(src: *const u8, dst: *mut u8, size: usize) {
         }
     }
 }
+
+impl Column {
+    /// # Safety
+    /// The offsets designate distinct, already owned pages for this empty
+    /// column in the restored allocator. Row lengths are restored separately.
+    pub(crate) unsafe fn attach_pages(&mut self, base: NonNull<u8>, offsets: &[usize]) {
+        assert!(self.pages.get_mut().is_empty());
+        self.pages
+            .get_mut()
+            .extend(offsets.iter().map(|&n| unsafe { base.add(n) }));
+    }
+}

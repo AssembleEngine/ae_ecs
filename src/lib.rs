@@ -62,6 +62,7 @@ pub use query::{
     Without,
 };
 pub use singleton::Singletons;
+pub use store::StoreImage;
 pub use store::{Archetype, ArchetypeId, Store, StoreId};
 pub use stream::{ColumnSpan, CommitError, RawSpan, Reservation, Segment, TagSpan};
 pub use world::{EntityColumns, World};
