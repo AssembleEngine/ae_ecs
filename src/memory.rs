@@ -13,7 +13,9 @@
 //!   back to the source. Free blocks are kept on the host heap.
 //! * Nothing is ever written into the pages except column data and
 //!   singleton values (one allocation each, through the same allocator),
-//!   because they may be shared with a WASM guest.
+//!   because they may be shared with a WASM guest. A [`PagePool`] asked to
+//!   ([`PagePool::zero_freed`]) also fills pages with zeros as they come
+//!   back to it.
 //! * When the source has no pages left, the allocation fails with
 //!   [`OutOfMemory`] and changes nothing. The `try_` calls of
 //!   [`WorldView`](crate::WorldView) return it; every other call panics with
@@ -66,7 +68,8 @@ pub type Grow = Box<dyn Fn(usize) -> bool + Send + Sync>;
 /// the part used so far, which grows (through the [`Grow`] hook, when there is
 /// one) only as far as the top needs. Freed pages merge with free neighbours,
 /// and free pages at the top lower it again. Its bookkeeping lives on the host
-/// heap; nothing is written into the range.
+/// heap; nothing is written into the range, except the zeros of
+/// [`PagePool::zero_freed`].
 ///
 /// Besides the [`PageSource`] interface for ae_ecs, [`PagePool::alloc`] and
 /// [`PagePool::free`] work in byte offsets from the base, for other users of
@@ -76,6 +79,10 @@ pub struct PagePool {
     capacity: usize,
     page: usize,
     grow: Option<Grow>,
+    /// Fill pages with zeros as they are freed.
+    zero: bool,
+    /// Bytes given back so far, for measurements.
+    freed: AtomicUsize,
     state: Mutex<PoolState>,
     // Keeps the memory alive: the boxed buffer of `PagePool::reserved`, or
     // whatever the caller hands to `PagePool::new`.
@@ -146,6 +153,8 @@ impl PagePool {
             capacity,
             page: page_bytes,
             grow,
+            zero: false,
+            freed: AtomicUsize::new(0),
             state: Mutex::new(PoolState {
                 len: len.min(capacity),
                 limit: capacity,
@@ -180,6 +189,25 @@ impl PagePool {
         };
         // SAFETY: the buffer is the pool's alone and lives as long as it.
         unsafe { Self::new(base, capacity, PAGE, capacity, None, Box::new(Buffer(base, layout))) }
+    }
+
+    /// Fill pages with zeros as they are freed, so that every page the pool
+    /// does not hand out reads as zeros, as memory it never used does.
+    ///
+    /// The pool's memory must be zeros where it has not been used. Then a
+    /// page reads the same wherever the same allocations ran, whether the
+    /// memory lived through them or was filled from a copy of the pages
+    /// handed out: what a freed page held never shows. Zeroing a page that
+    /// was handed out and never written makes the system back it with
+    /// memory, like a write.
+    pub fn zero_freed(mut self) -> Self {
+        self.zero = true;
+        self
+    }
+
+    /// Bytes given back to the pool since it was made.
+    pub fn freed_bytes(&self) -> usize {
+        self.freed.load(Ordering::Relaxed)
     }
 
     pub fn base(&self) -> NonNull<u8> {
@@ -274,6 +302,14 @@ impl PagePool {
             below.is_none_or(|(o, p)| o + p * self.page <= offset) && above.is_none_or(|(o, _)| o >= offset + size),
             "pages freed twice"
         );
+        if self.zero {
+            // Under the lock: once the pages are in the free map another
+            // thread may be handed them. The caller no longer uses them.
+            // SAFETY: the checks above place the range inside the used part,
+            // which is usable memory, and it was handed out and not freed.
+            unsafe { self.base.add(offset).write_bytes(0, size) };
+        }
+        self.freed.fetch_add(size, Ordering::Relaxed);
         s.used -= size;
         let (mut start, mut end) = (offset, offset + size);
         if let Some((o, _)) = below.filter(|(o, p)| o + p * self.page == offset) {
@@ -783,6 +819,38 @@ mod tests {
         }
         assert_eq!(allocator.stats(), MemoryStats::default());
         assert_eq!((pool.stats().used, pool.stats().top), (0, 0));
+    }
+
+    #[test]
+    fn freed_pages_are_zeroed_when_asked() {
+        const PAGE: usize = 4096;
+        let pool = PagePool::reserved(8 * PAGE).zero_freed();
+        let read = |at: usize, len: usize| unsafe { std::slice::from_raw_parts(pool.base().as_ptr().add(at), len) };
+        let runs = [
+            pool.alloc(PAGE).unwrap(),
+            pool.alloc(2 * PAGE).unwrap(),
+            pool.alloc(PAGE).unwrap(),
+        ];
+        unsafe { pool.base().as_ptr().write_bytes(0xAB, 4 * PAGE) };
+        // A run below the top goes to the free map; the others keep theirs.
+        pool.free(runs[1], 2 * PAGE);
+        assert!(read(runs[1], 2 * PAGE).iter().all(|b| *b == 0));
+        assert!(read(runs[0], PAGE).iter().all(|b| *b == 0xAB));
+        assert!(read(runs[2], PAGE).iter().all(|b| *b == 0xAB));
+        // The last run lowers the top, and is zeroed all the same.
+        pool.free(runs[2], PAGE);
+        assert!(read(runs[2], PAGE).iter().all(|b| *b == 0));
+        assert_eq!((pool.stats().top, pool.freed_bytes()), (PAGE, 3 * PAGE));
+        // Without the request nothing is written.
+        let plain = PagePool::reserved(PAGE);
+        let at = plain.alloc(PAGE).unwrap();
+        unsafe { plain.base().as_ptr().write_bytes(0xAB, PAGE) };
+        plain.free(at, PAGE);
+        assert!(
+            unsafe { std::slice::from_raw_parts(plain.base().as_ptr(), PAGE) }
+                .iter()
+                .all(|b| *b == 0xAB)
+        );
     }
 
     #[test]
