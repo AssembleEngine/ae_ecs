@@ -2,6 +2,7 @@
 name = "ae_ecs_macros"
 version = "0.1.0"
 edition = "2021"
+license = "Apache-2.0"
 description = "Attribute macros for ae_ecs"
 
 [lib]
