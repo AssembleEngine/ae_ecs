@@ -34,7 +34,8 @@ impl StoreId {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "snapshot", derive(serde::Serialize, serde::Deserialize))]
 pub struct ArchetypeId(pub(crate) u32);
 
 impl ArchetypeId {
@@ -692,7 +693,8 @@ fn recycle_index(meta: &mut EntityMeta, index: u32, free: &mut Vec<u32>) {
 /// Where a store's entity ids come from. It is fixed by the first spawn or
 /// commit and reset by `clear`, so ae_ecs-allocated ids and streamed ids never
 /// collide.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "snapshot", derive(serde::Serialize, serde::Deserialize))]
 pub(crate) enum IdSource {
     Unset,
     /// Ids allocated by this store (`spawn`).
@@ -1961,10 +1963,12 @@ impl Drop for Store {
 // shared reference.
 unsafe impl Sync for Store {}
 
+#[cfg(feature = "snapshot")]
 pub use snapshot::StoreImage;
+#[cfg(feature = "snapshot")]
 mod snapshot {
     use super::*;
-    /// Host half of a single-store, dynamic-component world in a shared page pool.
+    /// Host metadata for all stores sharing one page pool.
     /// Component bytes live in the accompanying memory image.
     #[derive(serde::Serialize, serde::Deserialize)]
     pub struct StoreImage {
@@ -2324,6 +2328,7 @@ mod snapshot {
 }
 
 #[cfg(test)]
+#[cfg(feature = "snapshot")]
 mod snapshot_tests {
     use super::*;
     use crate::{ComponentDesc, EntityColumns, PagePool, World};

@@ -6,12 +6,17 @@ which uses it for its deterministic sim and its render world. The API changes
 with the engine's needs, and it does not try to reimplement the full Flecs
 feature surface.
 
+The optional `snapshot` feature enables `World::store_image`, `validate_store_image`
+and unsafe `restore_store_image` for page-backed stores. It adds Serde and anyhow.
+The caller owns the backing bytes and must satisfy the rebinding safety contract.
+
 Licensed under the Apache License, Version 2.0 ([LICENSE](LICENSE)). Flecs,
 vendored under `vendor/flecs` for the comparison benchmarks only, keeps its own
 (`vendor/flecs/LICENSE`, MIT).
 
 ```bash
 cargo test
+cargo test --features snapshot --lib snapshot
 cargo run --example basic
 ```
 

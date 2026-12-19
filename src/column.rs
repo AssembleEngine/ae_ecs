@@ -489,6 +489,7 @@ pub(crate) unsafe fn copy_element(src: *const u8, dst: *mut u8, size: usize) {
     }
 }
 
+#[cfg(feature = "snapshot")]
 impl Column {
     /// # Safety
     /// The offsets designate distinct, already owned pages for this empty

@@ -606,6 +606,7 @@ impl World {
     }
 }
 
+#[cfg(feature = "snapshot")]
 impl World {
     /// Capture all stores sharing a page pool. Components must be plain
     /// data without destructors. External entity sources are unsupported.

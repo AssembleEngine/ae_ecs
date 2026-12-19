@@ -8,9 +8,12 @@ description = "An early-prototype archetype ECS in Rust, modeled after Flecs"
 [workspace]
 members = ["macros", "bench-support/flecs"]
 
+[features]
+snapshot = ["dep:serde", "dep:anyhow"]
+
 [dependencies]
-serde = { version = "1", features = ["derive"] }
-anyhow = "1"
+serde = { version = "1", features = ["derive"], optional = true }
+anyhow = { version = "1", optional = true }
 ae_ecs_macros = { path = "macros" }
 rayon = "1"
 

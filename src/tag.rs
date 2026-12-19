@@ -111,11 +111,13 @@ impl TagColumn {
         self.id
     }
 
+    #[cfg(feature = "snapshot")]
     pub(crate) fn page_ptrs(&self) -> impl Iterator<Item = NonNull<u8>> + '_ {
         self.pages.iter().map(|p| p.cast())
     }
 
     // SAFETY: offsets must be validated, initialized tag pages owned by this column.
+    #[cfg(feature = "snapshot")]
     pub(crate) unsafe fn attach_pages(&mut self, base: NonNull<u8>, offsets: &[usize]) {
         self.pages = offsets.iter().map(|&at| unsafe { base.add(at).cast() }).collect();
         self.levels.clear();

@@ -82,7 +82,8 @@ pub struct PagePool {
     _owner: Box<dyn Send + Sync>,
 }
 
-#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default)]
+#[cfg_attr(feature = "snapshot", derive(serde::Serialize, serde::Deserialize))]
 struct PoolState {
     /// End of the used part, in bytes from the base.
     top: usize,
@@ -584,7 +585,9 @@ impl PageAllocator {
     }
 }
 
+#[cfg(feature = "snapshot")]
 pub(crate) use snapshot::AllocationImage;
+#[cfg(feature = "snapshot")]
 mod snapshot {
     use super::*;
     /// Allocator metadata only. The caller copies the backing memory separately.
