@@ -567,6 +567,60 @@ Flecs sample is one pipeline frame on worker threads started with
 `ecs_set_threads`, including the sync point; the ae_ecs sample likewise includes
 applying the (empty) deferred buffer.
 
+### Results against Flecs
+
+Measured on 2026-12-26 at `c83865f` against Flecs 4.2.0 with cached queries, on an
+AMD Ryzen 9 5900X running a desktop session (about 1% CPU load before the run).
+`cargo bench --bench ecs` ran twice; times are the mean of the two runs' medians,
+and speedups are `flecs / ae_ecs` from those means, so a value below `x1.00`
+means ae_ecs is slower. Most medians moved less than 10% between the runs; the
+largest move was 33% (`hierarchy_reparent_propagate/10000`, ae_ecs).
+
+| Benchmark | ae_ecs, 100k | Flecs, 100k | Speedup at 1k / 10k / 100k |
+|---|---|---|---|
+| `spawn_individual` | 6.03 ms | 12.6 ms | x2.21 / x2.09 / x2.09 |
+| `spawn_bulk` | 183 µs | 888 µs | x6.47 / x4.80 / x4.85 |
+| `add_component` | 2.99 ms | 6.1 ms | x1.89 / x1.58 / x2.04 |
+| `remove_component` | 3.49 ms | 5.07 ms | x1.47 / x1.45 / x1.45 |
+| `delete_entities` | 1.56 ms | 3.5 ms | x2.23 / x2.22 / x2.25 |
+| `query_iteration` | 63.5 µs | 62.7 µs | x1.06 / x1.00 / x0.99 |
+| `query_iteration_parallel` | 23.4 µs | 29.3 µs | x17.6 / x1.90 / x1.25 |
+| `hierarchy_propagate_childof` | 262 µs | 1.68 ms | x3.26 / x4.65 / x6.42 |
+| `hierarchy_propagate_parent` | 266 µs | 519 µs | x2.12 / x1.96 / x1.95 |
+| `hierarchy_reparent_propagate` | 265 µs | 563 µs | x3.24 / x1.85 / x2.13 |
+| `hierarchy_cross_tree_propagate` | 462 µs | 564 µs | x2.02 / x1.34 / x1.22 |
+| `add_tag` | 937 µs | 4.79 ms | x4.72 / x4.46 / x5.11 |
+| `remove_tag` | 618 µs | 4.04 ms | x6.52 / x6.57 / x6.53 |
+| `add_tag_dont_fragment` | 946 µs | 7.52 ms | x8.18 / x8.06 / x7.95 |
+| `remove_tag_dont_fragment` | 619 µs | 6.82 ms | x11.0 / x11.1 / x11.0 |
+
+| Benchmark | ae_ecs, one cycle | Flecs, one cycle | Speedup |
+|---|---|---|---|
+| `drifting_work_per_row` | 74.6 ms | 83.4 ms | x1.12 |
+| `drifting_row_count` | 68.4 ms | 71.7 ms | x1.05 |
+
+Tag queries over 100k entities:
+
+| Benchmark | Argument | Speedup |
+|---|---|---|
+| `query_with_tag` | 1 / 10 / 50 / 100 % tagged | x0.08 / x0.24 / x0.71 / x1.03 |
+| `query_without_tag` | 1 / 10 / 50 / 100 % tagged | x0.83 / x0.79 / x0.69 / x0.92 |
+| `tag_write` | 1 / 10 / 50 / 100 % tagged | x0.08 / x0.23 / x0.67 / x0.89 |
+| `tag_archetypes` | 1 / 10 / 50 / 100 % tagged | x0.19 / x0.39 / x0.96 / x0.95 |
+| `tag_clusters` | 2 / 8 / 32 / 128 / 512 mean run | x0.64 / x0.64 / x0.60 / x0.74 / x0.84 |
+| `tag_churn` | 100 / 1000 / 10000 flips a frame | x0.74 / x1.37 / x3.01 |
+| `tag_mix_runs` | `all` / `with_1` / `with_3` / `with_6` / `with_2_without_2` / `without_3` | x1.11 / x1.00 / x0.92 / x0.73 / x0.91 / x0.91 |
+| `tag_mix_scattered` | `all` / `with_1` / `with_3` / `with_6` / `with_2_without_2` / `without_3` | x1.39 / x0.89 / x0.36 / x0.06 / x0.15 / x0.35 |
+| `query_with_tag_dont_fragment` | 1 / 10 / 50 / 100 % tagged | x40.0 / x23.6 / x39.4 / x6.49 |
+| `query_without_tag_dont_fragment` | 1 / 10 / 50 / 100 % tagged | x5.68 / x8.76 / x36.2 / x6019 |
+| `tag_churn_dont_fragment` | 100 / 1000 / 10000 flips a frame | x27.1 / x23.1 / x11.8 |
+
+Plain Flecs tags give tagged entities a table of their own, so a query for a rare
+tag reads only the matching rows; ae_ecs scans the tag's bits, and is slower in
+most of these queries. Setting or clearing a tag is where the bits gain.
+
+### Other benchmarks
+
 `benches/par.rs` compares ae_ecs' own parallel schedules (serial, static,
 probe and adaptive) from 256 to 262k rows, with a light and a heavy callback,
 on a pool that is still awake (`hot_*`) and on one that has gone to sleep
