@@ -7,7 +7,10 @@
 //! a render world can match archetypes by id alone.
 //!
 //! A zero-sized component is a *tag*: it is kept as one bit per row beside the
-//! archetype, not in its signature (see [`ComponentInfo::is_tag`]).
+//! archetype, not in its signature (see [`ComponentInfo::is_tag`]). With
+//! [`Component::FRAGMENTING`] it is an ordinary component without bytes
+//! instead: in the signature, so rows with and without it sit in different
+//! archetypes.
 
 use std::alloc::Layout;
 use std::any::TypeId;
@@ -36,8 +39,8 @@ pub const fn name_id(name: &str) -> u64 {
 /// Marker trait for values that can be stored in an archetype column.
 ///
 /// Implement it with `#[ae_ecs::component]`, which sets the name to the bare
-/// type name and takes optional `name = "..."`, `id = N` and `views = MASK`
-/// arguments. Rows per page are the world's, the same for every column.
+/// type name and takes optional `name = "..."`, `id = N`, `views = MASK` and
+/// `fragmenting = true` arguments. Rows per page are the world's, the same for every column.
 pub trait Component: Send + Sync + 'static {
     /// Name the component is registered under.
     const NAME: &'static str;
@@ -45,6 +48,21 @@ pub trait Component: Send + Sync + 'static {
     const ID: ComponentId = ComponentId::of_name(Self::NAME);
     /// Opaque views bitmask. ae_ecs gives the bits no meaning.
     const VIEWS: u32 = 0;
+    /// For a zero-sized component: whether it is part of the archetype
+    /// signature, like a component with bytes, rather than a bit per row.
+    ///
+    /// Queries for a fragmenting tag then select whole archetypes and never
+    /// look at rows without it, but adding or removing it moves the entity,
+    /// and every combination of such tags in use is an archetype with pages
+    /// of its own. Components with bytes are always in the signature and must
+    /// leave this `false`.
+    const FRAGMENTING: bool = false;
+}
+
+/// Whether `T` is a tag kept as a bit per row, as [`ComponentInfo::is_tag`]:
+/// known at compile time, so typed calls pay nothing for the choice.
+pub(crate) const fn is_bit_tag<T: Component>() -> bool {
+    mem::size_of::<T>() == 0 && !T::FRAGMENTING
 }
 
 /// A component's stable id, the same in every world that registers it.
@@ -84,6 +102,8 @@ pub struct ComponentDesc {
     pub id: Option<ComponentId>,
     pub layout: Layout,
     pub views: u32,
+    /// See [`Component::FRAGMENTING`].
+    pub fragmenting: bool,
 }
 
 impl ComponentDesc {
@@ -93,6 +113,7 @@ impl ComponentDesc {
             id: None,
             layout,
             views: 0,
+            fragmenting: false,
         }
     }
 
@@ -105,6 +126,12 @@ impl ComponentDesc {
         self.views = views;
         self
     }
+
+    /// See [`Component::FRAGMENTING`].
+    pub fn fragmenting(mut self, fragmenting: bool) -> Self {
+        self.fragmenting = fragmenting;
+        self
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -115,6 +142,8 @@ pub struct ComponentInfo {
     pub name: Box<str>,
     pub layout: Layout,
     pub views: u32,
+    /// See [`Component::FRAGMENTING`].
+    pub fragmenting: bool,
     pub(crate) drop_fn: Option<unsafe fn(*mut u8)>,
 }
 
@@ -125,12 +154,15 @@ impl ComponentInfo {
         self.drop_fn.is_none()
     }
 
-    /// Whether the component is a tag: it is zero-sized, so it carries no
-    /// value and is stored as one bit per row in bitset pages of the world's
-    /// rows per page. A tag is in no archetype signature; adding or removing
-    /// it never moves the entity.
+    /// Whether the component is a tag kept as bits: it is zero-sized, so it
+    /// carries no value and is stored as one bit per row in bitset pages of
+    /// the world's rows per page. Such a tag is in no archetype signature;
+    /// adding or removing it never moves the entity.
+    ///
+    /// `false` for a fragmenting tag ([`Component::FRAGMENTING`]): it is in
+    /// signatures and has a column (of no bytes) like any other component.
     pub fn is_tag(&self) -> bool {
-        self.layout.size() == 0
+        self.layout.size() == 0 && !self.fragmenting
     }
 }
 
@@ -186,8 +218,8 @@ impl<T: Component> ErasedComponent for T {
     }
 
     fn write(self: Box<Self>, archetype: &mut Archetype, row: usize) {
-        // A tag has no column: the store sets its bit.
-        if mem::size_of::<T>() != 0 {
+        // A bit tag has no column: the store sets its bit.
+        if !is_bit_tag::<T>() {
             archetype.write_component(row, *self);
         }
     }
@@ -319,6 +351,7 @@ impl ComponentRegistry {
             name: T::NAME.into(),
             layout: Layout::new::<T>(),
             views: T::VIEWS,
+            fragmenting: T::FRAGMENTING,
             drop_fn: if mem::needs_drop::<T>() {
                 Some(drop_ptr::<T> as unsafe fn(*mut u8))
             } else {
@@ -344,12 +377,18 @@ impl ComponentRegistry {
             name: desc.name.into(),
             layout: desc.layout,
             views: desc.views,
+            fragmenting: desc.fragmenting,
             drop_fn: None,
         });
         id
     }
 
     fn insert(&mut self, info: ComponentInfo) -> Registered {
+        assert!(
+            !info.fragmenting || info.layout.size() == 0,
+            "component `{}` has bytes, so it is always in the archetype signature: `fragmenting` is for tags",
+            info.name
+        );
         if let Some(&index) = self.by_id.get(&info.id) {
             let existing = &mut self.infos[index];
             assert!(
@@ -361,8 +400,8 @@ impl ComponentRegistry {
                 info.id.0
             );
             assert!(
-                (existing.layout, existing.views) == (info.layout, info.views),
-                "component `{}` is registered twice with different layouts or views",
+                (existing.layout, existing.views, existing.fragmenting) == (info.layout, info.views, info.fragmenting),
+                "component `{}` is registered twice with different layouts, views or `fragmenting`",
                 info.name
             );
             return match (existing.type_id, info.type_id) {
@@ -450,7 +489,7 @@ impl ComponentRegistry {
         let (a, b) = (self.info(component), self.info(shadow));
         assert!(component != shadow, "component `{}` cannot be its own shadow", a.name);
         assert!(
-            !a.is_tag() && !b.is_tag(),
+            a.layout.size() != 0 && b.layout.size() != 0,
             "tags have no values to shadow: `{}` or `{}` is a tag",
             a.name,
             b.name
@@ -535,7 +574,7 @@ impl ComponentRegistry {
         self.info(id).type_id
     }
 
-    /// Whether `id` is a tag (see [`ComponentInfo::is_tag`]).
+    /// Whether `id` is a tag kept as bits (see [`ComponentInfo::is_tag`]).
     ///
     /// # Panics
     ///
@@ -545,7 +584,7 @@ impl ComponentRegistry {
         self.info(id).is_tag()
     }
 
-    /// Move the tags out of `ids` (keeping both lists in their order) and
+    /// Move the tags kept as bits out of `ids` (keeping both lists in their order) and
     /// return them.
     pub(crate) fn take_tags(&self, ids: &mut Vec<ComponentId>) -> Vec<ComponentId> {
         if !ids.iter().any(|id| self.is_tag(*id)) {
@@ -557,7 +596,9 @@ impl ComponentRegistry {
     }
 
     /// Components whose views mask shares a bit with `mask`, in registration
-    /// order. Tags are left out: they have no column to stream.
+    /// order. Tags kept as bits are left out: they have no column to stream.
+    /// Fragmenting tags are listed, since a destination archetype needs them in
+    /// its signature; their spans are empty.
     pub fn with_views(&self, mask: u32) -> Vec<ComponentId> {
         self.infos
             .iter()
@@ -597,8 +638,8 @@ fn unregistered(name: &str) -> ! {
 /// the supplied row. On unwind, the storage may discard partial values without
 /// dropping them. Implementations must leave every other row unchanged.
 pub unsafe trait Bundle: Send + 'static {
-    /// Whether the bundle holds a tag (a zero-sized component), so spawns
-    /// look for tags only when there may be some.
+    /// Whether the bundle holds a tag kept as bits, so spawns look for tags
+    /// only when there may be some.
     #[doc(hidden)]
     const HAS_TAGS: bool = false;
 
@@ -697,19 +738,19 @@ macro_rules! impl_bundle_tuple {
         // SAFETY: Each declared component is written once. Store rejects
         // duplicate types before reserving a row.
         unsafe impl<$($name: Component),+> Bundle for ($($name,)+) {
-            const HAS_TAGS: bool = $(mem::size_of::<$name>() == 0)||+;
+            const HAS_TAGS: bool = $(is_bit_tag::<$name>())||+;
 
             fn component_ids(registry: &ComponentRegistry, out: &mut Vec<ComponentId>) {
                 $(out.push(registry.expect_id::<$name>());)+
             }
 
-            // Tags (zero-sized) have no column: their values are not
-            // written, and the store sets their bits.
+            // Bit tags have no column: their values are not written, and
+            // the store sets their bits.
             #[allow(non_snake_case)]
             unsafe fn write(self, archetype: &mut Archetype, row: usize) {
                 let ($($name,)+) = self;
                 $(
-                    if mem::size_of::<$name>() != 0 {
+                    if !is_bit_tag::<$name>() {
                         archetype.write_component::<$name>(row, $name);
                     }
                 )+
@@ -719,7 +760,7 @@ macro_rules! impl_bundle_tuple {
                 let mut positions = [0; 8];
                 let mut slot = 0;
                 $(
-                    positions[slot] = if mem::size_of::<$name>() == 0 {
+                    positions[slot] = if is_bit_tag::<$name>() {
                         usize::MAX
                     } else {
                         archetype.position_of::<$name>().unwrap_or_else(|| {
@@ -738,7 +779,7 @@ macro_rules! impl_bundle_tuple {
                 let ($($name,)+) = self;
                 let mut slot = 0;
                 $(
-                    if mem::size_of::<$name>() != 0 {
+                    if !is_bit_tag::<$name>() {
                         unsafe {
                             archetype.write_component_unchecked::<$name>(positions[slot], row, $name);
                         }
@@ -753,7 +794,7 @@ macro_rules! impl_bundle_tuple {
                 let mut ptrs = [ptr::null_mut(); 8];
                 let mut slot = 0;
                 $(
-                    ptrs[slot] = if mem::size_of::<$name>() == 0 {
+                    ptrs[slot] = if is_bit_tag::<$name>() {
                         ptr::NonNull::<$name>::dangling().as_ptr().cast()
                     } else {
                         unsafe { archetype.column_ptr_unchecked(positions[slot], row) }

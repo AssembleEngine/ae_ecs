@@ -1,6 +1,7 @@
 //! Tag storage: one bit per row, with summaries 64 to a word.
 //!
-//! A tag is a zero-sized component. It is not part of an archetype's
+//! A tag is a zero-sized component. Unless it is declared fragmenting (then it
+//! is an ordinary component, and not here), it is not part of an archetype's
 //! signature: adding or removing one sets or clears a bit and never moves the
 //! entity. Each archetype keeps one [`TagColumn`] per tag that was ever set on
 //! one of its rows, a list of bitset pages of the world's rows per page, so

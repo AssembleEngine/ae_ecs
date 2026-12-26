@@ -13,7 +13,8 @@
 //! * Tags (zero-sized components) kept as one bit per row in bitset pages of
 //!   the world's rows per page, outside the archetype signature, with
 //!   `any`/`all` summaries 64 to a word that let queries ([`With`],
-//!   [`Without`], `&Tag`) skip or take whole runs of rows.
+//!   [`Without`], `&Tag`) skip or take whole runs of rows; or, when declared
+//!   `fragmenting`, in the signature like any component.
 //! * Several stores per world, used through writable [`WorldView`]s and
 //!   read-only [`ReadView`]s, from different threads at once.
 //! * World-level queries created and deleted from any thread.

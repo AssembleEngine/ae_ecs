@@ -1,7 +1,7 @@
 //! Attribute macros for `ae_ecs`.
 //!
-//! `#[component]` implements the component trait: name, stable id and views
-//! mask. Rows per page are a property of the world, not of a component.
+//! `#[component]` implements the component trait: name, stable id, views
+//! mask and how a tag is stored. Rows per page are a property of the world, not of a component.
 
 use proc_macro::TokenStream;
 use quote::quote;
@@ -24,6 +24,7 @@ struct ComponentArgs {
     name: Option<syn::LitStr>,
     id: Option<Expr>,
     views: Option<Expr>,
+    fragmenting: Option<Expr>,
 }
 
 impl Parse for ComponentArgs {
@@ -32,6 +33,7 @@ impl Parse for ComponentArgs {
             name: None,
             id: None,
             views: None,
+            fragmenting: None,
         };
         if input.is_empty() {
             return Ok(args);
@@ -59,8 +61,15 @@ impl Parse for ComponentArgs {
                     duplicate(args.views.is_some())?;
                     args.views = Some(input.parse()?);
                 }
+                "fragmenting" => {
+                    duplicate(args.fragmenting.is_some())?;
+                    args.fragmenting = Some(input.parse()?);
+                }
                 _ => {
-                    return Err(syn::Error::new(key.span(), "expected `name`, `id` or `views`"));
+                    return Err(syn::Error::new(
+                        key.span(),
+                        "expected `name`, `id`, `views` or `fragmenting`",
+                    ));
                 }
             }
             if input.is_empty() {
@@ -83,12 +92,18 @@ impl Parse for ComponentArgs {
 ///
 /// #[ae_ecs::component(name = "Hp", id = 0x1234)]
 /// struct Health(u32);
+///
+/// #[ae_ecs::component(fragmenting = true)]
+/// struct Dead;
 /// ```
 ///
 /// * `name` defaults to the bare type name (`Position`).
 /// * `id` defaults to the FNV-1a 64 hash of the name, so the same component
 ///   has the same id in every world. Give one explicitly to fix a collision.
 /// * `views` is an opaque `u32` bitmask; ae_ecs gives the bits no meaning.
+/// * `fragmenting` (a `bool`, `false` by default) puts a tag, that is a
+///   zero-sized component, in the archetype signature instead of a bit per
+///   row. Registering a component with bytes that sets it panics.
 #[proc_macro_attribute]
 pub fn component(attr: TokenStream, item: TokenStream) -> TokenStream {
     let args = if attr.is_empty() {
@@ -96,6 +111,7 @@ pub fn component(attr: TokenStream, item: TokenStream) -> TokenStream {
             name: None,
             id: None,
             views: None,
+            fragmenting: None,
         }
     } else {
         match syn::parse::<ComponentArgs>(attr) {
@@ -117,6 +133,9 @@ pub fn component(attr: TokenStream, item: TokenStream) -> TokenStream {
         quote! { const ID: ::ae_ecs::ComponentId = ::ae_ecs::ComponentId::from_raw(#id); }
     });
     let views = args.views.map(|views| quote! { const VIEWS: u32 = #views; });
+    let fragmenting = args
+        .fragmenting
+        .map(|fragmenting| quote! { const FRAGMENTING: bool = #fragmenting; });
 
     quote! {
         #item
@@ -125,6 +144,7 @@ pub fn component(attr: TokenStream, item: TokenStream) -> TokenStream {
             const NAME: &'static str = #name;
             #id
             #views
+            #fragmenting
         }
     }
     .into()

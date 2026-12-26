@@ -24,7 +24,7 @@
 use std::ffi::OsString;
 use std::process::{Command, ExitCode};
 
-use ae_ecs::{Entity, QueryData, With, Without, World};
+use ae_ecs::{Component, Entity, QueryData, With, Without, World};
 use flecs_bench::{FlecsHierarchy, FlecsWorld, HierarchyStorage, MixQuery};
 
 #[ae_ecs::component]
@@ -66,6 +66,11 @@ struct WorldPos {
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
 struct Marked;
 
+/// The same tag in the archetype signature.
+#[ae_ecs::component(fragmenting = true)]
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+struct FragmentingMarked;
+
 /// The tags of the tag-mix benches: each row carries a combination of them.
 macro_rules! mix_tags {
     ($($name:ident),*) => {$(
@@ -104,6 +109,7 @@ fn ae_ecs_world() -> World {
     world.register::<Velocity>();
     world.register::<Health>();
     world.register::<Marked>();
+    world.register::<FragmentingMarked>();
     world.register::<M0>();
     world.register::<M1>();
     world.register::<M2>();
@@ -445,12 +451,13 @@ fn tag_sum(percent: usize, without: bool) -> f64 {
         .sum()
 }
 
-fn ae_ecs_tagged_world(percent: usize) -> World {
+/// `TAG_ROWS` rows, `percent` of them with the tag `T`.
+fn ae_ecs_tagged_world<T: Component + Default>(percent: usize) -> World {
     let (mut world, entities) = ae_ecs_world_with_positions_velocities(TAG_ROWS);
     let mut view = world.view(0);
     for (i, &entity) in entities.iter().enumerate() {
         if tagged(i, percent) {
-            view.add::<Marked>(entity);
+            view.add::<T>(entity);
         }
     }
     world
@@ -468,16 +475,16 @@ fn flecs_tagged_world(percent: usize, dont_fragment: bool, cached: bool) -> Flec
     world
 }
 
-/// The tag scenarios, once per kind of Flecs tag. ae_ecs runs the same code
-/// in both groups: its tags never split archetypes.
+/// The tag scenarios, for a kind of ae_ecs tag (kept as bits or fragmenting)
+/// against a kind of Flecs tag.
 ///
 /// - `add_tag`, `remove_tag`: set or clear the tag on every entity. A plain
-///   Flecs tag moves each entity to another table; ae_ecs and a Flecs
-///   `DontFragment` tag only record it.
+///   Flecs tag and a fragmenting ae_ecs one move each entity to another
+///   table; an ae_ecs bit tag and a Flecs `DontFragment` one only record it.
 /// - `query_with_tag`, `query_without_tag`: sum `(Position, Velocity)` over
 ///   `TAG_ROWS` rows of which the argument's percentage carry the tag.
 macro_rules! tag_benches {
-    ($dont_fragment:expr, $add:ident, $remove:ident, $with:ident, $without:ident) => {
+    ($marked:ty, $dont_fragment:expr, $add:ident, $remove:ident, $with:ident, $without:ident) => {
         #[divan::bench_group]
         mod $add {
             use super::*;
@@ -489,7 +496,7 @@ macro_rules! tag_benches {
                     .bench_refs(|(world, entities)| {
                         let mut view = world.view(0);
                         for entity in entities.iter() {
-                            view.add::<Marked>(*entity);
+                            view.add::<$marked>(*entity);
                         }
                     });
             }
@@ -513,14 +520,14 @@ macro_rules! tag_benches {
                         let (mut world, entities) = ae_ecs_world_with_positions_velocities(count);
                         let mut view = world.view(0);
                         for entity in entities.iter() {
-                            view.add::<Marked>(*entity);
+                            view.add::<$marked>(*entity);
                         }
                         (world, entities)
                     })
                     .bench_refs(|(world, entities)| {
                         let mut view = world.view(0);
                         for entity in entities.iter() {
-                            view.remove::<Marked>(*entity);
+                            view.remove::<$marked>(*entity);
                         }
                     });
             }
@@ -543,9 +550,9 @@ macro_rules! tag_benches {
 
             #[divan::bench(name = "ae_ecs", args = TAG_PERCENTS)]
             fn ae_ecs(bencher: divan::Bencher, percent: usize) {
-                let mut world = ae_ecs_tagged_world(percent);
+                let mut world = ae_ecs_tagged_world::<$marked>(percent);
                 let mut view = world.view(0);
-                let mut query = view.query::<(&Position, &Velocity, With<Marked>)>();
+                let mut query = view.query::<(&Position, &Velocity, With<$marked>)>();
                 let mut run = || {
                     let mut sum = 0.0_f64;
                     query.each_ref(|_, (position, velocity, ()), _| {
@@ -583,9 +590,9 @@ macro_rules! tag_benches {
 
             #[divan::bench(name = "ae_ecs", args = TAG_PERCENTS)]
             fn ae_ecs(bencher: divan::Bencher, percent: usize) {
-                let mut world = ae_ecs_tagged_world(percent);
+                let mut world = ae_ecs_tagged_world::<$marked>(percent);
                 let mut view = world.view(0);
-                let mut query = view.query::<(&Position, &Velocity, Without<Marked>)>();
+                let mut query = view.query::<(&Position, &Velocity, Without<$marked>)>();
                 let mut run = || {
                     let mut sum = 0.0_f64;
                     query.each_ref(|_, (position, velocity, ()), _| {
@@ -617,14 +624,24 @@ macro_rules! tag_benches {
 }
 
 // Against a plain Flecs tag, which splits tables.
-tag_benches!(false, add_tag, remove_tag, query_with_tag, query_without_tag);
+tag_benches!(Marked, false, add_tag, remove_tag, query_with_tag, query_without_tag);
 // Against a Flecs `DontFragment` tag, which does not.
 tag_benches!(
+    Marked,
     true,
     add_tag_dont_fragment,
     remove_tag_dont_fragment,
     query_with_tag_dont_fragment,
     query_without_tag_dont_fragment
+);
+// A fragmenting ae_ecs tag against a plain Flecs tag: both split tables.
+tag_benches!(
+    FragmentingMarked,
+    false,
+    add_tag_fragmenting,
+    remove_tag_fragmenting,
+    query_with_tag_fragmenting,
+    query_without_tag_fragmenting
 );
 
 /// Rows of the tag-mix benches.
@@ -935,7 +952,7 @@ mod tag_write {
 
     #[divan::bench(name = "ae_ecs", args = TAG_PERCENTS)]
     fn ae_ecs(bencher: divan::Bencher, percent: usize) {
-        let mut world = ae_ecs_tagged_world(percent);
+        let mut world = ae_ecs_tagged_world::<Marked>(percent);
         let mut view = world.view(0);
         let mut query = view.query::<(&mut Position, &Velocity, With<Marked>)>();
         let mut run = || {

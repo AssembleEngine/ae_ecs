@@ -118,7 +118,8 @@ unsafe impl<T: Component> QueryData for &T {
 
     fn resolve<'a>(archetype: &'a Archetype) -> Self::Fields<'a> {
         if std::mem::size_of::<T>() == 0 {
-            // A tag: no column; the query visits only rows with its bit set.
+            // A tag has no bytes to find. The query visits only rows with its
+            // bit set, or archetypes with it when it is fragmenting.
             return ColumnView::zero_sized::<T>();
         }
         archetype.column_for_type::<T>().view()
@@ -150,7 +151,8 @@ unsafe impl<T: Component> QueryData for &mut T {
 
     fn resolve<'a>(archetype: &'a Archetype) -> Self::Fields<'a> {
         if std::mem::size_of::<T>() == 0 {
-            // A tag: no column; the query visits only rows with its bit set.
+            // A tag has no bytes to find. The query visits only rows with its
+            // bit set, or archetypes with it when it is fragmenting.
             return ColumnView::zero_sized::<T>();
         }
         archetype.column_for_type::<T>().view()

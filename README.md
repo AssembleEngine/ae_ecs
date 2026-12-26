@@ -30,7 +30,7 @@ The workspace contains the `ae_ecs` library and the `ae_ecs_macros` proc-macro c
 | Column layout | Paged: every column of a world has the same rows per page (1024 by default, set per world) |
 | Entity ids | 64-bit handles with 32-bit index and 32-bit generation; index recycling |
 | Components | Registered up front; name = bare struct name, stable `ComponentId` = FNV-1a 64 of the name (overridable), opaque `views` bitmask, runtime registration by name and layout |
-| Tags | Zero-sized components: one bit per row in bitset pages of the world's rows per page, outside the signature, with `any`/`all` summary levels 64 entries to a word; setting or clearing one never moves the entity |
+| Tags | Zero-sized components: one bit per row in bitset pages of the world's rows per page, outside the signature, with `any`/`all` summary levels 64 entries to a word; setting or clearing one never moves the entity. `fragmenting = true` puts one in the signature instead |
 | Column memory | One allocator per world, shared by all stores: the heap, or pages from a `PageSource` (such as a `PagePool`), split buddy-style for small columns |
 | Multiple stores | `World::view(i)` / `World::write(i)` give a writable `WorldView`, `World::read(i)` a `ReadView`; different stores can be used from different threads at once |
 | Queries | Typed `QueryData` for `Entity`, `&T`, `&mut T`, `With<T>`, `Without<T>`, and tuples up to 8; world-level query handles; untyped "all / any / none of" queries; tag terms filter rows through the bit summaries |
@@ -328,8 +328,8 @@ let mut world = World::with_memory::<3, 1024>(PagePool::reserved(64 << 20));
 
 ### Tags
 
-A zero-sized component is a tag. It has no column and is in no archetype
-signature: each archetype keeps, per tag ever set on one of its rows, a list
+A zero-sized component is a tag. By default it has no column and is in no
+archetype signature: each archetype keeps, per tag ever set on one of its rows, a list
 of bitset pages of one bit per row, so bitset page `k` covers the rows of
 page `k` of every other column (`rows / 8` bytes a page: 128 bytes at the
 default 1024 rows; pages of fewer than 64 rows take one 64-bit word).
@@ -386,6 +386,34 @@ view.query::<(&Position, Without<Selected>)>().for_each(|_, _| {});
   `segments` with one gives each segment a `TagSpan` of bits instead of a
   column span (see Streaming), and `components_with_views` leaves tags out.
 - A tag cannot have a destructor or a shadow.
+
+A tag can be part of the signature instead, one tag at a time:
+
+```rust
+#[ae_ecs::component(fragmenting = true)]
+struct Dead;
+```
+
+This sets `Component::FRAGMENTING`; a tag registered at runtime takes
+`ComponentDesc::fragmenting(true)`. `Dead` is then an ordinary component with
+no bytes: rows with and without it are in different archetypes, and its
+column takes no memory. The calls and query terms are the same for both kinds.
+What differs:
+
+| | Bits (default) | Fragmenting |
+|---|---|---|
+| Adding or removing | Flips a bit; the row stays put | Moves the entity to another archetype |
+| `With` / `Without` | Tests the bits of every matching archetype | Selects archetypes; never visits the other rows |
+| Archetypes | One for any combination of tags | One per combination in use, each with its own pages |
+| `QueryDesc`, `matches`, `segments` | Selects rows; not in "any of" | Selects archetypes, also in "any of" |
+| Streaming | A `TagSpan`, written with `write_tag` | An id in the destination's signature, with empty column spans |
+| `components_with_views` | Left out | Listed |
+
+Bits suit tags that change often or combine freely (selected, hovered);
+fragmenting suits a tag that is on few entities or seldom changes, and is
+queried often. `ComponentInfo::is_tag` is true only for a tag kept as bits.
+Both registrations of a tag must agree on the kind, and setting `fragmenting`
+on a component with bytes panics when it is registered.
 
 ### Singletons
 
@@ -553,7 +581,8 @@ Scenarios:
 | `drifting_row_count` | Same loop at 32 iterations per row while the row count drifts from 256 to 8192 and back through spawns and despawns between frames |
 | `add_tag`, `remove_tag` | Set or clear a tag (`Marked`, zero-sized) on every entity of `Position` + `Velocity`. Flecs: a plain tag, which moves each entity to another table |
 | `query_with_tag`, `query_without_tag` | Iterate `(&Position, &Velocity)` over 100k rows with `With<Marked>` or `Without<Marked>`, the tag on 1, 10, 50 or 100% of the rows, spread evenly. Flecs: a plain tag, so tagged rows sit in their own table |
-| `*_dont_fragment` | The four above against a Flecs `DontFragment` tag, kept outside tables like an ae_ecs tag |
+| `*_tag_fragmenting` | The four above with a `fragmenting` ae_ecs tag, against the same plain Flecs tag: both sides split tables |
+| `*_dont_fragment` | The same four against a Flecs `DontFragment` tag, kept outside tables like an ae_ecs tag |
 | `tag_mix_scattered`, `tag_mix_runs` | 100k rows of `Position` + `Velocity` with ten tags, each on about half the rows in random combinations, so Flecs spreads them over up to 1024 tables (plain tags) and ae_ecs keeps one archetype. Queries: `all` (no tag), `with_1`, `with_3`, `with_6`, `with_2_without_2` and `without_3`, matching from 100% to about 1.6% of rows. `scattered` draws each row's combination; `runs` gives one combination to each 256 consecutive rows |
 | `tag_clusters` | `With<Marked>` over 100k rows, half tagged in runs averaging 2 to 512 rows (each row flips the state with probability 1/run). Flecs: a plain tag |
 | `tag_write` | `position.x += velocity.x` on the tagged rows, 1 to 100% of 100k spread evenly: a query that writes |
@@ -618,6 +647,21 @@ Tag queries over 100k entities:
 Plain Flecs tags give tagged entities a table of their own, so a query for a rare
 tag reads only the matching rows; ae_ecs scans the tag's bits, and is slower in
 most of these queries. Setting or clearing a tag is where the bits gain.
+
+Fragmenting tags (`*_tag_fragmenting`), measured the same day and in the same
+way, two runs of the `_tag` groups. Times are for 1 / 10 / 50 / 100 % tagged, or
+for 1k / 10k / 100k entities; Flecs has a plain tag:
+
+| Benchmark | ae_ecs, bits | ae_ecs, fragmenting | Flecs | Flecs / fragmenting |
+|---|---|---|---|---|
+| `query_with_tag` | 8.67 µs / 25.8 µs / 44.6 µs / 67.9 µs | 660 ns / 6.42 µs / 32.8 µs / 65.6 µs | 690 ns / 6.42 µs / 31.7 µs / 63.1 µs | x1.05 / x1.00 / x0.97 / x0.96 |
+| `query_without_tag` | 76 µs / 70.9 µs / 45.4 µs / 57.4 ns | 63.8 µs / 58.3 µs / 32.5 µs / 12.1 ns | 68.7 µs / 56.7 µs / 31.8 µs / 51.7 ns | x1.08 / x0.97 / x0.98 / x4.29 |
+| `add_tag` | 9.01 µs / 92.3 µs / 914 µs | 32.3 µs / 328 µs / 3.25 ms | 45.5 µs / 420 µs / 4.47 ms | x1.41 / x1.28 / x1.38 |
+| `remove_tag` | 6.71 µs / 62.3 µs / 629 µs | 32.7 µs / 332 µs / 3.33 ms | 40.6 µs / 399 µs / 4.01 ms | x1.24 / x1.20 / x1.20 |
+
+A fragmenting tag's queries take about as long as Flecs's: both read only
+the matching rows. Adding or removing one moves the entity, which costs about
+3.5 to 5.5 times what flipping a bit does.
 
 ### Other benchmarks
 
@@ -722,7 +766,8 @@ World
   a store-side forest rather than `ChildOf` pairs, so queries cannot filter by
   parent.
 * Observers, systems, pipelines, scheduling, change detection.
-* Sparse storage, names/paths. Tags are the only non-fragmenting terms.
+* Sparse storage, names/paths. Tags kept as bits are the only non-fragmenting
+  terms.
 * Singletons in queries or parallel loops (read one into a local first), and
   singleton shadows: `snapshot_shadows` covers columns only.
 * Real copy-on-write store swapping. Switching stores means opening a view for

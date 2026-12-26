@@ -7,7 +7,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::column::Column;
-use crate::component::{Bundle, Component, ComponentId, ComponentRegistry, ComponentValue, IdMap, Signature};
+use crate::component::{
+    Bundle, Component, ComponentId, ComponentRegistry, ComponentValue, IdMap, Signature, is_bit_tag,
+};
 use crate::entity::{Entity, EntityMeta, Location};
 use crate::hierarchy::Hierarchy;
 use crate::memory::{ColumnAllocator, OutOfMemory};
@@ -1326,8 +1328,8 @@ impl Store {
         let Some(location) = self.location(entity) else {
             panic!("cannot insert into a dead entity {entity:?}");
         };
-        if size_of::<T>() == 0 {
-            // A tag: set its bit; the value carries nothing.
+        if is_bit_tag::<T>() {
+            // The value carries nothing: set the bit.
             let _ = value;
             self.archetypes[location.archetype.0 as usize]
                 .try_set_tag(component_id, location.row)
@@ -1357,7 +1359,7 @@ impl Store {
         let Some(location) = self.location(entity) else {
             return;
         };
-        if size_of::<T>() == 0 {
+        if is_bit_tag::<T>() {
             self.archetypes[location.archetype.0 as usize].clear_tag(T::ID, location.row);
             return;
         }
@@ -1408,7 +1410,7 @@ impl Store {
     pub fn has<T: Component>(&self, entity: Entity) -> bool {
         self.location(entity).is_some_and(|location| {
             let archetype = &self.archetypes[location.archetype.0 as usize];
-            if size_of::<T>() == 0 {
+            if is_bit_tag::<T>() {
                 archetype.tag(T::ID).is_some_and(|tag| tag.get(location.row))
             } else {
                 archetype.position_of::<T>().is_some()
@@ -1419,7 +1421,7 @@ impl Store {
     /// `entity`'s `T`. For a tag, a reference to the zero-sized value when
     /// the entity has the tag.
     pub fn get<T: Component>(&self, entity: Entity) -> Option<&T> {
-        if size_of::<T>() == 0 {
+        if is_bit_tag::<T>() {
             // SAFETY: a dangling, aligned pointer is a valid zero-sized value.
             return self
                 .has::<T>(entity)
@@ -1432,7 +1434,7 @@ impl Store {
     }
 
     pub fn get_mut<T: Component>(&mut self, entity: Entity) -> Option<&mut T> {
-        if size_of::<T>() == 0 {
+        if is_bit_tag::<T>() {
             // SAFETY: as in `get`; zero-sized references never alias memory.
             return self
                 .has::<T>(entity)
@@ -1493,8 +1495,8 @@ impl Store {
             panic!("cannot set a component on a dead entity {entity:?}");
         };
         let archetype = &mut self.archetypes[location.archetype.0 as usize];
-        // Checked above: only a tag's value has no bytes.
-        if bytes.is_empty() {
+        // Only a tag's value has no bytes, and a fragmenting one is a column.
+        if bytes.is_empty() && registry.is_tag(id) {
             return archetype.try_set_tag(id, location.row);
         }
         let position = match archetype.component_ids.binary_search(&id) {
@@ -1534,24 +1536,25 @@ impl Store {
         for (id, bytes) in components {
             check_plain_bytes(registry, *id, bytes);
         }
-        // Checked above: only a tag's value has no bytes.
+        // Only a tag's value has no bytes, and a fragmenting one is a column.
         let mut ids = Vec::with_capacity(components.len());
         let mut tags = Vec::new();
         for (id, bytes) in components {
-            if bytes.is_empty() { &mut tags } else { &mut ids }.push(*id);
+            let bit_tag = bytes.is_empty() && registry.is_tag(*id);
+            if bit_tag { &mut tags } else { &mut ids }.push(*id);
         }
         let (signature, tags) = (Signature::from_ids(ids), Signature::from_ids(tags).0);
         let archetype_id = self.get_or_create_archetype(signature, registry);
         let archetype = &mut self.archetypes[archetype_id.0 as usize];
         let row = archetype.len;
         archetype.try_reserve_tags(&tags, row + 1)?;
-        // SAFETY: the signature is exactly the components that are not tags,
+        // SAFETY: the signature is exactly the components that are not bit tags,
         // so each column of the row is written once; validation above means
         // nothing here panics.
         let entity = unsafe {
             self.try_spawn_at(archetype_id, |archetype, row| {
                 for (id, bytes) in components {
-                    // A tag has no column (and no bytes).
+                    // A bit tag has no column (and no bytes).
                     if let Some(position) = archetype.position_of_id(*id) {
                         copy_bytes(archetype.column_at(position).ptr(row), bytes);
                     }
@@ -2081,10 +2084,7 @@ mod snapshot {
             let mut signatures = std::collections::HashSet::new();
             let layout = |id| -> anyhow::Result<std::alloc::Layout> {
                 let info = registry.get(id).context("unknown component")?;
-                ensure!(
-                    info.is_plain_data() && !info.is_tag() && info.layout.size() > 0,
-                    "expected plain data component"
-                );
+                ensure!(info.is_plain_data() && !info.is_tag(), "expected plain data component");
                 Ok(info.layout)
             };
             let mut alive = 0;
@@ -2126,6 +2126,11 @@ mod snapshot {
                 }
                 for (&id, pages) in ids.iter().zip(&a.pages) {
                     let l = layout(id)?;
+                    if l.size() == 0 {
+                        // A fragmenting tag: in the signature, without pages.
+                        ensure!(pages.is_empty(), "column pages of a tag");
+                        continue;
+                    }
                     ensure!(
                         pages.len() >= a.entities.len().div_ceil(page_rows),
                         "missing column page"
@@ -2177,6 +2182,7 @@ mod snapshot {
             );
             for &(id, at) in &self.singletons {
                 let l = layout(id)?;
+                ensure!(l.size() > 0, "singleton without bytes");
                 blocks.push((at, l.size(), l.align()));
             }
             let live = |e: Entity| {
@@ -2201,7 +2207,7 @@ mod snapshot {
             );
             for id in self.singletons.ids() {
                 let info = registry.info(id);
-                anyhow::ensure!(info.is_plain_data() && !info.is_tag(), "unsupported singleton");
+                anyhow::ensure!(info.is_plain_data() && info.layout.size() > 0, "unsupported singleton");
             }
             for a in &self.archetypes {
                 anyhow::ensure!(

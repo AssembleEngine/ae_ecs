@@ -451,7 +451,7 @@ impl Reservation<'_> {
     ///
     /// # Panics
     ///
-    /// Panics if `id` is not a tag, if the rows are past the reservation, if
+    /// Panics if `id` is not a tag kept as bits, if the rows are past the reservation, if
     /// `bits` is too short, or if a bit page cannot be allocated.
     pub fn write_tag(&mut self, id: ComponentId, at: usize, bits: &[u64], bit: usize, rows: usize) {
         self.try_write_tag(id, at, bits, bit, rows)
@@ -469,7 +469,7 @@ impl Reservation<'_> {
         rows: usize,
     ) -> Result<(), OutOfMemory> {
         let info = self.registry.info(id);
-        assert!(info.is_tag(), "component `{}` is not a tag", info.name);
+        assert!(info.is_tag(), "component `{}` is not a tag kept as bits", info.name);
         assert!(
             at + rows <= self.rows,
             "rows {at}..{} are past the reservation's {}",
